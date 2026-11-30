@@ -339,6 +339,9 @@ function doPost(e) {
     if (action === 'appendOT') {
       return jsonResponse_(appendOTFromApi_(payload));
     }
+    if (action === 'appendBundle') {
+      return jsonResponse_(appendBundleFromApi_(payload || {}));
+    }
     if (action === 'adjustWorkloadPatients') {
       return jsonResponse_(adjustWorkloadPatientsFromApi_(payload || {}));
     }
@@ -1065,7 +1068,7 @@ function appendOTFromApi_(payload) {
       var oKey = [
         normalizeSheetDateGas_(r[off]),
         String(r[off + 1] || '').replace(/\s+/g, ' ').trim(),
-        String(r[off + 2] || '').replace(/\s+/g, ' ').trim()
+        normalizeStaffNameGas_(r[off + 2])
       ].join('|');
       existingKeys[oKey] = true;
     }
@@ -1079,10 +1082,11 @@ function appendOTFromApi_(payload) {
     if (!ot || !ot.date || !ot.staffName) return;
     validInputCount += 1;
     var rawOtId = String(ot.id || '').trim();
+    var cleanOtName = normalizeStaffNameGas_(ot.staffName);
     var oKey = [
       normalizeSheetDateGas_(ot.date),
       String(ot.shift || '').replace(/\s+/g, ' ').trim(),
-      String(ot.staffName || '').replace(/\s+/g, ' ').trim()
+      cleanOtName
     ].join('|');
     if ((rawOtId && existingIds[rawOtId]) || existingKeys[oKey]) {
       skippedDuplicates += 1;
@@ -1092,7 +1096,7 @@ function appendOTFromApi_(payload) {
     var baseRow = [
       String(ot.date || ''),
       String(ot.shift || ''),
-      String(ot.staffName || ''),
+      cleanOtName,
       String(ot.position || 'RN'),
       String(ot.homeClinic || ''),
       String(ot.workClinic || ''),
@@ -1118,6 +1122,46 @@ function appendOTFromApi_(payload) {
   sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
   SpreadsheetApp.flush();
   return { success: true, appended: rowsToAppend.length, skippedDuplicates: skippedDuplicates };
+}
+
+function appendBundleFromApi_(payload) {
+  var workloads = Array.isArray(payload.workloads) ? payload.workloads : [];
+  var leaves = Array.isArray(payload.leaves) ? payload.leaves : [];
+  var ot = Array.isArray(payload.ot) ? payload.ot : [];
+  if (workloads.length === 0 && leaves.length === 0 && ot.length === 0) {
+    return { success: false, error: 'ไม่มีข้อมูลสำหรับบันทึกแบบรวม' };
+  }
+
+  var wRes = workloads.length > 0 ? appendWorkloadFromApi_(workloads) : { success: true, appended: 0, skippedDuplicates: 0 };
+  if (wRes && wRes.success === false) {
+    return { success: false, stage: 'workloads', error: wRes.error || 'บันทึกภาระงานไม่สำเร็จ' };
+  }
+  var lRes = leaves.length > 0 ? appendLeaveFromApi_(leaves) : { success: true, appended: 0, skippedDuplicates: 0 };
+  if (lRes && lRes.success === false) {
+    return { success: false, stage: 'leaves', error: lRes.error || 'บันทึกวันลาไม่สำเร็จ', workloadsResult: wRes };
+  }
+  var oRes = ot.length > 0 ? appendOTFromApi_(ot) : { success: true, appended: 0, skippedDuplicates: 0 };
+  if (oRes && oRes.success === false) {
+    return { success: false, stage: 'ot', error: oRes.error || 'บันทึกเวร OT ไม่สำเร็จ', workloadsResult: wRes, leavesResult: lRes };
+  }
+
+  var response = {
+    success: true,
+    bundled: true,
+    workloadsAppended: Number(wRes.appended || 0),
+    workloadsSkippedDuplicates: Number(wRes.skippedDuplicates || 0),
+    leavesAppended: Number(lRes.appended || 0),
+    leavesSkippedDuplicates: Number(lRes.skippedDuplicates || 0),
+    otAppended: Number(oRes.appended || 0),
+    otSkippedDuplicates: Number(oRes.skippedDuplicates || 0)
+  };
+  if (payload.includeReadAll) {
+    var snap = buildPublicReadAllPayload_();
+    if (snap && snap.success) {
+      response.readAll = snap;
+    }
+  }
+  return response;
 }
 
 var DEFAULT_ADMIN_PIN_HASHES = [

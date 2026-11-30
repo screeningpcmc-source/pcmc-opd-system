@@ -176,8 +176,8 @@ interface LeaveAndOTTabProps {
   customHolidays?: CustomHoliday[];
   settings?: SystemSettings;
   isAdmin?: boolean;
-  onSaveLeave: (leave: LeaveRecord) => void;
-  onSaveBatchOT: (records: OTAttendance[]) => void;
+  onSaveLeave: (leave: LeaveRecord) => boolean | Promise<boolean> | void;
+  onSaveBatchOT: (records: OTAttendance[]) => boolean | Promise<boolean> | void;
   onUpdateLeave?: (updated: LeaveRecord, reason: string) => void;
   onDeleteLeave: (id: string, reason: string) => void;
   onUpdateOT?: (updated: OTAttendance, reason: string) => void;
@@ -291,6 +291,8 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   const leaveDropdownRef = useRef<HTMLDivElement | null>(null);
   const submittingLeaveRef = useRef<boolean>(false);
   const [isSubmittingLeave, setIsSubmittingLeave] = useState<boolean>(false);
+  const submittingOtRef = useRef<boolean>(false);
+  const [isSubmittingOt, setIsSubmittingOt] = useState<boolean>(false);
 
   const uniqueLeaves = useMemo(() => deduplicateLeaves(leaves), [leaves]);
 
@@ -662,7 +664,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   const [summarySearchQuery, setSummarySearchQuery] = useState<string>('');
 
   // Handle Save Leave
-  const handleSaveLeaveSubmit = (e: React.FormEvent) => {
+  const handleSaveLeaveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submittingLeaveRef.current) return;
     const scrollLeaveErr = () => {
@@ -725,17 +727,19 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
       note: formattedNote,
     };
 
-    onSaveLeave(newLeave);
-    setRecentSavedLeaveIds((prev) => [newLeave.id, ...prev.filter((id) => id !== newLeave.id)]);
-    setLeaveCalAnchor(normStart);
-    setLeaveNote('');
-    setLeaveHalfPeriod('');
-    setLeaveStaffId('');
-    setLeaveStaffQuery('');
-    setTimeout(() => {
+    try {
+      const saved = await Promise.resolve(onSaveLeave(newLeave));
+      if (saved === false) return;
+      setRecentSavedLeaveIds((prev) => [newLeave.id, ...prev.filter((id) => id !== newLeave.id)]);
+      setLeaveCalAnchor(normStart);
+      setLeaveNote('');
+      setLeaveHalfPeriod('');
+      setLeaveStaffId('');
+      setLeaveStaffQuery('');
+    } finally {
       submittingLeaveRef.current = false;
       setIsSubmittingLeave(false);
-    }, 350);
+    }
   };
 
   const handleOtShiftChange = (nextShift: WorkShift) => {
@@ -824,8 +828,9 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   };
 
   // Handle Save Batch OT
-  const handleSaveBatchOTSubmit = (e: React.FormEvent) => {
+  const handleSaveBatchOTSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingOtRef.current) return;
     const scrollOtErr = () => {
       setTimeout(() => otFormErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }), 30);
     };
@@ -941,16 +946,24 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
       affiliation: ext.affiliation,
     }));
 
-    onSaveBatchOT([...opdRecords, ...extRecords]);
-    setOtCalAnchor(otDate);
-    setSelectedStaffIds([]);
-    setSelectedOtHoursByStaffId({});
-    setExternalOtStaff([]);
-    if (draftExternalItem) {
-      setExtEmployeeCode('');
-      setExtName('');
-      setExtAffiliation('');
-      setExtOtHours(otHours);
+    submittingOtRef.current = true;
+    setIsSubmittingOt(true);
+    try {
+      const saved = await Promise.resolve(onSaveBatchOT([...opdRecords, ...extRecords]));
+      if (saved === false) return;
+      setOtCalAnchor(otDate);
+      setSelectedStaffIds([]);
+      setSelectedOtHoursByStaffId({});
+      setExternalOtStaff([]);
+      if (draftExternalItem) {
+        setExtEmployeeCode('');
+        setExtName('');
+        setExtAffiliation('');
+        setExtOtHours(otHours);
+      }
+    } finally {
+      submittingOtRef.current = false;
+      setIsSubmittingOt(false);
     }
   };
 
@@ -3358,12 +3371,18 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                 </div>
                 <button
                   type="submit"
-                  disabled={(totalOtSelectedCount === 0 && !hasFilledExternalDraft) || conflictingSelectedOtList.length > 0}
+                  disabled={
+                    isSubmittingOt ||
+                    (totalOtSelectedCount === 0 && !hasFilledExternalDraft) ||
+                    conflictingSelectedOtList.length > 0
+                  }
                   className="w-full py-2.5 bg-teal-700 hover:bg-teal-600 active:bg-teal-800 disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed text-white font-semibold text-xs rounded-xl shadow-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5"
                 >
                   <FileCheck2 className="w-4 h-4" />
                   <span>
-                    {conflictingSelectedOtList.length > 0
+                    {isSubmittingOt
+                      ? 'กำลังบันทึกเวรปฏิบัติงาน...'
+                      : conflictingSelectedOtList.length > 0
                       ? 'พบรายชื่อเวรซ้ำในกะนี้ (บันทึกซ้ำไม่ได้)'
                       : `บันทึกเวรปฏิบัติงาน (${totalOtSelectedCount} คน)`}
                   </span>

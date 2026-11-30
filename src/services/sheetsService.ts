@@ -298,6 +298,9 @@ function parseSheetOtRecord(r: string[], fallbackId: string, staffList?: StaffMe
   const matchedStaffCode = getStaffEmployeeCode(matchedStaff);
   const employeeCode = matchedStaffCode || (isValidEmployeeCodeValue(rawCode) ? rawCode : undefined);
 
+  const homeClinic = String(r[4] || '').trim();
+  const isLikelyExternal = !matchedStaff && homeClinic === 'ภายนอก OPD';
+
   return {
     id: fallbackId,
     date: String(r[0] || '').trim(),
@@ -305,9 +308,10 @@ function parseSheetOtRecord(r: string[], fallbackId: string, staffList?: StaffMe
     staffName,
     employeeCode,
     position: normalizeStaffPosition(rawPos),
-    homeClinic: String(r[4] || '').trim(),
+    homeClinic,
     workClinic: cleanWorkClinic,
     ...(hours !== undefined ? { hours } : {}),
+    ...(isLikelyExternal ? { isExternal: true, affiliation: homeClinic } : {}),
   };
 }
 
@@ -1322,6 +1326,7 @@ export const pushServerSync = async (params: {
   baseVersion?: number;
   forceOverwrite?: boolean;
   mergeFromRemote?: boolean;
+  syncSource?: 'gas' | 'oauth' | 'public';
   db: AppDatabase;
 }): Promise<ServerSnapshotResponse | null> => {
   try {
@@ -1333,6 +1338,7 @@ export const pushServerSync = async (params: {
         baseVersion: params.baseVersion,
         forceOverwrite: params.forceOverwrite,
         mergeFromRemote: params.mergeFromRemote,
+        syncSource: params.syncSource,
         db: params.db,
         tombstones: getAllTombstonesSnapshot(),
       }),
@@ -3161,11 +3167,16 @@ function mergeRemoteDataRows(
     mergedWorkloads = [...db.workloads];
   } else {
     const existingWorkloadQueue = new Map<string, DailyWorkload[]>();
+    const existingWorkloadBySlot = new Map<string, DailyWorkload>();
     db.workloads.forEach((w) => {
       const k = workloadKey(w);
       const arr = existingWorkloadQueue.get(k);
       if (arr) arr.push(w);
       else existingWorkloadQueue.set(k, [w]);
+      const slot = getWorkloadSlotKey(w);
+      if (!existingWorkloadBySlot.has(slot)) {
+        existingWorkloadBySlot.set(slot, w);
+      }
     });
 
     const sheetWorkloads: DailyWorkload[] = params.workloadRows
@@ -3204,7 +3215,17 @@ function mergeRemoteDataRows(
           remotePremiumClinics
         );
         const matches = existingWorkloadQueue.get(workloadKey(normalized));
-        const prev = matches && matches.length > 0 ? matches.shift() : undefined;
+        let prev = matches && matches.length > 0 ? matches.shift() : undefined;
+        if (!prev) {
+          const slotMatch = existingWorkloadBySlot.get(getWorkloadSlotKey(normalized));
+          if (
+            slotMatch &&
+            getEffectiveTotalPt(slotMatch) === getEffectiveTotalPt(normalized) &&
+            Number(slotMatch.admit || 0) === Number(normalized.admit || 0)
+          ) {
+            prev = slotMatch;
+          }
+        }
         if (!prev) return normalized;
         return {
           ...normalized,
@@ -3745,7 +3766,14 @@ export const appendViaAppsScriptDetailed = async (
   gasUrl: string,
   action: 'appendWorkload' | 'appendLeave' | 'appendOT',
   payload: unknown
-): Promise<{ ok: boolean; httpStatus?: number; error?: string }> => {
+): Promise<{
+  ok: boolean;
+  httpStatus?: number;
+  error?: string;
+  appended?: number;
+  skippedDuplicates?: number;
+  data?: any;
+}> => {
   const claimedWorkloadSlots: string[] = [];
   if (action === 'appendWorkload') {
     const rawItems = (Array.isArray(payload) ? payload : [payload]) as DailyWorkload[];
@@ -3763,12 +3791,19 @@ export const appendViaAppsScriptDetailed = async (
       uniqueItems.push(item);
     }
     if (uniqueItems.length === 0) {
-      return { ok: true };
+      return { ok: true, appended: 0, skippedDuplicates: 0 };
     }
     payload = Array.isArray(payload) ? uniqueItems : uniqueItems[0];
   }
 
-  const runPromise = (async (): Promise<{ ok: boolean; httpStatus?: number; error?: string }> => {
+  const runPromise = (async (): Promise<{
+    ok: boolean;
+    httpStatus?: number;
+    error?: string;
+    appended?: number;
+    skippedDuplicates?: number;
+    data?: any;
+  }> => {
     try {
       const normalizedPayload =
         action === 'appendWorkload'
@@ -3794,9 +3829,16 @@ export const appendViaAppsScriptDetailed = async (
       });
       if (!res.ok) {
         console.error(`Apps Script failed for ${action}:`, res.error);
-        return { ok: false, httpStatus: res.httpStatus, error: res.error };
+        return { ok: false, httpStatus: res.httpStatus, error: res.error, data: res.data };
       }
-      return { ok: true, httpStatus: res.httpStatus };
+      return {
+        ok: true,
+        httpStatus: res.httpStatus,
+        appended: typeof res.data?.appended === 'number' ? res.data.appended : undefined,
+        skippedDuplicates:
+          typeof res.data?.skippedDuplicates === 'number' ? res.data.skippedDuplicates : undefined,
+        data: res.data,
+      };
     } catch (err: any) {
       console.error(`Failed to ${action} via Apps Script:`, err);
       return { ok: false, error: String(err?.message || err || 'Network error') };
@@ -3812,6 +3854,158 @@ export const appendViaAppsScriptDetailed = async (
   }
 
   return await runPromise;
+};
+
+/**
+ * Atomically appends workloads, leaves, and OT records inside one Apps Script LockService lock
+ * when Code.gs supports `appendBundle`, seamlessly falling back to sequential appends on older Code.gs.
+ */
+export const appendBundleViaAppsScriptDetailed = async (
+  gasUrl: string,
+  bundle: {
+    workloads?: DailyWorkload[];
+    leaves?: LeaveRecord[];
+    ot?: OTAttendance[];
+    includeReadAll?: boolean;
+  }
+): Promise<{
+  ok: boolean;
+  httpStatus?: number;
+  error?: string;
+  workloadsOk: boolean;
+  leavesOk: boolean;
+  otOk: boolean;
+  readAll?: any;
+}> => {
+  const rawWorkloads = Array.isArray(bundle.workloads) ? bundle.workloads : [];
+  const rawLeaves = Array.isArray(bundle.leaves) ? bundle.leaves : [];
+  const rawOt = Array.isArray(bundle.ot) ? bundle.ot : [];
+
+  if (rawWorkloads.length === 0 && rawLeaves.length === 0 && rawOt.length === 0) {
+    return { ok: true, workloadsOk: true, leavesOk: true, otOk: true };
+  }
+
+  // Single-table requests reuse appendViaAppsScriptDetailed directly
+  const activeTables =
+    (rawWorkloads.length > 0 ? 1 : 0) + (rawLeaves.length > 0 ? 1 : 0) + (rawOt.length > 0 ? 1 : 0);
+  if (activeTables === 1 && !bundle.includeReadAll) {
+    if (rawWorkloads.length > 0) {
+      const r = await appendViaAppsScriptDetailed(gasUrl, 'appendWorkload', rawWorkloads);
+      return { ok: r.ok, httpStatus: r.httpStatus, error: r.error, workloadsOk: r.ok, leavesOk: true, otOk: true };
+    }
+    if (rawLeaves.length > 0) {
+      const r = await appendViaAppsScriptDetailed(gasUrl, 'appendLeave', rawLeaves);
+      return { ok: r.ok, httpStatus: r.httpStatus, error: r.error, workloadsOk: true, leavesOk: r.ok, otOk: true };
+    }
+    const r = await appendViaAppsScriptDetailed(gasUrl, 'appendOT', rawOt);
+    return { ok: r.ok, httpStatus: r.httpStatus, error: r.error, workloadsOk: true, leavesOk: true, otOk: r.ok };
+  }
+
+  const claimedWorkloadSlots: string[] = [];
+  const uniqueWorkloads: DailyWorkload[] = [];
+  const seenBatchSlots = new Set<string>();
+  for (const item of rawWorkloads) {
+    if (!item || !item.date || !item.clinic) continue;
+    const slot = getWorkloadSlotKey(item);
+    if (seenBatchSlots.has(slot) || inFlightWorkloadSlotKeys.has(slot)) continue;
+    seenBatchSlots.add(slot);
+    inFlightWorkloadSlotKeys.add(slot);
+    claimedWorkloadSlots.push(slot);
+    uniqueWorkloads.push(item);
+  }
+
+  const runBundlePromise = (async () => {
+    try {
+      const res = await requestGasEndpoint(gasUrl, {
+        method: 'POST',
+        body: {
+          action: 'appendBundle',
+          payload: {
+            workloads: uniqueWorkloads.map(prepareWorkloadForRemote),
+            leaves: rawLeaves,
+            ot: rawOt.map(prepareOtForRemote),
+            includeReadAll: Boolean(bundle.includeReadAll),
+          },
+        },
+      });
+      if (res.ok && res.data?.bundled) {
+        return {
+          ok: true,
+          httpStatus: res.httpStatus,
+          workloadsOk: true,
+          leavesOk: true,
+          otOk: true,
+          readAll: res.data.readAll,
+        };
+      }
+      const errMsg = String(res.error || res.data?.error || '');
+      const unsupportedAction = !res.ok && errMsg.includes('สงวนสิทธิ์');
+      if (!unsupportedAction) {
+        const stage = String(res.data?.stage || '');
+        return {
+          ok: false,
+          httpStatus: res.httpStatus,
+          error: errMsg || 'บันทึกข้อมูลลง Google Sheet ไม่สำเร็จ',
+          workloadsOk: stage === '' ? false : stage !== 'workloads',
+          leavesOk: stage === 'ot',
+          otOk: false,
+        };
+      }
+    } catch (err: any) {
+      return {
+        ok: false,
+        error: String(err?.message || err || 'Network error'),
+        workloadsOk: false,
+        leavesOk: rawLeaves.length === 0,
+        otOk: rawOt.length === 0,
+      };
+    } finally {
+      claimedWorkloadSlots.forEach((slot) => inFlightWorkloadSlotKeys.delete(slot));
+    }
+
+    // Fallback for older Code.gs without `appendBundle`: run strictly sequentially to avoid LockService contention
+    let workloadsOk = true;
+    let leavesOk = true;
+    let otOk = true;
+    const errors: string[] = [];
+    let lastStatus: number | undefined;
+
+    if (uniqueWorkloads.length > 0) {
+      const wr = await appendViaAppsScriptDetailed(gasUrl, 'appendWorkload', uniqueWorkloads);
+      workloadsOk = wr.ok;
+      lastStatus = wr.httpStatus ?? lastStatus;
+      if (!wr.ok && wr.error) errors.push(wr.error);
+    }
+    if (rawLeaves.length > 0) {
+      const lr = await appendViaAppsScriptDetailed(gasUrl, 'appendLeave', rawLeaves);
+      leavesOk = lr.ok;
+      lastStatus = lr.httpStatus ?? lastStatus;
+      if (!lr.ok && lr.error) errors.push(lr.error);
+    }
+    if (rawOt.length > 0) {
+      const or = await appendViaAppsScriptDetailed(gasUrl, 'appendOT', rawOt);
+      otOk = or.ok;
+      lastStatus = or.httpStatus ?? lastStatus;
+      if (!or.ok && or.error) errors.push(or.error);
+    }
+
+    return {
+      ok: workloadsOk && leavesOk && otOk,
+      httpStatus: lastStatus,
+      error: errors.length > 0 ? errors.join(' • ') : undefined,
+      workloadsOk,
+      leavesOk,
+      otOk,
+    };
+  })();
+
+  if (uniqueWorkloads.length > 0) {
+    const boolPromise = runBundlePromise.then((r) => r.workloadsOk);
+    activeWorkloadAppendPromises.add(boolPromise);
+    boolPromise.finally(() => activeWorkloadAppendPromises.delete(boolPromise));
+  }
+
+  return await runBundlePromise;
 };
 
 /**
@@ -3921,25 +4115,30 @@ export const syncPublicViaAppsScript = async (
     let justPushedLeaves: LeaveRecord[] = [];
     let justPushedOt: OTAttendance[] = [];
 
-    if (workloadsToPush.length > 0) {
-      if (await appendViaAppsScript(gasUrl, 'appendWorkload', workloadsToPush)) {
+    if (workloadsToPush.length > 0 || leavesToPush.length > 0 || otToPush.length > 0) {
+      const pushRes = await appendBundleViaAppsScriptDetailed(gasUrl, {
+        workloads: workloadsToPush,
+        leaves: leavesToPush,
+        ot: otToPush,
+        includeReadAll: true,
+      });
+      if (pushRes.workloadsOk && workloadsToPush.length > 0) {
         pushedCount += workloadsToPush.length;
         justPushedWorkloads = workloadsToPush;
         markWorkloadOutboxSynced(workloadsToPush);
       }
-    }
-    if (leavesToPush.length > 0) {
-      if (await appendViaAppsScript(gasUrl, 'appendLeave', leavesToPush)) {
+      if (pushRes.leavesOk && leavesToPush.length > 0) {
         pushedCount += leavesToPush.length;
         justPushedLeaves = leavesToPush;
         markLeaveOutboxSynced(leavesToPush);
       }
-    }
-    if (otToPush.length > 0) {
-      if (await appendViaAppsScript(gasUrl, 'appendOT', otToPush)) {
+      if (pushRes.otOk && otToPush.length > 0) {
         pushedCount += otToPush.length;
         justPushedOt = otToPush;
         markOtOutboxSynced(otToPush);
+      }
+      if (pushRes.readAll && pushRes.readAll.success) {
+        Object.assign(data, pushRes.readAll);
       }
     }
 

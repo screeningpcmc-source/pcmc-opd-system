@@ -143,13 +143,13 @@ interface DailyWorkloadTabProps {
     leaveData?: WorkloadLeavePayload[] | null,
     crossCoverageData?: WorkloadCrossCoveragePayload | WorkloadCrossCoveragePayload[] | null,
     trainingData?: WorkloadTrainingPayload[] | null
-  ) => void;
+  ) => boolean | Promise<boolean> | void;
   onSaveBatchWorkloads?: (
     entries: DailyWorkload[],
     leaveData?: WorkloadLeavePayload[] | null,
     crossCoverageData?: WorkloadCrossCoveragePayload | WorkloadCrossCoveragePayload[] | null,
     trainingData?: WorkloadTrainingPayload[] | null
-  ) => void;
+  ) => boolean | Promise<boolean> | void;
   onUpdateWorkload?: (updated: DailyWorkload, reason: string) => void;
   onAdjustWorkloadPatients?: (
     target: DailyWorkload,
@@ -458,64 +458,6 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     }));
   };
 
-  const baselinePositionCounts = useMemo(() => {
-    const normalizeUnit = (c?: string) => {
-      const trimmed = (c || '').trim();
-      if (!trimmed) return '';
-      if (
-        isPremiumGroupName(trimmed) ||
-        isPremiumPoolClinicName(trimmed) ||
-        /-Premium$/i.test(trimmed) ||
-        premiumSubClinics.includes(trimmed)
-      ) {
-        return PREMIUM_CLINIC_GROUP;
-      }
-      return trimmed;
-    };
-    const targetUnit = normalizeUnit(clinic);
-    const counts = { hn: 0, rn: 0, pn: 0, na: 0, clerk: 0, serviceWorker: 0 };
-    staffList.forEach(s => {
-      if (s.status !== 'Active') return;
-      if (s.startDate && s.startDate > date) return;
-      if (s.endDate && s.endDate < date) return;
-      if (normalizeUnit(s.homeClinic) !== targetUnit) return;
-      const pos = getWorkloadRolePosition(s.position);
-      if (pos === 'RN') counts.rn += 1;
-      else if (pos === 'PN') counts.pn += 1;
-      else if (pos === 'NA') counts.na += 1;
-      else if (pos === 'Clerk') counts.clerk += 1;
-      else if (pos === 'Service Worker') counts.serviceWorker += 1;
-    });
-    return counts;
-  }, [staffList, clinic, date, premiumSubClinics]);
-
-  useEffect(() => {
-    if (isOutTime) {
-      setHn(0);
-      setRn(0);
-      setPn(0);
-      setNa(0);
-      setClerk(0);
-      setServiceWorker(0);
-      return;
-    }
-    if (isPremiumClinic && existingPremiumPool) {
-      setHn(0);
-      setRn(existingPremiumPool.rn || 0);
-      setPn(existingPremiumPool.pn || 0);
-      setNa(existingPremiumPool.na ?? existingPremiumPool.pca ?? 0);
-      setClerk(existingPremiumPool.clerk || 0);
-      setServiceWorker(existingPremiumPool.serviceWorker || 0);
-      return;
-    }
-    setHn(0);
-    setRn(baselinePositionCounts.rn);
-    setPn(baselinePositionCounts.pn);
-    setNa(baselinePositionCounts.na);
-    setClerk(baselinePositionCounts.clerk);
-    setServiceWorker(baselinePositionCounts.serviceWorker);
-  }, [isOutTime, isPremiumClinic, existingPremiumPool, baselinePositionCounts]);
-
   useEffect(() => {
     if (
       clinic !== PREMIUM_CLINIC_GROUP &&
@@ -697,7 +639,8 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     const staffPosMap = new Map<string, StaffPosition>();
     staffList.forEach(s => {
       if (s.name) {
-        const cleanName = s.name.trim();
+        const cleanName = normalizeStaffNameKey(s.name);
+        if (!cleanName) return;
         staffUnitMap.set(cleanName, normalizeUnit(s.homeClinic));
         staffPosMap.set(cleanName, normalizePos(s.position));
       }
@@ -708,6 +651,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         isActiveOnDate(s) &&
         normalizeUnit(s.homeClinic) === targetUnit &&
         normalizePos(s.position) !== 'HN'
+    );
+    const activeOnDateNameSet = new Set(
+      baselineStaff.map(s => normalizeStaffNameKey(s.name)).filter(Boolean)
     );
     const baseTotalAll = baselineStaff.length;
     const nursingPositions: StaffPosition[] = ['RN', 'PN', 'NA'];
@@ -741,8 +687,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         const sDate = normalizeLeaveDateStr(l.startDate);
         const eDate = normalizeLeaveDateStr(l.endDate || l.startDate) || sDate;
         if (!sDate || normWorkloadDate < sDate || normWorkloadDate > eDate) return;
-        const unit = normalizeUnit(l.clinic || staffUnitMap.get(name) || '');
+        const unit = staffUnitMap.get(name) || normalizeUnit(l.clinic || '');
         if (unit !== targetUnit) return;
+        if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) return;
 
         const isSingleDayHalf = sDate === eDate && Number(l.days) === 0.5;
         const amt = isSingleDayHalf ? 0.5 : 1;
@@ -952,7 +899,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       otRecords.forEach(o => {
         if (o.date !== date) return;
         if (o.shift !== 'ในเวลา 08:00-16:00' && o.shift !== 'OT ในเวลาราชการ 08:00-16:00') return;
-        const cleanOtName = (o.staffName || '').trim();
+        const cleanOtName = normalizeStaffNameKey(o.staffName);
         const pos = (cleanOtName && staffPosMap.get(cleanOtName)) || normalizePos(o.position);
         const parsedWork = parseOtWorkClinic(o.workClinic);
         const hUnit = normalizeUnit(o.homeClinic || staffUnitMap.get(cleanOtName) || '');
@@ -998,7 +945,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         const amt = item.amount === 0.5 ? 0.5 : 1;
         const pSuffix = amt === 0.5 && item.periodLabel ? ` 0.5 ${item.periodLabel}` : '';
         if (item.direction === 'outgoing') {
-          const st = staffList.find(s => s.name === item.staffName);
+          const st = staffList.find(s => normalizeStaffNameKey(s.name) === normalizeStaffNameKey(item.staffName));
           if (!st) return;
           if (normalizeUnit(st.homeClinic) !== targetUnit) {
             nonDeptSelections.push(`${st.name} ไปช่วยห้องอื่น (สังกัด ${st.homeClinic} ไม่ใช่แผนก ${clinic})`);
@@ -1224,6 +1171,42 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     selectedOffDutyStaffItems,
     effectiveCrossItems,
     premiumSubClinics,
+  ]);
+
+  useEffect(() => {
+    if (isOutTime) {
+      setHn(0);
+      setRn(0);
+      setPn(0);
+      setNa(0);
+      setClerk(0);
+      setServiceWorker(0);
+      return;
+    }
+    if (isPremiumClinic && existingPremiumPool) {
+      setHn(0);
+      setRn(existingPremiumPool.rn || 0);
+      setPn(existingPremiumPool.pn || 0);
+      setNa(existingPremiumPool.na ?? existingPremiumPool.pca ?? 0);
+      setClerk(existingPremiumPool.clerk || 0);
+      setServiceWorker(existingPremiumPool.serviceWorker || 0);
+      return;
+    }
+    setHn(0);
+    setRn(dayStaffingCheck.expectedRN);
+    setPn(dayStaffingCheck.expectedPN);
+    setNa(dayStaffingCheck.expectedNA);
+    setClerk(dayStaffingCheck.expectedClerk);
+    setServiceWorker(dayStaffingCheck.expectedServiceWorker);
+  }, [
+    isOutTime,
+    isPremiumClinic,
+    existingPremiumPool,
+    dayStaffingCheck.expectedRN,
+    dayStaffingCheck.expectedPN,
+    dayStaffingCheck.expectedNA,
+    dayStaffingCheck.expectedClerk,
+    dayStaffingCheck.expectedServiceWorker,
   ]);
 
   const applyExpectedAllPositions = () => {
@@ -1476,14 +1459,16 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
       submittingRef.current = true;
       setIsSubmitting(true);
+      let batchSaved = true;
       try {
         if (onSaveBatchWorkloads) {
-          await Promise.resolve(
+          const res = await Promise.resolve(
             onSaveBatchWorkloads(recordsToSave, leaveData, crossCoverageData, trainingData)
           );
+          if (res === false) batchSaved = false;
         } else {
           for (let idx = 0; idx < recordsToSave.length; idx++) {
-            await Promise.resolve(
+            const res = await Promise.resolve(
               onSaveWorkload(
                 recordsToSave[idx],
                 idx === 0 ? leaveData : null,
@@ -1491,12 +1476,17 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 idx === 0 ? trainingData : null
               )
             );
+            if (res === false) {
+              batchSaved = false;
+              break;
+            }
           }
         }
       } finally {
         submittingRef.current = false;
         setIsSubmitting(false);
       }
+      if (!batchSaved) return;
 
       setPremiumInputs({});
       setNote('');
@@ -1566,12 +1556,17 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
     submittingRef.current = true;
     setIsSubmitting(true);
+    let saved = true;
     try {
-      await Promise.resolve(onSaveWorkload(newEntry, leaveData, crossCoverageData, trainingData));
+      const res = await Promise.resolve(
+        onSaveWorkload(newEntry, leaveData, crossCoverageData, trainingData)
+      );
+      if (res === false) saved = false;
     } finally {
       submittingRef.current = false;
       setIsSubmitting(false);
     }
+    if (!saved) return;
 
     // Reset sensitive fields & restore active clinic roster defaults
     setHasStaffOffDuty(false);
@@ -1583,11 +1578,11 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     setChildPt(0);
     setAdmit(0);
     setHn(0);
-    setRn(isOutTime ? 0 : baselinePositionCounts.rn);
-    setPn(isOutTime ? 0 : baselinePositionCounts.pn);
-    setNa(isOutTime ? 0 : baselinePositionCounts.na);
-    setClerk(isOutTime ? 0 : baselinePositionCounts.clerk);
-    setServiceWorker(isOutTime ? 0 : baselinePositionCounts.serviceWorker);
+    setRn(isOutTime ? 0 : dayStaffingCheck.expectedRN);
+    setPn(isOutTime ? 0 : dayStaffingCheck.expectedPN);
+    setNa(isOutTime ? 0 : dayStaffingCheck.expectedNA);
+    setClerk(isOutTime ? 0 : dayStaffingCheck.expectedClerk);
+    setServiceWorker(isOutTime ? 0 : dayStaffingCheck.expectedServiceWorker);
     setReferralInputs(createEmptyReferralData());
     setNote('');
     setHasStaffLeave(false);

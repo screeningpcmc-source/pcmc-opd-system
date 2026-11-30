@@ -651,6 +651,14 @@ async function createAppServer(): Promise<void> {
     ot: Record<string, number>;
   }
 
+  const SERVER_PENDING_ACK_TTL_MS = 15 * 60 * 1000;
+
+  interface ServerPendingSheetAck {
+    workloads: Record<string, { ts: number; sig: string }>;
+    leaves: Record<string, number>;
+    ot: Record<string, number>;
+  }
+
   interface AuthoritativeServerDb {
     version: number;
     updatedAt: string;
@@ -662,6 +670,7 @@ async function createAppServer(): Promise<void> {
     settings: Record<string, any>;
     groupNotes: ServerGroupNote[];
     tombstones: ServerTombstones;
+    pendingSheetAck?: ServerPendingSheetAck;
   }
 
   function pruneServerTombstones(raw: any): ServerTombstones {
@@ -947,14 +956,99 @@ async function createAppServer(): Promise<void> {
     ].join('|');
   }
 
+  function serverOtConflictKey(o: any): string {
+    return [
+      normalizeDateYmdServer(o?.date),
+      normalizeShiftStrServer(o?.shift),
+      normalizeStaffNameServer(o?.staffName),
+    ].join('|');
+  }
+
   function serverOtKey(o: any): string {
     return [
       normalizeDateYmdServer(o?.date),
       normalizeShiftStrServer(o?.shift),
-      String(o?.staffName || '').trim(),
+      normalizeStaffNameServer(o?.staffName),
       String(o?.homeClinic || '').trim(),
       String(o?.workClinic || '').trim(),
     ].join('|');
+  }
+
+  function deduplicateServerOt(items: any[]): any[] {
+    if (!Array.isArray(items) || items.length === 0) return [];
+    const seenIds = new Set<string>();
+    const byConflict = new Map<string, number>();
+    const result: any[] = [];
+    const scoreOt = (o: any): number => {
+      let s = 0;
+      if (o?.lastEditedAt) s += 2000;
+      if (o?.isExternal) s += 100;
+      if (String(o?.employeeCode || '').trim()) s += 50;
+      if (Number(o?.hours || 0) > 0) s += 20;
+      if (String(o?.id || '').trim() && !/^OT-(GS|CHK)-/.test(String(o.id))) s += 10;
+      return s;
+    };
+    for (const item of items) {
+      if (!item || typeof item !== 'object') continue;
+      const cleanName = normalizeStaffNameServer(item.staffName);
+      const cleanDate = normalizeDateYmdServer(item.date);
+      if (!cleanName || !cleanDate) continue;
+      const normalizedItem = {
+        ...item,
+        date: cleanDate,
+        staffName: cleanName,
+        shift: normalizeShiftStrServer(item.shift),
+      };
+      const cleanId = String(normalizedItem.id || '').trim();
+      if (cleanId && seenIds.has(cleanId)) continue;
+      const cKey = serverOtConflictKey(normalizedItem);
+      if (byConflict.has(cKey)) {
+        const idx = byConflict.get(cKey)!;
+        const ex = result[idx];
+        const exEdited = String(ex?.lastEditedAt || '').trim();
+        const itemEdited = String(normalizedItem.lastEditedAt || '').trim();
+        const isNewer =
+          (Boolean(itemEdited) && !exEdited) ||
+          (Boolean(itemEdited) && Boolean(exEdited) && itemEdited > exEdited);
+        if (isNewer || (!exEdited && scoreOt(normalizedItem) > scoreOt(ex))) {
+          result[idx] = normalizedItem;
+        }
+        if (cleanId) seenIds.add(cleanId);
+        continue;
+      }
+      if (cleanId) seenIds.add(cleanId);
+      byConflict.set(cKey, result.length);
+      result.push(normalizedItem);
+    }
+    return result;
+  }
+
+  function prunePendingSheetAck(raw: any): ServerPendingSheetAck {
+    const cutoff = Date.now() - SERVER_PENDING_ACK_TTL_MS;
+    const wOut: Record<string, { ts: number; sig: string }> = {};
+    if (raw?.workloads && typeof raw.workloads === 'object') {
+      Object.entries(raw.workloads).forEach(([k, v]: [string, any]) => {
+        const ts = Number(v?.ts);
+        if (k && Number.isFinite(ts) && ts >= cutoff && typeof v?.sig === 'string') {
+          wOut[k] = { ts, sig: v.sig };
+        }
+      });
+    }
+    const cleanNumBucket = (b: any): Record<string, number> => {
+      const out: Record<string, number> = {};
+      if (b && typeof b === 'object') {
+        Object.entries(b).forEach(([k, v]) => {
+          const ts = Number(v);
+          if (k && Number.isFinite(ts) && ts >= cutoff) out[k] = ts;
+        });
+      }
+      return out;
+    };
+    return {
+      workloads: wOut,
+      leaves: cleanNumBucket(raw?.leaves),
+      ot: cleanNumBucket(raw?.ot),
+    };
   }
 
   function syncServerLineStateFromSettings(settings: any): void {
@@ -1014,10 +1108,11 @@ async function createAppServer(): Promise<void> {
     const rawWorkloads = Array.isArray(raw?.workloads) ? raw.workloads : [];
     const dedupedWorkloads = deduplicateServerWorkloads(rawWorkloads);
     const dedupedLeaves = deduplicateServerLeaves(Array.isArray(raw?.leaves) ? raw.leaves : []);
+    const dedupedOt = deduplicateServerOt(Array.isArray(raw?.ot) ? raw.ot : []);
     const hasSeedData =
       dedupedWorkloads.length > 0 ||
       dedupedLeaves.length > 0 ||
-      (Array.isArray(raw?.ot) && raw.ot.length > 0) ||
+      dedupedOt.length > 0 ||
       (Array.isArray(raw?.staff) && raw.staff.length > 0);
     return {
       version: Number.isFinite(rawVer) && rawVer > 0 ? Math.floor(rawVer) : hasSeedData ? 1 : 0,
@@ -1025,11 +1120,12 @@ async function createAppServer(): Promise<void> {
       staff: Array.isArray(raw?.staff) ? raw.staff : [],
       workloads: dedupedWorkloads,
       leaves: dedupedLeaves,
-      ot: Array.isArray(raw?.ot) ? raw.ot : [],
+      ot: dedupedOt,
       auditLogs: Array.isArray(raw?.auditLogs) ? raw.auditLogs.slice(0, 500) : [],
       settings: raw?.settings && typeof raw.settings === 'object' ? raw.settings : {},
       groupNotes: Array.isArray(raw?.groupNotes) ? raw.groupNotes : [],
       tombstones: pruneServerTombstones(raw?.tombstones),
+      pendingSheetAck: prunePendingSheetAck(raw?.pendingSheetAck),
     };
   }
 
@@ -1194,6 +1290,7 @@ async function createAppServer(): Promise<void> {
       }
 
       const cur = getAuthoritativeServerDb();
+      const ack = prunePendingSheetAck(cur.pendingSheetAck);
       const next: AuthoritativeServerDb = {
         ...cur,
         staff: [...cur.staff],
@@ -1207,6 +1304,7 @@ async function createAppServer(): Promise<void> {
           leaves: { ...cur.tombstones.leaves },
           ot: { ...cur.tombstones.ot },
         },
+        pendingSheetAck: ack,
       };
 
       const appendAuditIfNew = (auditEntry: any) => {
@@ -1216,15 +1314,18 @@ async function createAppServer(): Promise<void> {
         }
       };
 
-      const addUniqueWorkloads = (items: any[]) => {
+      const addUniqueWorkloads = (items: any[]): { added: any[]; skipped: any[] } => {
         const added: any[] = [];
+        const skipped: any[] = [];
         const existingSlots = new Set(next.workloads.map((ex) => serverWorkloadSlotKey(ex)));
         const existingIds = new Set(next.workloads.map((ex) => String(ex?.id || '').trim()).filter(Boolean));
+        const nowTs = Date.now();
         for (const item of items) {
           if (!item || !item.date || !item.clinic) continue;
           const cleanId = String(item.id || '').trim();
           const slot = serverWorkloadSlotKey(item);
           if ((cleanId && existingIds.has(cleanId)) || existingSlots.has(slot)) {
+            skipped.push(item);
             continue;
           }
           added.push(item);
@@ -1232,15 +1333,18 @@ async function createAppServer(): Promise<void> {
           existingSlots.add(slot);
           delete next.tombstones.workloads[serverWorkloadKey(item)];
           if (cleanId) delete next.tombstones.workloads[`id:${cleanId}`];
+          ack.workloads[slot] = { ts: nowTs, sig: serverWorkloadKey(item) };
         }
         if (added.length > 0) {
           next.workloads = [...added, ...next.workloads];
         }
+        return { added, skipped };
       };
 
       const addUniqueLeaves = (items: any[]): { added: any[]; conflicts: any[] } => {
         const added: any[] = [];
         const conflicts: any[] = [];
+        const nowTs = Date.now();
         for (const rawItem of items) {
           if (!rawItem || !rawItem.staffName || !rawItem.startDate) continue;
           const range = normalizeLeaveRangeServer(rawItem.startDate, rawItem.endDate);
@@ -1274,6 +1378,7 @@ async function createAppServer(): Promise<void> {
             added.push(item);
             delete next.tombstones.leaves[lKey];
             if (cleanId) delete next.tombstones.leaves[`id:${cleanId}`];
+            ack.leaves[lKey] = nowTs;
           } else {
             conflicts.push(conflictItem);
           }
@@ -1284,36 +1389,68 @@ async function createAppServer(): Promise<void> {
         return { added, conflicts };
       };
 
-      const addUniqueOt = (items: any[]) => {
+      const addUniqueOt = (items: any[]): { added: any[]; skipped: any[] } => {
         const added: any[] = [];
+        const skipped: any[] = [];
+        const nowTs = Date.now();
         for (const item of items) {
           if (!item || !item.staffName || !item.date) continue;
           const oKey = serverOtKey(item);
-          const dup = next.ot.some(
-            (ex) =>
-              (ex.id && item.id && ex.id === item.id) ||
-              serverOtKey(ex) === oKey ||
-              (String(ex.date || '').trim() === String(item.date || '').trim() &&
-                String(ex.shift || '').trim() === String(item.shift || '').trim() &&
-                String(ex.staffName || '').trim().replace(/\s+/g, ' ') ===
-                  String(item.staffName || '').trim().replace(/\s+/g, ' '))
-          );
+          const cKey = serverOtConflictKey(item);
+          const dup =
+            next.ot.some(
+              (ex) =>
+                (ex.id && item.id && ex.id === item.id) ||
+                serverOtKey(ex) === oKey ||
+                serverOtConflictKey(ex) === cKey
+            ) ||
+            added.some(
+              (ex) =>
+                (ex.id && item.id && ex.id === item.id) ||
+                serverOtKey(ex) === oKey ||
+                serverOtConflictKey(ex) === cKey
+            );
           if (!dup) {
             added.push(item);
             delete next.tombstones.ot[oKey];
             if (item.id) delete next.tombstones.ot[`id:${item.id}`];
+            ack.ot[cKey] = nowTs;
+          } else {
+            skipped.push(item);
           }
         }
         if (added.length > 0) {
-          next.ot = [...added, ...next.ot];
+          next.ot = deduplicateServerOt([...added, ...next.ot]);
         }
+        return { added, skipped };
       };
+
+      let mutationMeta: Record<string, any> = {};
 
       switch (action) {
         case 'addWorkloads': {
-          if (Array.isArray(payload.workloads)) addUniqueWorkloads(payload.workloads);
-          if (Array.isArray(payload.leaves)) addUniqueLeaves(payload.leaves);
-          if (Array.isArray(payload.ot)) addUniqueOt(payload.ot);
+          const wRes = Array.isArray(payload.workloads) ? addUniqueWorkloads(payload.workloads) : { added: [], skipped: [] };
+          const lRes = Array.isArray(payload.leaves) ? addUniqueLeaves(payload.leaves) : { added: [], conflicts: [] };
+          const oRes = Array.isArray(payload.ot) ? addUniqueOt(payload.ot) : { added: [], skipped: [] };
+          mutationMeta = {
+            addedWorkloads: wRes.added.length,
+            skippedWorkloads: wRes.skipped.map((w) => w.clinic || ''),
+            duplicateWorkloadsRejected: wRes.skipped.length > 0 && wRes.added.length === 0 && Array.isArray(payload.workloads) && payload.workloads.length > 0,
+            addedLeaves: lRes.added.length,
+            skippedLeaves: lRes.conflicts.map((l) => l.staffName || ''),
+            duplicateLeavesRejected: lRes.conflicts.length > 0,
+            addedOt: oRes.added.length,
+            skippedOt: oRes.skipped.map((o) => o.staffName || ''),
+            duplicateOtRejected: oRes.skipped.length > 0,
+          };
+          if (
+            wRes.added.length === 0 &&
+            lRes.added.length === 0 &&
+            oRes.added.length === 0
+          ) {
+            res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(cur) });
+            return;
+          }
           break;
         }
         case 'updateWorkload': {
@@ -1337,6 +1474,10 @@ async function createAppServer(): Promise<void> {
             }
             delete next.tombstones.workloads[serverWorkloadKey(updated)];
             if (updated.id) delete next.tombstones.workloads[`id:${updated.id}`];
+            ack.workloads[serverWorkloadSlotKey(updated)] = {
+              ts: Date.now(),
+              sig: serverWorkloadKey(updated),
+            };
           }
           appendAuditIfNew(payload.auditEntry);
           break;
@@ -1357,80 +1498,91 @@ async function createAppServer(): Promise<void> {
             const refObj = existing || target || updated;
             const isPool =
               String(refObj?.recordType || '').toUpperCase() === 'PREMIUM_POOL' ||
+              String(refObj?.clinic || '').includes('กำลังคนรวม') ||
               String(refObj?.clinic || '').includes('รวมทั้งศูนย์');
             const isOffDuty =
               Boolean(refObj?.isOffDuty) || String(refObj?.note || '').includes('[[OFF_DUTY_JSON:');
-            if (!isPool && !isOffDuty) {
-              const nextAdult = Math.max(0, Number(updated.adultPt || 0));
-              const nextChild = Math.max(0, Number(updated.childPt || 0));
-              const nextTotal = Math.max(Number(updated.totalPt || 0), nextAdult + nextChild);
-              const nextAdmit = Math.max(0, Number(updated.admit || 0));
-              const nextEditedAt = String(updated.lastEditedAt || new Date().toISOString());
-              const nextEditReason = String(
-                updated.lastEditReason || payload.auditEntry?.reason || ''
-              ).trim();
-              const nextEditedBy = String(
-                updated.lastEditedBy || payload.auditEntry?.editedBy || ''
-              ).trim();
+            if (isPool || isOffDuty) {
+              res.json({
+                ok: true,
+                rejected: true,
+                error: 'รายการ Off เวร หรือแถวกำลังคนรวม ไม่อนุญาตให้ปรับยอดผู้ป่วยทั่วไป',
+                ...buildPublicDbResponse(cur),
+              });
+              return;
+            }
+            const nextAdult = Math.max(0, Number(updated.adultPt || 0));
+            const nextChild = Math.max(0, Number(updated.childPt || 0));
+            const nextTotal = Math.max(Number(updated.totalPt || 0), nextAdult + nextChild);
+            const nextAdmit = Math.max(0, Number(updated.admit || 0));
+            const nextEditedAt = String(updated.lastEditedAt || new Date().toISOString());
+            const nextEditReason = String(
+              updated.lastEditReason || payload.auditEntry?.reason || ''
+            ).trim();
+            const nextEditedBy = String(
+              updated.lastEditedBy || payload.auditEntry?.editedBy || ''
+            ).trim();
 
-              if (existing) {
-                const isReferralExisting =
-                  String(existing.clinic || '').trim() === 'ศูนย์รับ - ส่งต่อผู้ป่วย' ||
-                  Boolean(existing.referralData) ||
-                  String(existing.note || '').includes('[[REFERRAL_JSON:');
-                let nextNote = existing.note || '';
-                if (isReferralExisting && typeof updated.note === 'string') {
-                  const refMatch = updated.note.match(/\[\[REFERRAL_JSON:[\s\S]*?\]\]/);
-                  if (refMatch) {
-                    if (/\[\[REFERRAL_JSON:[\s\S]*?\]\]/.test(nextNote)) {
-                      nextNote = nextNote.replace(/\[\[REFERRAL_JSON:[\s\S]*?\]\]/, refMatch[0]).trim();
-                    } else {
-                      nextNote = [nextNote.trim(), refMatch[0]].filter(Boolean).join(' ');
-                    }
+            if (existing) {
+              const isReferralExisting =
+                String(existing.clinic || '').trim() === 'ศูนย์รับ - ส่งต่อผู้ป่วย' ||
+                Boolean(existing.referralData) ||
+                String(existing.note || '').includes('[[REFERRAL_JSON:');
+              let nextNote = existing.note || '';
+              if (isReferralExisting && typeof updated.note === 'string') {
+                const refMatch = updated.note.match(/\[\[REFERRAL_JSON:[\s\S]*?\]\]/);
+                if (refMatch) {
+                  if (/\[\[REFERRAL_JSON:[\s\S]*?\]\]/.test(nextNote)) {
+                    nextNote = nextNote.replace(/\[\[REFERRAL_JSON:[\s\S]*?\]\]/, refMatch[0]).trim();
+                  } else {
+                    nextNote = [nextNote.trim(), refMatch[0]].filter(Boolean).join(' ');
                   }
                 }
-                const patched = {
-                  ...existing,
-                  adultPt: nextAdult,
-                  childPt: nextChild,
-                  totalPt: nextTotal,
-                  admit: nextAdmit,
-                  ...(isReferralExisting && updated.referralData
-                    ? { referralData: updated.referralData, note: nextNote }
-                    : {}),
-                  lastEditedAt: nextEditedAt,
-                  lastEditReason: nextEditReason,
-                  lastEditedBy: nextEditedBy,
-                };
-                next.workloads[idx] = patched;
-                const oldKey = serverWorkloadKey(existing);
-                const newKey = serverWorkloadKey(patched);
-                if (oldKey !== newKey) {
+              }
+              const patched = {
+                ...existing,
+                adultPt: nextAdult,
+                childPt: nextChild,
+                totalPt: nextTotal,
+                admit: nextAdmit,
+                ...(isReferralExisting && updated.referralData
+                  ? { referralData: updated.referralData, note: nextNote }
+                  : {}),
+                lastEditedAt: nextEditedAt,
+                lastEditReason: nextEditReason,
+                lastEditedBy: nextEditedBy,
+              };
+              next.workloads[idx] = patched;
+              const oldKey = serverWorkloadKey(existing);
+              const newKey = serverWorkloadKey(patched);
+              if (oldKey !== newKey) {
+                next.tombstones.workloads[oldKey] = Date.now();
+              }
+              delete next.tombstones.workloads[newKey];
+              if (patched.id) delete next.tombstones.workloads[`id:${patched.id}`];
+              ack.workloads[serverWorkloadSlotKey(patched)] = { ts: Date.now(), sig: newKey };
+            } else {
+              const inserted = {
+                ...updated,
+                adultPt: nextAdult,
+                childPt: nextChild,
+                totalPt: nextTotal,
+                admit: nextAdmit,
+                lastEditedAt: nextEditedAt,
+                lastEditReason: nextEditReason,
+                lastEditedBy: nextEditedBy,
+              };
+              next.workloads.unshift(inserted);
+              if (target) {
+                const oldKey = serverWorkloadKey(target);
+                if (oldKey !== serverWorkloadKey(inserted)) {
                   next.tombstones.workloads[oldKey] = Date.now();
                 }
-                delete next.tombstones.workloads[newKey];
-                if (patched.id) delete next.tombstones.workloads[`id:${patched.id}`];
-              } else {
-                const inserted = {
-                  ...updated,
-                  adultPt: nextAdult,
-                  childPt: nextChild,
-                  totalPt: nextTotal,
-                  admit: nextAdmit,
-                  lastEditedAt: nextEditedAt,
-                  lastEditReason: nextEditReason,
-                  lastEditedBy: nextEditedBy,
-                };
-                next.workloads.unshift(inserted);
-                if (target) {
-                  const oldKey = serverWorkloadKey(target);
-                  if (oldKey !== serverWorkloadKey(inserted)) {
-                    next.tombstones.workloads[oldKey] = Date.now();
-                  }
-                }
-                delete next.tombstones.workloads[serverWorkloadKey(inserted)];
-                if (inserted.id) delete next.tombstones.workloads[`id:${inserted.id}`];
               }
+              const newKey = serverWorkloadKey(inserted);
+              delete next.tombstones.workloads[newKey];
+              if (inserted.id) delete next.tombstones.workloads[`id:${inserted.id}`];
+              ack.workloads[serverWorkloadSlotKey(inserted)] = { ts: Date.now(), sig: newKey };
             }
           }
           appendAuditIfNew(payload.auditEntry);
@@ -1444,6 +1596,7 @@ async function createAppServer(): Promise<void> {
           );
           if (target) {
             next.tombstones.workloads[serverWorkloadKey(target)] = Date.now();
+            delete ack.workloads[serverWorkloadSlotKey(target)];
           }
           if (delId) {
             next.tombstones.workloads[`id:${delId}`] = Date.now();
@@ -1515,10 +1668,13 @@ async function createAppServer(): Promise<void> {
               const oldKey = serverLeaveKey(target);
               if (oldKey !== serverLeaveKey(updated)) {
                 next.tombstones.leaves[oldKey] = Date.now();
+                delete ack.leaves[oldKey];
               }
             }
-            delete next.tombstones.leaves[serverLeaveKey(updated)];
+            const newLKey = serverLeaveKey(updated);
+            delete next.tombstones.leaves[newLKey];
             if (updated.id) delete next.tombstones.leaves[`id:${updated.id}`];
+            ack.leaves[newLKey] = Date.now();
           }
           appendAuditIfNew(payload.auditEntry);
           break;
@@ -1530,7 +1686,9 @@ async function createAppServer(): Promise<void> {
             (l) => !(delId && l.id === delId) && !(target && serverLeaveKey(l) === serverLeaveKey(target))
           );
           if (target) {
-            next.tombstones.leaves[serverLeaveKey(target)] = Date.now();
+            const lk = serverLeaveKey(target);
+            next.tombstones.leaves[lk] = Date.now();
+            delete ack.leaves[lk];
           }
           if (delId) {
             next.tombstones.leaves[`id:${delId}`] = Date.now();
@@ -1539,7 +1697,18 @@ async function createAppServer(): Promise<void> {
           break;
         }
         case 'addOt': {
-          if (Array.isArray(payload.records)) addUniqueOt(payload.records);
+          if (Array.isArray(payload.records)) {
+            const oRes = addUniqueOt(payload.records);
+            mutationMeta = {
+              addedOt: oRes.added.length,
+              skippedOt: oRes.skipped.map((o) => o.staffName || ''),
+              duplicateOtRejected: oRes.skipped.length > 0 && oRes.added.length === 0,
+            };
+            if (oRes.added.length === 0) {
+              res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(cur) });
+              return;
+            }
+          }
           break;
         }
         case 'updateOt': {
@@ -1551,14 +1720,17 @@ async function createAppServer(): Promise<void> {
             );
             if (idx >= 0) next.ot[idx] = updated;
             else next.ot.unshift(updated);
+            next.ot = deduplicateServerOt(next.ot);
             if (target) {
               const oldKey = serverOtKey(target);
               if (oldKey !== serverOtKey(updated)) {
                 next.tombstones.ot[oldKey] = Date.now();
               }
+              delete ack.ot[serverOtConflictKey(target)];
             }
             delete next.tombstones.ot[serverOtKey(updated)];
             if (updated.id) delete next.tombstones.ot[`id:${updated.id}`];
+            ack.ot[serverOtConflictKey(updated)] = Date.now();
           }
           if (Array.isArray(payload.staffList)) {
             next.staff = payload.staffList;
@@ -1574,6 +1746,7 @@ async function createAppServer(): Promise<void> {
           );
           if (target) {
             next.tombstones.ot[serverOtKey(target)] = Date.now();
+            delete ack.ot[serverOtConflictKey(target)];
           }
           if (delId) {
             next.tombstones.ot[`id:${delId}`] = Date.now();
@@ -1583,7 +1756,7 @@ async function createAppServer(): Promise<void> {
         }
         case 'syncStaff': {
           if (Array.isArray(payload.staff)) next.staff = payload.staff;
-          if (Array.isArray(payload.ot)) next.ot = payload.ot;
+          if (Array.isArray(payload.ot)) next.ot = deduplicateServerOt(payload.ot);
           appendAuditIfNew(payload.auditEntry);
           break;
         }
@@ -1620,6 +1793,7 @@ async function createAppServer(): Promise<void> {
           next.auditLogs = Array.isArray(cleanDb.auditLogs) ? cleanDb.auditLogs : [];
           next.settings = cleanDb.settings && typeof cleanDb.settings === 'object' ? cleanDb.settings : next.settings;
           next.tombstones = { workloads: {}, leaves: {}, ot: {} };
+          next.pendingSheetAck = { workloads: {}, leaves: {}, ot: {} };
           syncServerLineStateFromSettings(next.settings);
           break;
         }
@@ -1632,15 +1806,16 @@ async function createAppServer(): Promise<void> {
       next.version = cur.version + 1;
       next.updatedAt = new Date().toISOString();
       next.tombstones = pruneServerTombstones(next.tombstones);
+      next.pendingSheetAck = prunePendingSheetAck(ack);
       writeServerDb(next);
       broadcastServerDbState(next, clientId, action);
-      res.json({ ok: true, ...buildPublicDbResponse(next) });
+      res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(next) });
     } catch (err) {
       res.status(500).json({ ok: false, error: String(err instanceof Error ? err.message : err) });
     }
   });
 
-  // Protected sync endpoint: prevents stale clients from blindly overwriting newer server state
+  // Protected sync endpoint: prevents stale clients & cached GViz reads from blindly overwriting newer server state
   app.post('/api/db/sync', (req: Request, res: Response) => {
     try {
       const body = req.body;
@@ -1655,10 +1830,12 @@ async function createAppServer(): Promise<void> {
       const baseVersion = isWrapped && body.baseVersion !== undefined ? Number(body.baseVersion) : undefined;
       const forceOverwrite = isWrapped ? Boolean(body.forceOverwrite) : false;
       const mergeFromRemote = isWrapped ? Boolean(body.mergeFromRemote) : false;
+      const syncSource = isWrapped ? String(body.syncSource || 'gas') : 'gas';
       const incomingTombstones = isWrapped ? body.tombstones : undefined;
 
       const cur = getAuthoritativeServerDb();
       const mergedTombstones = mergeServerTombstones(cur.tombstones, incomingTombstones);
+      const nextAck = prunePendingSheetAck(cur.pendingSheetAck);
 
       // Guard: if server already has newer state (version > 0) and client has stale/missing baseVersion without forceOverwrite,
       // reject blind overwrite and return authoritative server snapshot instead!
@@ -1676,22 +1853,113 @@ async function createAppServer(): Promise<void> {
       }
 
       const incomingStaff = Array.isArray(incomingDb.staff) ? incomingDb.staff : cur.staff;
-      const incomingWorkloads = deduplicateServerWorkloads(
+      let incomingWorkloads = deduplicateServerWorkloads(
         (Array.isArray(incomingDb.workloads) ? incomingDb.workloads : cur.workloads).filter(
           (w: any) => !mergedTombstones.workloads[serverWorkloadKey(w)] && !(w?.id && mergedTombstones.workloads[`id:${w.id}`])
         )
       );
-      const incomingLeaves = deduplicateServerLeaves(
+      let incomingLeaves = deduplicateServerLeaves(
         (Array.isArray(incomingDb.leaves) ? incomingDb.leaves : cur.leaves).filter(
           (l: any) => !mergedTombstones.leaves[serverLeaveKey(l)] && !(l?.id && mergedTombstones.leaves[`id:${l.id}`])
         )
       );
-      const incomingOt = (Array.isArray(incomingDb.ot) ? incomingDb.ot : cur.ot).filter(
-        (o: any) => !mergedTombstones.ot[serverOtKey(o)] && !(o?.id && mergedTombstones.ot[`id:${o.id}`])
+      let incomingOt = deduplicateServerOt(
+        (Array.isArray(incomingDb.ot) ? incomingDb.ot : cur.ot).filter(
+          (o: any) => !mergedTombstones.ot[serverOtKey(o)] && !(o?.id && mergedTombstones.ot[`id:${o.id}`])
+        )
       );
-      const incomingAuditLogs = Array.isArray(incomingDb.auditLogs)
-        ? incomingDb.auditLogs.slice(0, 500)
-        : cur.auditLogs;
+
+      // Preserve any records mutated on server that have NOT yet been confirmed in the incoming Google Sheet read,
+      // and NEVER allow cached public GViz reads to drop non-tombstoned server records!
+      if (mergeFromRemote && !forceOverwrite && cur.version > 0) {
+        const isPublicGviz = syncSource === 'public';
+
+        const incomingWBySlot = new Map<string, any>();
+        incomingWorkloads.forEach((w: any) => incomingWBySlot.set(serverWorkloadSlotKey(w), w));
+        for (const curW of cur.workloads) {
+          if (mergedTombstones.workloads[serverWorkloadKey(curW)] || (curW?.id && mergedTombstones.workloads[`id:${curW.id}`])) {
+            continue;
+          }
+          const slot = serverWorkloadSlotKey(curW);
+          const curSig = serverWorkloadKey(curW);
+          const incW = incomingWBySlot.get(slot);
+          const pendingEntry = nextAck.workloads[slot];
+          if (incW && pendingEntry && serverWorkloadKey(incW) === pendingEntry.sig) {
+            delete nextAck.workloads[slot];
+          }
+          const shouldPreserveCur =
+            !incW
+              ? Boolean(pendingEntry || isPublicGviz)
+              : Boolean(pendingEntry && serverWorkloadKey(incW) !== pendingEntry.sig);
+          if (shouldPreserveCur) {
+            incomingWBySlot.set(slot, curW);
+          } else if (incW && !incW.lastEditedAt && curW.lastEditedAt && serverWorkloadKey(incW) === curSig) {
+            incomingWBySlot.set(slot, {
+              ...incW,
+              id: curW.id || incW.id,
+              lastEditedAt: curW.lastEditedAt,
+              lastEditReason: curW.lastEditReason,
+              lastEditedBy: curW.lastEditedBy,
+            });
+          }
+        }
+        incomingWorkloads = deduplicateServerWorkloads(Array.from(incomingWBySlot.values()));
+
+        const incomingLKeys = new Set(incomingLeaves.map(serverLeaveKey));
+        const extraCurLeaves: any[] = [];
+        for (const curL of cur.leaves) {
+          const lk = serverLeaveKey(curL);
+          if (mergedTombstones.leaves[lk] || (curL?.id && mergedTombstones.leaves[`id:${curL.id}`])) {
+            continue;
+          }
+          if (incomingLKeys.has(lk) || incomingLeaves.some((il: any) => isServerLeaveConflict(il, curL))) {
+            delete nextAck.leaves[lk];
+            continue;
+          }
+          if (nextAck.leaves[lk] || isPublicGviz) {
+            extraCurLeaves.push(curL);
+          }
+        }
+        if (extraCurLeaves.length > 0) {
+          incomingLeaves = deduplicateServerLeaves([...extraCurLeaves, ...incomingLeaves]);
+        }
+
+        const incomingOConflictKeys = new Set(incomingOt.map(serverOtConflictKey));
+        const extraCurOt: any[] = [];
+        for (const curO of cur.ot) {
+          const ok = serverOtKey(curO);
+          const ock = serverOtConflictKey(curO);
+          if (mergedTombstones.ot[ok] || (curO?.id && mergedTombstones.ot[`id:${curO.id}`])) {
+            continue;
+          }
+          if (incomingOConflictKeys.has(ock)) {
+            delete nextAck.ot[ock];
+            continue;
+          }
+          if (nextAck.ot[ock] || isPublicGviz) {
+            extraCurOt.push(curO);
+          }
+        }
+        if (extraCurOt.length > 0) {
+          incomingOt = deduplicateServerOt([...extraCurOt, ...incomingOt]);
+        }
+      }
+
+      const curAudits = cur.auditLogs || [];
+      const incomingAuditArr = Array.isArray(incomingDb.auditLogs) ? incomingDb.auditLogs : curAudits;
+      const seenAuditIds = new Set<string>();
+      const mergedAuditList: any[] = [];
+      for (const a of [...incomingAuditArr, ...curAudits]) {
+        if (!a || !a.timestamp || !a.action) continue;
+        const aKey = a.id || `${a.timestamp}|${a.action}|${a.targetName}`;
+        if (seenAuditIds.has(aKey)) continue;
+        seenAuditIds.add(aKey);
+        mergedAuditList.push(a);
+      }
+      const incomingAuditLogs = mergedAuditList
+        .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
+        .slice(0, 500);
+
       const incomingSettings =
         incomingDb.settings && typeof incomingDb.settings === 'object' ? incomingDb.settings : cur.settings;
 
@@ -1705,6 +1973,9 @@ async function createAppServer(): Promise<void> {
           JSON.stringify(cur.settings) === JSON.stringify(incomingSettings) &&
           JSON.stringify(cur.auditLogs) === JSON.stringify(incomingAuditLogs);
         if (same) {
+          if (JSON.stringify(cur.pendingSheetAck || {}) !== JSON.stringify(nextAck)) {
+            writeServerDb({ ...cur, pendingSheetAck: nextAck });
+          }
           res.json({ ok: true, unchanged: true, ...buildPublicDbResponse(cur) });
           return;
         }
@@ -1721,6 +1992,7 @@ async function createAppServer(): Promise<void> {
         settings: incomingSettings,
         groupNotes: Array.isArray(incomingDb.groupNotes) ? incomingDb.groupNotes : cur.groupNotes,
         tombstones: mergedTombstones,
+        pendingSheetAck: nextAck,
       };
 
       syncServerLineStateFromSettings(next.settings);
