@@ -1,3 +1,5 @@
+import { normalizeWorkloadDateStr } from '../types';
+
 export const THAI_WEEKDAYS = [
   'อาทิตย์',
   'จันทร์',
@@ -24,7 +26,8 @@ export const THAI_MONTHS = [
 ] as const;
 
 function parseIsoDateParts(isoDate: string): { year: number; month: number; day: number } | null {
-  const match = (isoDate || '').trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const normalized = normalizeWorkloadDateStr(isoDate) || (isoDate || '').trim();
+  const match = normalized.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
   if (!match) return null;
   const year = Number(match[1]);
   const month = Number(match[2]);
@@ -64,10 +67,14 @@ export function formatThaiShortDate(isoDate: string): string {
  * - Cross year range: ตั้งแต่วันที่ 30 ธันวาคม 2569 ถึง 2 มกราคม 2570
  */
 export function formatThaiLeaveRange(startIso: string, endIso: string): string {
-  const s = parseIsoDateParts(startIso);
-  const e = parseIsoDateParts(endIso || startIso);
+  const normStart = normalizeWorkloadDateStr(startIso) || (startIso || '').trim();
+  const normEnd = normalizeWorkloadDateStr(endIso || startIso) || normStart;
+  const orderedStart = normStart && normEnd && normStart > normEnd ? normEnd : normStart;
+  const orderedEnd = normStart && normEnd && normStart > normEnd ? normStart : normEnd;
+  const s = parseIsoDateParts(orderedStart);
+  const e = parseIsoDateParts(orderedEnd);
   if (!s) return startIso;
-  if (!e || startIso === endIso) {
+  if (!e || orderedStart === orderedEnd) {
     return `วันที่ ${s.day} ${THAI_MONTHS[s.month - 1]} ${s.year + 543}`;
   }
   const sMonth = THAI_MONTHS[s.month - 1];

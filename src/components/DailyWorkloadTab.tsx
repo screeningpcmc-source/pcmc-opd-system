@@ -156,7 +156,7 @@ interface DailyWorkloadTabProps {
     patch: AdjustPatientPatch,
     adjusterName: string,
     reason: string
-  ) => void;
+  ) => boolean | Promise<boolean> | void;
   onDeleteWorkload: (id: string, reason: string) => void;
   defaultReporter?: string;
   isAdmin?: boolean;
@@ -217,6 +217,12 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
   const [reporter, setReporter] = useState<string>(defaultReporter);
   const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const submittingRef = useRef<boolean>(false);
+  const [pendingZeroPatientSubmit, setPendingZeroPatientSubmit] = useState<{
+    entry: DailyWorkload;
+    leaveData: WorkloadLeavePayload[] | null;
+    crossCoverageData: WorkloadCrossCoveragePayload[] | null;
+    trainingData: WorkloadTrainingPayload[] | null;
+  } | null>(null);
 
   // Off เวรเจ้าหน้าที่ตำแหน่งรายวัน (กรณียอดผู้ป่วยน้อยลง — รองรับทั้งในเวลาและนอกเวลาราชการ)
   const [hasStaffOffDuty, setHasStaffOffDuty] = useState<boolean>(false);
@@ -1554,52 +1560,72 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       timestamp: new Date().toISOString(),
     };
 
-    submittingRef.current = true;
-    setIsSubmitting(true);
-    let saved = true;
-    try {
-      const res = await Promise.resolve(
-        onSaveWorkload(newEntry, leaveData, crossCoverageData, trainingData)
-      );
-      if (res === false) saved = false;
-    } finally {
-      submittingRef.current = false;
-      setIsSubmitting(false);
-    }
-    if (!saved) return;
+    const executeConfirmedStandardSave = async (
+      entryToSave: DailyWorkload,
+      lvData: WorkloadLeavePayload[] | null,
+      ccData: WorkloadCrossCoveragePayload[] | null,
+      trData: WorkloadTrainingPayload[] | null
+    ) => {
+      if (submittingRef.current) return;
+      submittingRef.current = true;
+      setIsSubmitting(true);
+      let saved = true;
+      try {
+        const res = await Promise.resolve(
+          onSaveWorkload(entryToSave, lvData, ccData, trData)
+        );
+        if (res === false) saved = false;
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
+      }
+      if (!saved) return;
 
-    // Reset sensitive fields & restore active clinic roster defaults
-    setHasStaffOffDuty(false);
-    setSelectedOffDutyStaffItems([]);
-    setOffDutyStaffSearch('');
-    setShowAllOpdDailyWageInTime(false);
-    setTotalPt(0);
-    setAdultPt(0);
-    setChildPt(0);
-    setAdmit(0);
-    setHn(0);
-    setRn(isOutTime ? 0 : dayStaffingCheck.expectedRN);
-    setPn(isOutTime ? 0 : dayStaffingCheck.expectedPN);
-    setNa(isOutTime ? 0 : dayStaffingCheck.expectedNA);
-    setClerk(isOutTime ? 0 : dayStaffingCheck.expectedClerk);
-    setServiceWorker(isOutTime ? 0 : dayStaffingCheck.expectedServiceWorker);
-    setReferralInputs(createEmptyReferralData());
-    setNote('');
-    setHasStaffLeave(false);
-    setSelectedLeaveItems([]);
-    setLeaveSearch('');
-    setHasTraining(false);
-    setSelectedTrainingItems([]);
-    setTrainingSearch('');
-    setTrainingTopic('');
-    setTrainingNote('');
-    setHasCrossCover(false);
-    setCrossStaffSearch('');
-    setCrossStaffName('');
-    setCrossOtherClinic('');
-    setCrossAmount(1);
-    setCrossPeriod('');
-    setCrossItems([]);
+      // Reset sensitive fields & restore active clinic roster defaults
+      setHasStaffOffDuty(false);
+      setSelectedOffDutyStaffItems([]);
+      setOffDutyStaffSearch('');
+      setShowAllOpdDailyWageInTime(false);
+      setTotalPt(0);
+      setAdultPt(0);
+      setChildPt(0);
+      setAdmit(0);
+      setHn(0);
+      setRn(isOutTime ? 0 : dayStaffingCheck.expectedRN);
+      setPn(isOutTime ? 0 : dayStaffingCheck.expectedPN);
+      setNa(isOutTime ? 0 : dayStaffingCheck.expectedNA);
+      setClerk(isOutTime ? 0 : dayStaffingCheck.expectedClerk);
+      setServiceWorker(isOutTime ? 0 : dayStaffingCheck.expectedServiceWorker);
+      setReferralInputs(createEmptyReferralData());
+      setNote('');
+      setHasStaffLeave(false);
+      setSelectedLeaveItems([]);
+      setLeaveSearch('');
+      setHasTraining(false);
+      setSelectedTrainingItems([]);
+      setTrainingSearch('');
+      setTrainingTopic('');
+      setTrainingNote('');
+      setHasCrossCover(false);
+      setCrossStaffSearch('');
+      setCrossStaffName('');
+      setCrossOtherClinic('');
+      setCrossAmount(1);
+      setCrossPeriod('');
+      setCrossItems([]);
+    };
+
+    if (!isReferralClinic && !hasStaffOffDuty && finalTotal === 0 && finalAdmit === 0) {
+      setPendingZeroPatientSubmit({
+        entry: newEntry,
+        leaveData,
+        crossCoverageData,
+        trainingData,
+      });
+      return;
+    }
+
+    await executeConfirmedStandardSave(newEntry, leaveData, crossCoverageData, trainingData);
   };
 
   // Filter workloads for selected date
@@ -3747,7 +3773,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 <FileCheck2 className="w-4 h-4" />
                 <span>
                   {isSubmitting
-                    ? 'กำลังบันทึกข้อมูล...'
+                    ? 'กำลังบันทึกและยืนยันจาก Google Sheets...'
                     : existingDuplicateWorkload
                     ? 'มีข้อมูลภาระงานกะนี้แล้ว (บันทึกซ้ำไม่ได้)'
                     : isPremiumClinic
@@ -4716,14 +4742,121 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         </div>
       )}
 
+      {/* Zero-Patient Confirmation Modal (prevents accidental blank 0-patient re-submissions) */}
+      {pendingZeroPatientSubmit && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !isSubmitting) {
+              setPendingZeroPatientSubmit(null);
+            }
+          }}
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-amber-200 max-w-md w-full p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                <AlertCircle className="w-5 h-5" />
+              </div>
+              <div className="min-w-0">
+                <h3 className="font-bold text-sm text-gray-900">
+                  ยืนยันการบันทึกยอดผู้ป่วย 0 ราย
+                </h3>
+                <p className="text-xs text-gray-600 mt-1 leading-relaxed">
+                  แผนก <strong>{pendingZeroPatientSubmit.entry.clinic}</strong> วันที่{' '}
+                  <strong>{formatThaiShortDate(pendingZeroPatientSubmit.entry.date)}</strong> กะ{' '}
+                  <strong>{pendingZeroPatientSubmit.entry.shift}</strong> มียอดผู้ป่วยทั้งหมด{' '}
+                  <strong className="text-amber-700">0 คน</strong> — ยืนยันว่าไม่มีผู้ป่วยมารับบริการในกะนี้จริงใช่หรือไม่?
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t pt-3">
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={() => setPendingZeroPatientSubmit(null)}
+                className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-100 disabled:opacity-50 rounded-xl cursor-pointer disabled:cursor-not-allowed"
+              >
+                กลับไปแก้ไขตัวเลข
+              </button>
+              <button
+                type="button"
+                disabled={isSubmitting}
+                onClick={async () => {
+                  const payload = pendingZeroPatientSubmit;
+                  if (!payload || submittingRef.current) return;
+                  submittingRef.current = true;
+                  setIsSubmitting(true);
+                  let saved = true;
+                  try {
+                    const res = await Promise.resolve(
+                      onSaveWorkload(
+                        payload.entry,
+                        payload.leaveData,
+                        payload.crossCoverageData,
+                        payload.trainingData
+                      )
+                    );
+                    if (res === false) saved = false;
+                  } finally {
+                    submittingRef.current = false;
+                    setIsSubmitting(false);
+                  }
+                  if (!saved) {
+                    setPendingZeroPatientSubmit(null);
+                    return;
+                  }
+                  setPendingZeroPatientSubmit(null);
+                  setHasStaffOffDuty(false);
+                  setSelectedOffDutyStaffItems([]);
+                  setOffDutyStaffSearch('');
+                  setShowAllOpdDailyWageInTime(false);
+                  setTotalPt(0);
+                  setAdultPt(0);
+                  setChildPt(0);
+                  setAdmit(0);
+                  setHn(0);
+                  setRn(isOutTime ? 0 : dayStaffingCheck.expectedRN);
+                  setPn(isOutTime ? 0 : dayStaffingCheck.expectedPN);
+                  setNa(isOutTime ? 0 : dayStaffingCheck.expectedNA);
+                  setClerk(isOutTime ? 0 : dayStaffingCheck.expectedClerk);
+                  setServiceWorker(isOutTime ? 0 : dayStaffingCheck.expectedServiceWorker);
+                  setReferralInputs(createEmptyReferralData());
+                  setNote('');
+                  setHasStaffLeave(false);
+                  setSelectedLeaveItems([]);
+                  setLeaveSearch('');
+                  setHasTraining(false);
+                  setSelectedTrainingItems([]);
+                  setTrainingSearch('');
+                  setTrainingTopic('');
+                  setTrainingNote('');
+                  setHasCrossCover(false);
+                  setCrossStaffSearch('');
+                  setCrossStaffName('');
+                  setCrossOtherClinic('');
+                  setCrossAmount(1);
+                  setCrossPeriod('');
+                  setCrossItems([]);
+                }}
+                className="px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 disabled:bg-gray-300 rounded-xl shadow-xs flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
+              >
+                <FileCheck2 className="w-4 h-4" />
+                <span>{isSubmitting ? 'กำลังบันทึก...' : 'ยืนยันยอด 0 ราย'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* General User / Staff Patient Count Adjustment Modal */}
       <AdjustPatientModal
         workload={adjustingPatientWorkload}
         defaultAdjusterName={reporter}
         onClose={() => setAdjustingPatientWorkload(null)}
-        onConfirm={(target, patch, adjusterName, reason) => {
-          onAdjustWorkloadPatients?.(target, patch, adjusterName, reason);
-        }}
+        onConfirm={(target, patch, adjusterName, reason) =>
+          onAdjustWorkloadPatients?.(target, patch, adjusterName, reason)
+        }
       />
     </div>
   );

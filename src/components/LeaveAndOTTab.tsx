@@ -41,6 +41,7 @@ import {
   deduplicateLeaves,
   isLeaveDuplicateConflict,
   normalizeLeaveDateStr,
+  normalizeLeaveRange,
   normalizeStaffNameKey,
   isLeaveReasonRequired,
   hasValidLeaveReason,
@@ -310,7 +311,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   // Dual Filter for Leave History + Upcoming 5-7 toggle + Leave Calendar State
   const [leaveSearchStaff, setLeaveSearchStaff] = useState<string>('');
   const [leaveFilterType, setLeaveFilterType] = useState<string>('ALL');
-  const [showAllLeaveHistory, setShowAllLeaveHistory] = useState<boolean>(false);
+  const [showAllLeaveHistory, setShowAllLeaveHistory] = useState<boolean>(true);
   const [recentSavedLeaveIds, setRecentSavedLeaveIds] = useState<string[]>([]);
   const [leaveCalView, setLeaveCalView] = useState<'month' | 'week' | 'day'>('month');
   const [leaveCalAnchor, setLeaveCalAnchor] = useState<string>(todayStr);
@@ -409,15 +410,26 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
     });
   }, [uniqueLeaves, leaveSearchStaff, leaveFilterType]);
 
-  // Prioritize upcoming 5-7 nearest leaves by default; always keep newly saved records immediately visible
+  // Prioritize all matching/historical records by default (newest first), with quick toggle for compact 7 upcoming rows
   const leaveHistoryDisplay = useMemo(() => {
-    const upcoming = filteredLeaves
-      .filter((lv) => (lv.endDate || lv.startDate || '') >= todayStr)
-      .sort((a, b) => (a.startDate || '').localeCompare(b.startDate || ''));
-    const past = filteredLeaves
-      .filter((lv) => (lv.endDate || lv.startDate || '') < todayStr)
-      .sort((a, b) => (b.startDate || '').localeCompare(a.startDate || ''));
+    const withRange = filteredLeaves.map((lv) => ({
+      lv,
+      range: normalizeLeaveRange(lv.startDate, lv.endDate),
+    }));
+    const upcoming = withRange
+      .filter((x) => (x.range.end || x.range.start || '') >= todayStr)
+      .sort((a, b) => (a.range.start || '').localeCompare(b.range.start || ''))
+      .map((x) => x.lv);
+    const past = withRange
+      .filter((x) => (x.range.end || x.range.start || '') < todayStr)
+      .sort((a, b) => (b.range.start || '').localeCompare(a.range.start || ''))
+      .map((x) => x.lv);
+    const allSorted = [...withRange]
+      .sort((a, b) => (b.range.start || '').localeCompare(a.range.start || ''))
+      .map((x) => x.lv);
 
+    const hasActiveFilter = Boolean(leaveSearchStaff.trim() || leaveFilterType !== 'ALL');
+    const expandAll = showAllLeaveHistory || hasActiveFilter;
     const hasUpcoming = upcoming.length > 0;
     const defaultSlice = hasUpcoming ? upcoming.slice(0, 7) : past.slice(0, 7);
     const pinnedRecent = recentSavedLeaveIds
@@ -428,14 +440,26 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
       pinnedRecent.length > 0
         ? [...pinnedRecent, ...defaultSlice.filter((lv) => !pinnedIds.has(lv.id))]
         : defaultSlice;
-    const rows = showAllLeaveHistory ? filteredLeaves : compactRows;
+    const allWithPinned =
+      pinnedRecent.length > 0
+        ? [...pinnedRecent, ...allSorted.filter((lv) => !pinnedIds.has(lv.id))]
+        : allSorted;
+    const rows = expandAll ? allWithPinned : compactRows;
     return {
       rows,
       upcomingCount: upcoming.length,
-      showingUpcomingOnly: !showAllLeaveHistory && hasUpcoming,
-      isTruncated: !showAllLeaveHistory && filteredLeaves.length > compactRows.length,
+      showingUpcomingOnly: !expandAll && hasUpcoming,
+      isTruncated: !expandAll && filteredLeaves.length > compactRows.length,
+      canToggleCompact: !hasActiveFilter && filteredLeaves.length > 7,
     };
-  }, [filteredLeaves, todayStr, showAllLeaveHistory, recentSavedLeaveIds]);
+  }, [
+    filteredLeaves,
+    todayStr,
+    showAllLeaveHistory,
+    recentSavedLeaveIds,
+    leaveSearchStaff,
+    leaveFilterType,
+  ]);
 
   // Business rule: "การไปอบรม/ประชุมไม่นับเป็นวันลา ให้ถือเป็นวันทำงานตามปกติ"
   const totalFilteredLeaveDays = useMemo(() => {
@@ -644,8 +668,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
     const dow = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
     const isNonWorkday = dow === 0 || dow === 6 || calendarHolidayMap.has(dateIso);
     return filteredLeaveCalendarRecords.filter((lv) => {
-      const s = (lv.startDate || '').trim();
-      const e = (lv.endDate || s).trim();
+      const { start: s, end: e } = normalizeLeaveRange(lv.startDate, lv.endDate);
       if (!s || dateIso < s || dateIso > e) return false;
       if (s !== e && isNonWorkday) return false;
       return true;
@@ -1027,12 +1050,11 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
         const hasOtInFy = otRecords.some(
           (o) => o.staffName === s.name && o.date >= fyStart && o.date <= fyEnd
         );
-        const hasLeaveInFy = uniqueLeaves.some(
-          (l) =>
-            normalizeStaffNameKey(l.staffName) === normalizeStaffNameKey(s.name) &&
-            l.endDate >= fyStart &&
-            l.startDate <= fyEnd
-        );
+        const hasLeaveInFy = uniqueLeaves.some((l) => {
+          if (normalizeStaffNameKey(l.staffName) !== normalizeStaffNameKey(s.name)) return false;
+          const { start: lStart, end: lEnd } = normalizeLeaveRange(l.startDate, l.endDate);
+          return Boolean(lStart) && lEnd >= fyStart && lStart <= fyEnd;
+        });
         return hasOtInFy || hasLeaveInFy;
       })
       .sort(compareStaffByPositionAndStartDate);
@@ -1076,15 +1098,15 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
         const normStaff = normalizeStaffNameKey(staff.name);
         const staffLeavesAll = uniqueLeaves.filter((l) => {
-          const lStart = l.startDate || '';
-          const lEnd = l.endDate || lStart;
-          return normalizeStaffNameKey(l.staffName) === normStaff && lStart <= monthEnd && lEnd >= monthStart;
+          if (normalizeStaffNameKey(l.staffName) !== normStaff) return false;
+          const { start: lStart, end: lEnd } = normalizeLeaveRange(l.startDate, l.endDate);
+          return Boolean(lStart) && lStart <= monthEnd && lEnd >= monthStart;
         });
         // Business rule: "ไปอบรม/ประชุม" counts as normal workday, NOT leave
         const actualLeaves = staffLeavesAll.filter((l) => !isTrainingLeaveType(l.leaveType));
         const leaveDays = actualLeaves.reduce((sum, l) => {
-          const lStart = l.startDate || '';
-          const lEnd = l.endDate || lStart;
+          const { start: lStart, end: lEnd } = normalizeLeaveRange(l.startDate, l.endDate);
+          if (!lStart) return sum;
           if (lStart >= monthStart && lEnd <= monthEnd) {
             return sum + (Number(l.days) || 1);
           }
@@ -2313,7 +2335,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                   {overlappingLeaveInDb
                     ? 'มีประวัติในวันเดียวกันแล้ว (บันทึกซ้ำไม่ได้)'
                     : isSubmittingLeave
-                      ? 'กำลังบันทึก...'
+                      ? 'กำลังบันทึกและยืนยันจาก Google Sheets...'
                       : 'บันทึกประวัติการลา'}
                 </span>
               </button>
@@ -2385,7 +2407,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center gap-2.5">
-                    {(leaveHistoryDisplay.isTruncated || showAllLeaveHistory) && (
+                    {(leaveHistoryDisplay.isTruncated || leaveHistoryDisplay.canToggleCompact) && (
                       <button
                         type="button"
                         onClick={() => setShowAllLeaveHistory((prev) => !prev)}
@@ -3381,7 +3403,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                   <FileCheck2 className="w-4 h-4" />
                   <span>
                     {isSubmittingOt
-                      ? 'กำลังบันทึกเวรปฏิบัติงาน...'
+                      ? 'กำลังบันทึกและยืนยันจาก Google Sheets...'
                       : conflictingSelectedOtList.length > 0
                       ? 'พบรายชื่อเวรซ้ำในกะนี้ (บันทึกซ้ำไม่ได้)'
                       : `บันทึกเวรปฏิบัติงาน (${totalOtSelectedCount} คน)`}

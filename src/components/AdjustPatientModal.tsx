@@ -42,7 +42,7 @@ interface AdjustPatientModalProps {
     patch: AdjustPatientPatch,
     adjusterName: string,
     reason: string
-  ) => void;
+  ) => boolean | Promise<boolean> | void;
 }
 
 const PATIENT_ADJUST_REASON_PRESETS = [
@@ -68,6 +68,7 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
   const [adjusterName, setAdjusterName] = useState<string>(defaultAdjusterName);
   const [reason, setReason] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
 
   const isReferral = useMemo(
     () => (workload ? isReferralWorkload(workload) : false),
@@ -110,6 +111,7 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
     setAdjusterName((defaultAdjusterName || '').trim());
     setReason('');
     setErrorMsg('');
+    setIsSubmitting(false);
   }, [workload, defaultAdjusterName]);
 
   if (!workload) return null;
@@ -158,8 +160,9 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
     setErrorMsg('');
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     const cleanAdjuster = adjusterName.trim();
     const cleanReason = reason.trim();
     if (!cleanAdjuster) {
@@ -184,19 +187,31 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
         setErrorMsg('ยังไม่มีการเปลี่ยนแปลงจำนวนผู้ป่วยหรือรายการส่งต่อ กรุณาปรับเพิ่มหรือลดตัวเลขก่อนบันทึก');
         return;
       }
-      onConfirm(
-        workload,
-        {
-          adultPt: nextT,
-          childPt: 0,
-          totalPt: nextT,
-          admit: nextA,
-          referralData: normNext,
-        },
-        cleanAdjuster,
-        cleanReason
-      );
-      onClose();
+      setErrorMsg('');
+      setIsSubmitting(true);
+      try {
+        const res = await Promise.resolve(
+          onConfirm(
+            workload,
+            {
+              adultPt: nextT,
+              childPt: 0,
+              totalPt: nextT,
+              admit: nextA,
+              referralData: normNext,
+            },
+            cleanAdjuster,
+            cleanReason
+          )
+        );
+        if (res === false) {
+          setErrorMsg('บันทึกลง Google Sheets ไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่อแล้วกดบันทึกใหม่อีกครั้ง');
+          return;
+        }
+        onClose();
+      } finally {
+        setIsSubmitting(false);
+      }
       return;
     }
 
@@ -213,18 +228,30 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
       return;
     }
 
-    onConfirm(
-      workload,
-      {
-        adultPt,
-        childPt,
-        totalPt: finalTotal,
-        admit,
-      },
-      cleanAdjuster,
-      cleanReason
-    );
-    onClose();
+    setErrorMsg('');
+    setIsSubmitting(true);
+    try {
+      const res = await Promise.resolve(
+        onConfirm(
+          workload,
+          {
+            adultPt,
+            childPt,
+            totalPt: finalTotal,
+            admit,
+          },
+          cleanAdjuster,
+          cleanReason
+        )
+      );
+      if (res === false) {
+        setErrorMsg('บันทึกลง Google Sheets ไม่สำเร็จ กรุณาตรวจสอบการเชื่อมต่อแล้วกดบันทึกใหม่อีกครั้ง');
+        return;
+      }
+      onClose();
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const nursingTotal = (
@@ -237,7 +264,7 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
     <div
       className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !isSubmitting) onClose();
       }}
     >
       <div className="bg-white rounded-2xl shadow-2xl border border-emerald-200 max-w-xl w-full overflow-hidden animate-in fade-in zoom-in-95 duration-150 my-auto max-h-[92dvh] flex flex-col">
@@ -254,8 +281,9 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={isSubmitting}
             onClick={onClose}
-            className="text-white/80 hover:text-white p-1.5 rounded-lg hover:bg-white/15 cursor-pointer shrink-0"
+            className="text-white/80 hover:text-white disabled:opacity-40 p-1.5 rounded-lg hover:bg-white/15 cursor-pointer disabled:cursor-not-allowed shrink-0"
             aria-label="ปิดหน้าต่าง"
           >
             <X className="w-4 h-4" />
@@ -610,21 +638,26 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
           <div className="flex justify-end gap-2 pt-2 border-t border-gray-100">
             <button
               type="button"
+              disabled={isSubmitting}
               onClick={onClose}
-              className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl cursor-pointer"
+              className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-100 disabled:opacity-50 rounded-xl cursor-pointer disabled:cursor-not-allowed"
             >
               ยกเลิก
             </button>
             <button
               type="submit"
-              className="px-4 py-2 text-xs font-bold bg-emerald-700 hover:bg-emerald-800 text-white rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer"
+              disabled={isSubmitting}
+              className="px-4 py-2 text-xs font-bold bg-emerald-700 hover:bg-emerald-800 disabled:bg-gray-300 disabled:text-gray-600 text-white rounded-xl flex items-center gap-1.5 shadow-sm cursor-pointer disabled:cursor-not-allowed"
             >
               <Save className="w-3.5 h-3.5" />
               <span>
-                บันทึกปรับยอดผู้ป่วย
-                {deltaTotal !== 0
-                  ? ` (${deltaTotal > 0 ? `+${deltaTotal}` : deltaTotal} คน)`
-                  : ''}
+                {isSubmitting
+                  ? 'กำลังบันทึกลง Google Sheets...'
+                  : `บันทึกปรับยอดผู้ป่วย${
+                      deltaTotal !== 0
+                        ? ` (${deltaTotal > 0 ? `+${deltaTotal}` : deltaTotal} คน)`
+                        : ''
+                    }`}
               </span>
             </button>
           </div>

@@ -82,7 +82,7 @@ interface DailyCensusTabProps {
     patch: AdjustPatientPatch,
     adjusterName: string,
     reason: string
-  ) => void;
+  ) => boolean | Promise<boolean> | void;
   onDeleteWorkload?: (id: string, reason: string) => void;
   onSendLineReportNow?: (params: {
     date: string;
@@ -2637,9 +2637,9 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
       <AdjustPatientModal
         workload={adjustingPatientWorkload}
         onClose={() => setAdjustingPatientWorkload(null)}
-        onConfirm={(target, patch, adjusterName, reason) => {
-          onAdjustWorkloadPatients?.(target, patch, adjusterName, reason);
-        }}
+        onConfirm={(target, patch, adjusterName, reason) =>
+          onAdjustWorkloadPatients?.(target, patch, adjusterName, reason)
+        }
       />
     </div>
   );

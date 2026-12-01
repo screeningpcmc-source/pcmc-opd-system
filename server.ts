@@ -2313,7 +2313,14 @@ async function createAppServer(): Promise<void> {
         type?: string;
         replyToken?: string;
         source?: { type?: string; groupId?: string; roomId?: string; userId?: string };
-        message?: { type?: string; text?: string; quotedMessageId?: string };
+        message?: {
+          type?: string;
+          text?: string;
+          quotedMessageId?: string;
+          mention?: {
+            mentionees?: Array<{ index?: number; length?: number; userId?: string; type?: string; isSelf?: boolean }>;
+          };
+        };
       }>;
     };
     const events = Array.isArray(body.events) ? body.events : [];
@@ -3062,16 +3069,38 @@ async function createAppServer(): Promise<void> {
           const ownerCallName =
             String(settingsObj.boobyOwnerName || serverLineState.boobyOwnerName || 'คุณทรงยศ').trim() || 'คุณทรงยศ';
           const ownerUserId = String(settingsObj.boobyOwnerUserId || serverLineState.boobyOwnerUserId || '').trim();
+          const rawGroupMentionOnly = settingsObj.boobyGroupMentionOnly;
           const groupMentionOnly =
-            settingsObj.boobyGroupMentionOnly !== undefined
-              ? Boolean(settingsObj.boobyGroupMentionOnly)
+            rawGroupMentionOnly !== undefined &&
+            rawGroupMentionOnly !== null &&
+            String(rawGroupMentionOnly).trim() !== ''
+              ? String(rawGroupMentionOnly).trim().toLowerCase() !== 'false' &&
+                Boolean(rawGroupMentionOnly)
               : serverLineState.boobyGroupMentionOnly !== false;
 
-          const isIdCmd = txt === '/id' || txt === '/groupid' || txt === 'ขอรหัสกลุ่ม' || txt === 'id' || txt === 'whoami';
-          const isMentioned = /บูบี้|booby/i.test(rawText);
-          const isReplyToQuote = Boolean(ev.message?.quotedMessageId);
+          const isIdCmd =
+            txt === '/id' ||
+            txt === '/groupid' ||
+            txt === 'ขอรหัสกลุ่ม' ||
+            txt === '/whoami' ||
+            (!isGroupChat && (txt === 'id' || txt === 'whoami'));
 
-          if (isGroupChat && groupMentionOnly && !isIdCmd && !isMentioned && !isReplyToQuote) {
+          const mentionList: Array<{ index?: number; length?: number; isSelf?: boolean }> =
+            Array.isArray(ev.message?.mention?.mentionees) ? ev.message.mention.mentionees : [];
+          const isLineSelfMention = mentionList.some((m) => Boolean(m?.isSelf));
+          const isAtBoobyMention = /@บูบี้|@booby/i.test(rawText);
+          const isDirectCallStart =
+            /^(?:(?:สวัสดี|หวัดดี|เฮ้|พี่|น้อง|คุณ|ถึง|เรียก|ถาม|ขอถาม|ช่วย|ให้)\s*)*(?:บูบี้|booby)(?:$|[\s,.:;!?ครับค่ะคะนะจ๊ะจ๋า])/i.test(
+              rawText
+            );
+          const isDirectCallEnd =
+            /(?:^|[\s,])(?:พี่|น้อง|คุณ)?(?:บูบี้|booby)(?:\s*(?:ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ๋า|ด้วย|หน่อย|ที|เลย|[!?.,]))*$/i.test(
+              rawText
+            );
+          const isBoobyInvoked =
+            isLineSelfMention || isAtBoobyMention || isDirectCallStart || isDirectCallEnd;
+
+          if (isGroupChat && groupMentionOnly && !isIdCmd && !isBoobyInvoked) {
             continue;
           }
 
@@ -3091,7 +3120,34 @@ async function createAppServer(): Promise<void> {
 
           const groupNotesList: ServerGroupNote[] = Array.isArray(sdb.groupNotes) ? sdb.groupNotes : [];
           const visibleNotes = readVisibleNotesServer(groupNotesList, isGroupChat, src.userId);
-          const cmdText = rawText.replace(/@?บูบี้/gi, '').replace(/\bbooby\b/gi, '').trim();
+          let strippedRawText = rawText;
+          const selfSpans = mentionList
+            .filter(
+              (m) =>
+                Boolean(m?.isSelf) &&
+                typeof m?.index === 'number' &&
+                typeof m?.length === 'number' &&
+                m.length > 0
+            )
+            .sort((a, b) => Number(b.index) - Number(a.index));
+          for (const span of selfSpans) {
+            const idx = Number(span.index);
+            const len = Number(span.length);
+            strippedRawText =
+              strippedRawText.slice(0, idx) + ' ' + strippedRawText.slice(idx + len);
+          }
+          const cmdText = strippedRawText
+            .replace(
+              /^(?:(?:สวัสดี|หวัดดี|เฮ้|พี่|น้อง|คุณ|ถึง|เรียก|ถาม|ขอถาม)\s*)*(?:@?บูบี้|@?\bbooby\b)(?:\s*(?:ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ๋า|หน่อย|ที|ด้วย|[,.:;\-]))*/i,
+              ''
+            )
+            .replace(
+              /(?:^|\s)(?:พี่|น้อง|คุณ)?(?:@?บูบี้|@?\bbooby\b)(?:\s*(?:ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ๋า|ด้วย|หน่อย|ที|เลย|[!?.,]))*$/i,
+              ''
+            )
+            .replace(/@?บูบี้/gi, '')
+            .replace(/@?\bbooby\b/gi, '')
+            .trim();
           const cmdLower = cmdText.toLowerCase();
           const wantsPrivateScope = !isGroupChat || /ส่วนตัว|เฉพาะผม|เฉพาะฉัน|ความลับ/.test(cmdLower);
           const noteGroupScopeId = wantsPrivateScope ? `PRIVATE:${String(src.userId || detectedId)}` : detectedId;
@@ -4469,7 +4525,7 @@ async function createAppServer(): Promise<void> {
                       }
                     }
 
-                    if (!replyText && (!isGroupChat || isMentioned || isReplyToQuote)) {
+                    if (!replyText && (!isGroupChat || isBoobyInvoked)) {
                       const todayWlRows = workloadsArr.filter((w: any) => normalizeDbDateServer(w.date) === todayYmd);
                       const todayPtSum = todayWlRows.reduce(
                         (s: number, w: any) => s + Math.max(Number(w.totalPt || 0), Number(w.adultPt || 0) + Number(w.childPt || 0)),

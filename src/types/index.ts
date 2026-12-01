@@ -847,11 +847,12 @@ export function normalizeWorkloadRecord(
   premiumSubClinics?: string[]
 ): DailyWorkload {
   const clinic = (w.clinic || '').trim();
+  const normDate = normalizeWorkloadDateStr(w.date) || String(w.date || '').trim();
   const subList =
     premiumSubClinics && premiumSubClinics.length > 0
       ? premiumSubClinics
       : [...DEFAULT_PREMIUM_SUB_CLINICS];
-  const fallbackPoolId = (w.poolId || '').trim() || `POOL-${w.date}-${w.shift}`;
+  const fallbackPoolId = (w.poolId || '').trim() || `POOL-${normDate}-${w.shift}`;
 
   const parsedFromNote = parseWorkloadMetaFromSheetNote(w.note);
   const resolvedReferralData = w.referralData
@@ -879,6 +880,7 @@ export function normalizeWorkloadRecord(
   if (w.recordType === 'PREMIUM_POOL' || isPremiumPoolClinicName(clinic)) {
     return {
       ...w,
+      date: normDate,
       note: cleanedNote,
       ...(resolvedReferralData ? { referralData: resolvedReferralData } : {}),
       ...offDutyExtras,
@@ -896,6 +898,7 @@ export function normalizeWorkloadRecord(
   ) {
     return {
       ...w,
+      date: normDate,
       note: cleanedNote,
       ...(resolvedReferralData ? { referralData: resolvedReferralData } : {}),
       ...offDutyExtras,
@@ -907,6 +910,7 @@ export function normalizeWorkloadRecord(
 
   return {
     ...w,
+    date: normDate,
     note: cleanedNote,
     ...(resolvedReferralData ? { referralData: resolvedReferralData } : {}),
     ...offDutyExtras,
@@ -1254,24 +1258,91 @@ export function isOtDuplicateConflict(
   return exParsed.periodLabel === caParsed.periodLabel;
 }
 
+const EN_MONTH_PREFIX_MAP: Record<string, number> = {
+  jan: 1,
+  feb: 2,
+  mar: 3,
+  apr: 4,
+  may: 5,
+  jun: 6,
+  jul: 7,
+  aug: 8,
+  sep: 9,
+  oct: 10,
+  nov: 11,
+  dec: 12,
+};
+
+function formatNormalizedYmd(year: number, month: number, day: number): string {
+  let y = year;
+  if (y >= 2400) y -= 543;
+  if (!Number.isFinite(y) || y < 1900 || y > 2200) return '';
+  if (!Number.isFinite(month) || month < 1 || month > 12) return '';
+  if (!Number.isFinite(day) || day < 1 || day > 31) return '';
+  return `${String(y).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
 export function normalizeWorkloadDateStr(raw?: string | null): string {
   const s = String(raw || '').trim();
   if (!s) return '';
-  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (iso) {
-    let y = Number(iso[1]);
-    if (y >= 2400) y -= 543;
-    return `${y}-${String(Number(iso[2])).padStart(2, '0')}-${String(Number(iso[3])).padStart(2, '0')}`;
+
+  // ISO timestamp with explicit UTC/timezone offset -> shift to Asia/Bangkok (UTC+7) so 17:00Z becomes next ICT day
+  if (/^\d{4}-\d{1,2}-\d{1,2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    const ms = Date.parse(s);
+    if (!Number.isNaN(ms)) {
+      const bkk = new Date(ms + 7 * 3600 * 1000);
+      const ymd = formatNormalizedYmd(
+        bkk.getUTCFullYear(),
+        bkk.getUTCMonth() + 1,
+        bkk.getUTCDate()
+      );
+      if (ymd) return ymd;
+    }
   }
-  const slash = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})/);
+
+  const iso = s.match(/^(\d{4})[/-](\d{1,2})[/-](\d{1,2})(?:$|[\sT])/);
+  if (iso) {
+    const ymd = formatNormalizedYmd(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+    if (ymd) return ymd;
+  }
+
+  const slash = s.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})(?:$|\s)/);
   if (slash) {
     const d = Number(slash[1]);
     const m = Number(slash[2]);
     let yr = Number(slash[3]);
     if (yr < 100) yr += yr >= 55 ? 2500 - 543 : 2000;
-    else if (yr >= 2400) yr -= 543;
-    return `${yr}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    const ymd = formatNormalizedYmd(yr, m, d);
+    if (ymd) return ymd;
   }
+
+  // Google Visualization Date(yyyy,m,d,...) where m is 0-indexed
+  const gviz = s.match(/^Date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})(?:\s*,|\s*\))/i);
+  if (gviz) {
+    const ymd = formatNormalizedYmd(Number(gviz[1]), Number(gviz[2]) + 1, Number(gviz[3]));
+    if (ymd) return ymd;
+  }
+
+  // Legacy JS Date.toString() e.g. "Fri Nov 13 2026 00:00:00 GMT+0700 (เวลาอินโดจีน)" or "Nov 13, 2026"
+  const enMdy = s.match(
+    /^(?:[A-Za-z]{3,9},?\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s.-]+(\d{1,2}),?[\s-]+(\d{4})(?:\s|$)/i
+  );
+  if (enMdy) {
+    const m = EN_MONTH_PREFIX_MAP[enMdy[1].toLowerCase()];
+    const ymd = formatNormalizedYmd(Number(enMdy[3]), m, Number(enMdy[2]));
+    if (ymd) return ymd;
+  }
+
+  // "13 Nov 2026" or "13-Nov-2026"
+  const enDmy = s.match(
+    /^(\d{1,2})[\s-]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s,-]+(\d{4})(?:\s|$)/i
+  );
+  if (enDmy) {
+    const m = EN_MONTH_PREFIX_MAP[enDmy[2].toLowerCase()];
+    const ymd = formatNormalizedYmd(Number(enDmy[3]), m, Number(enDmy[1]));
+    if (ymd) return ymd;
+  }
+
   return s;
 }
 
@@ -1287,7 +1358,7 @@ export function normalizeLeaveDateStr(raw?: string | null): string {
   return normalizeWorkloadDateStr(raw);
 }
 
-function normalizeLeaveRange(
+export function normalizeLeaveRange(
   startRaw?: string | null,
   endRaw?: string | null
 ): { start: string; end: string } {

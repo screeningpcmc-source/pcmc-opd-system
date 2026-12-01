@@ -113,8 +113,11 @@ import {
   pushTargetedSettingsKeysViaOAuth,
   waitForInFlightWorkloadAppends,
   appendDailyWorkloadToSheet,
+  appendDailyWorkloadToSheetDetailed,
   appendLeaveToSheet,
+  appendLeaveToSheetDetailed,
   appendOTToSheet,
+  appendOTToSheetDetailed,
   appendAuditLogToSheet,
   ensureSheetAnyoneReaderPermission,
   readPublicGoogleSheet,
@@ -146,6 +149,8 @@ import {
   pushServerSync,
   applyServerTombstonesLocally,
   normalizeIncomingServerDb,
+  buildMergedAppDatabaseFromReadAll,
+  isServerBackendAvailable,
   getWorkloadSlotKey,
   ServerSnapshotResponse,
   LineAutomationStatusInfo,
@@ -358,15 +363,19 @@ export default function App() {
 
   const propagateServerMutation = useCallback(
     (action: string, payload: any): Promise<ServerSnapshotResponse | null> => {
+      if (!isServerBackendAvailable()) {
+        return Promise.resolve(null);
+      }
       const run = serverMutationQueueRef.current
         .catch(() => undefined)
         .then(async () => {
+          if (!isServerBackendAvailable()) return null;
           let res = await pushServerMutation({
             clientId: tabInstanceIdRef.current,
             action,
             payload,
           });
-          if (!res) {
+          if (!res && isServerBackendAvailable()) {
             await new Promise((r) => setTimeout(r, 600));
             res = await pushServerMutation({
               clientId: tabInstanceIdRef.current,
@@ -434,6 +443,7 @@ export default function App() {
     };
 
     const hydrateFromServer = async () => {
+      if (!isServerBackendAvailable()) return;
       const snap = await fetchServerDatabaseSnapshot();
       if (disposed || !snap || !snap.ok) return;
       if (snap.version > 0) {
@@ -455,7 +465,14 @@ export default function App() {
     void hydrateFromServer();
 
     const connectWebSocket = () => {
-      if (disposed || typeof window === 'undefined' || typeof WebSocket === 'undefined') return;
+      if (
+        disposed ||
+        typeof window === 'undefined' ||
+        typeof WebSocket === 'undefined' ||
+        !isServerBackendAvailable()
+      ) {
+        return;
+      }
       try {
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
@@ -807,6 +824,7 @@ export default function App() {
   // Broadcast authoritative Sheet-synced snapshot to Node server (/ws) so all users see latest data immediately
   const broadcastSyncedSnapshot = useCallback(
     async (nextDb: AppDatabase, syncSource: 'gas' | 'oauth' | 'public' = 'gas') => {
+      if (!isServerBackendAvailable()) return;
       try {
         await serverMutationQueueRef.current.catch(() => undefined);
         const srvRes = await pushServerSync({
@@ -835,6 +853,54 @@ export default function App() {
       }
     },
     [applyAuthoritativeServerSnapshot]
+  );
+
+  // Hydrate AppDatabase directly from Apps Script LockService-atomic readAll payload
+  const applyReadAllResponse = useCallback(
+    async (readAllData: any, resolvedGasUrl?: string): Promise<boolean> => {
+      if (!readAllData || typeof readAllData !== 'object') return false;
+      const currentDb = dbRef.current;
+      const effectiveGasUrl = (resolvedGasUrl || currentDb.settings.gasUrl || '').trim();
+      const merged = buildMergedAppDatabaseFromReadAll(readAllData, currentDb, {
+        gasUrl: effectiveGasUrl,
+      });
+      const finalSheetId = merged.settings.spreadsheetId || currentDb.settings.spreadsheetId || '';
+      const finalDb: AppDatabase = {
+        ...merged,
+        settings: {
+          ...merged.settings,
+          spreadsheetId: finalSheetId || undefined,
+          spreadsheetUrl:
+            merged.settings.spreadsheetUrl ||
+            (finalSheetId ? `https://docs.google.com/spreadsheets/d/${finalSheetId}/edit` : undefined),
+          gasUrl: effectiveGasUrl || merged.settings.gasUrl || undefined,
+        },
+      };
+      dbRef.current = finalDb;
+      setDb(finalDb);
+      lastSyncEpochRef.current = Date.now();
+      lastSyncedKeyRef.current = `${finalSheetId}|${finalDb.settings.gasUrl || ''}`;
+      setLastSyncedAt(formatSyncTime());
+      setSheetConnectionStatus((prev) => ({
+        ...prev,
+        checked: true,
+        ok: true,
+        via: 'gas',
+        sheetOk: true,
+        gasOk: true,
+        gasStatus: 200,
+        discoveredGasUrl: effectiveGasUrl || prev.discoveredGasUrl,
+        rowCounts: {
+          staff: finalDb.staff.length,
+          workloads: finalDb.workloads.length,
+          leaves: finalDb.leaves.length,
+          ot: finalDb.ot.length,
+        },
+      }));
+      await broadcastSyncedSnapshot(finalDb, 'gas');
+      return true;
+    },
+    [broadcastSyncedSnapshot]
   );
 
   // Core serialized Google Sheets 2-way sync (safe to call inside an existing sheetOpQueue task or directly)
@@ -1167,11 +1233,13 @@ export default function App() {
   useEffect(() => {
     const runCatchUp = (triggerSheet: boolean) => {
       if (typeof document !== 'undefined' && document.hidden) return;
-      void fetchServerDatabaseSnapshot().then((snap) => {
-        if (snap && snap.ok && snap.version > serverVersionRef.current) {
-          applyAuthoritativeServerSnapshot(snap, 'ws');
-        }
-      });
+      if (isServerBackendAvailable()) {
+        void fetchServerDatabaseSnapshot().then((snap) => {
+          if (snap && snap.ok && snap.version > serverVersionRef.current) {
+            applyAuthoritativeServerSnapshot(snap, 'ws');
+          }
+        });
+      }
       if (triggerSheet && !isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
         if (Date.now() - lastSyncEpochRef.current > 10_000) {
           void performBackgroundSync('focus');
@@ -1725,173 +1793,213 @@ export default function App() {
         warningParts.push(`ข้ามช่วยปฏิบัติงานซ้ำ: ${skippedOtNames.join(', ')}`);
       }
 
-      clearWorkloadTombstone(entry);
-      markWorkloadsRecentlySaved([entry]);
-      enqueuePendingOutboxWorkloads([entry]);
-      if (newLeaveEntries.length > 0) {
-        markLeavesRecentlySaved(newLeaveEntries);
-        enqueuePendingOutboxLeaves(newLeaveEntries);
-      }
-      if (newOtEntries.length > 0) {
-        markOtRecentlySaved(newOtEntries);
-        enqueuePendingOutboxOt(newOtEntries);
-      }
-
-      mutationSeqRef.current += 1;
-      const baseDb = dbRef.current;
-      const nextDb = {
-        ...baseDb,
-        workloads: [entry, ...baseDb.workloads],
-        leaves: deduplicateLeaves([...newLeaveEntries, ...baseDb.leaves]),
-        ot: [...newOtEntries, ...baseDb.ot],
-      };
-      dbRef.current = nextDb;
-      setDb(nextDb);
-
       const offStaffSavedCount = getWorkloadOffDutyStaff(entry).length;
-      const successMsg = isOffDutyWorkload(entry)
+      const baseSuccessMsg = isOffDutyWorkload(entry)
         ? `บันทึกสถานะ Off เวรห้องตรวจ ${entry.clinic} สำเร็จ!`
         : offStaffSavedCount > 0
         ? `บันทึกภาระงานห้องตรวจ ${entry.clinic} (Off เวรรายวัน ${offStaffSavedCount} คน) สำเร็จ!`
         : `บันทึกภาระงานห้องตรวจ ${entry.clinic} สำเร็จ!`;
-      if (warningParts.length > 0) {
-        showToast(`${successMsg} (${warningParts.join(' • ')})`, 'info');
-      } else {
-        showToast(successMsg, 'success');
+
+      const commitWorkloadLocally = (
+        confirmedW: DailyWorkload[],
+        confirmedL: LeaveRecord[],
+        confirmedO: OTAttendance[]
+      ) => {
+        confirmedW.forEach((w) => clearWorkloadTombstone(w));
+        if (confirmedW.length > 0) markWorkloadsRecentlySaved(confirmedW);
+        confirmedL.forEach((l) => clearLeaveTombstone(l));
+        if (confirmedL.length > 0) markLeavesRecentlySaved(confirmedL);
+        confirmedO.forEach((o) => clearOtTombstone(o));
+        if (confirmedO.length > 0) markOtRecentlySaved(confirmedO);
+        mutationSeqRef.current += 1;
+        const baseDb = dbRef.current;
+        const nextDb = {
+          ...baseDb,
+          workloads: [...confirmedW, ...baseDb.workloads],
+          leaves: deduplicateLeaves([...confirmedL, ...baseDb.leaves]),
+          ot: [...confirmedO, ...baseDb.ot],
+        };
+        dbRef.current = nextDb;
+        setDb(nextDb);
+      };
+
+      const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
+      const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+
+      // Pure offline/unlinked mode (no Sheet & no GAS configured)
+      if (!initialGasUrl && !initialSheetId) {
+        commitWorkloadLocally([entry], newLeaveEntries, newOtEntries);
+        if (warningParts.length > 0) {
+          showToast(`${baseSuccessMsg} (${warningParts.join(' • ')})`, 'info');
+        } else {
+          showToast(baseSuccessMsg, 'success');
+        }
+        return true;
       }
 
-      // Every save runs sequentially through sheetOpQueue: server mutation -> push bundle to Sheet -> sync & refresh Web App
+      // Linked to Google Sheets: WAIT for Google Sheets confirmation before showing success or resetting the form
       return await enqueueSheetOperation(async () => {
-        const srvRes = (await propagateServerMutation('addWorkloads', {
-          workloads: [entry],
-          leaves: newLeaveEntries,
-          ot: newOtEntries,
-        })) as any;
-
-        if (srvRes && srvRes.duplicateWorkloadsRejected) {
-          removeWorkloadRecentlySaved(entry);
-          markWorkloadOutboxSynced([entry]);
-          if (srvRes.duplicateLeavesRejected && newLeaveEntries.length > 0) {
-            newLeaveEntries.forEach(removeLeaveRecentlySaved);
-            markLeaveOutboxSynced(newLeaveEntries);
-          }
-          if (srvRes.duplicateOtRejected && newOtEntries.length > 0) {
-            newOtEntries.forEach(removeOtRecentlySaved);
-            markOtOutboxSynced(newOtEntries);
-          }
-          showToast(
-            `ไม่สามารถบันทึกซ้ำได้: แผนก ${entry.clinic} วันที่ ${formatThaiShortDate(entry.date)} กะเวลา "${entry.shift}" มีผู้บันทึกแล้ว (ซิงค์ข้อมูลล่าสุดให้ตรงกันแล้ว)`,
-            'error'
-          );
-          return false;
-        }
-
-        const effectiveLeavesToPush = srvRes?.duplicateLeavesRejected
-          ? newLeaveEntries.filter((nl) => !(srvRes.skippedLeaves || []).includes(nl.staffName))
-          : newLeaveEntries;
-        const effectiveOtToPush = srvRes?.duplicateOtRejected
-          ? newOtEntries.filter((no) => !(srvRes.skippedOt || []).includes(no.staffName))
-          : newOtEntries;
-
-        if (srvRes?.duplicateLeavesRejected) {
-          const skippedL = newLeaveEntries.filter((nl) => !effectiveLeavesToPush.includes(nl));
-          if (skippedL.length > 0) {
-            skippedL.forEach(removeLeaveRecentlySaved);
-            markLeaveOutboxSynced(skippedL);
-          }
-        }
-        if (srvRes?.duplicateOtRejected) {
-          const skippedO = newOtEntries.filter((no) => !effectiveOtToPush.includes(no));
-          if (skippedO.length > 0) {
-            skippedO.forEach(removeOtRecentlySaved);
-            markOtOutboxSynced(skippedO);
-          }
-        }
-        if (srvRes?.duplicateLeavesRejected || srvRes?.duplicateOtRejected) {
-          const dupMsg = [
-            srvRes?.duplicateLeavesRejected ? `วันลาซ้ำ (${(srvRes.skippedLeaves || []).join(', ')})` : '',
-            srvRes?.duplicateOtRejected ? `OT ซ้ำ (${(srvRes.skippedOt || []).join(', ')})` : '',
-          ]
-            .filter(Boolean)
-            .join(' • ');
-          if (dupMsg) {
-            showToast(`บันทึกภาระงานแล้ว แต่ข้ามรายการที่ซ้ำจากผู้ใช้อื่น: ${dupMsg}`, 'info');
-          }
-        }
-
         const targetGasUrl = (dbRef.current.settings.gasUrl || '').trim();
         const targetSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
 
         if (targetGasUrl) {
           const bundleRes = await appendBundleViaAppsScriptDetailed(targetGasUrl, {
             workloads: [entry],
-            leaves: effectiveLeavesToPush,
-            ot: effectiveOtToPush,
+            leaves: newLeaveEntries,
+            ot: newOtEntries,
             includeReadAll: true,
           });
-          if (bundleRes.workloadsOk) markWorkloadOutboxSynced([entry]);
-          if (bundleRes.leavesOk && effectiveLeavesToPush.length > 0) {
-            markLeaveOutboxSynced(effectiveLeavesToPush);
-          }
-          if (bundleRes.otOk && effectiveOtToPush.length > 0) {
-            markOtOutboxSynced(effectiveOtToPush);
-          }
-          const syncRes = await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-          const stillPendingW = getPendingOutboxWorkloads().some((w) => w.id === entry.id);
-          const stillPendingL = effectiveLeavesToPush.some((nl) =>
-            getPendingOutboxLeaves().some((pl) => pl.id === nl.id)
-          );
-          const stillPendingO = effectiveOtToPush.some((no) =>
-            getPendingOutboxOt().some((po) => po.id === no.id)
-          );
-          if (!bundleRes.ok && (stillPendingW || stillPendingL || stillPendingO)) {
-            const errDetail = bundleRes.error || syncRes.error || 'ตรวจสอบการเชื่อมต่อ Google Sheets';
-            showToast(`บันทึกในระบบแล้ว แต่ส่งขึ้น Google Sheet ไม่ครบถ้วน: ${errDetail}`, 'error');
-          }
-        } else if (targetSheetId) {
-          const token = await getAccessToken();
-          if (token) {
-            const [wOk, lResults, oResults] = await Promise.all([
-              appendDailyWorkloadToSheet(token, targetSheetId, entry).then((ok) => {
-                if (ok) markWorkloadOutboxSynced([entry]);
-                return ok;
-              }),
-              Promise.all(
-                effectiveLeavesToPush.map((l) =>
-                  appendLeaveToSheet(token, targetSheetId, l).then((ok) => {
-                    if (ok) markLeaveOutboxSynced([l]);
-                    return ok;
-                  })
-                )
-              ),
-              Promise.all(
-                effectiveOtToPush.map((o) =>
-                  appendOTToSheet(token, targetSheetId, o).then((ok) => {
-                    if (ok) markOtOutboxSynced([o]);
-                    return ok;
-                  })
-                )
-              ),
-            ]);
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            const anyFailed =
-              !wOk || lResults.some((ok) => !ok) || oResults.some((ok) => !ok);
-            const stillPendingW = getPendingOutboxWorkloads().some((w) => w.id === entry.id);
-            const stillPendingL = effectiveLeavesToPush.some((nl) =>
-              getPendingOutboxLeaves().some((pl) => pl.id === nl.id)
-            );
-            const stillPendingO = effectiveOtToPush.some((no) =>
-              getPendingOutboxOt().some((po) => po.id === no.id)
-            );
-            if (anyFailed && (stillPendingW || stillPendingL || stillPendingO)) {
-              showToast('บันทึกในระบบแล้ว แต่ส่งขึ้น Google Sheet ผ่าน OAuth ไม่ครบถ้วน กรุณากดซิงค์อีกครั้ง', 'error');
+
+          if (!bundleRes.ok) {
+            if (bundleRes.workloadsDuplicateConflict) {
+              if (bundleRes.readAll) {
+                await applyReadAllResponse(bundleRes.readAll, targetGasUrl);
+              } else {
+                await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+              }
+              showToast(
+                bundleRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: แผนก ${entry.clinic} วันที่ ${formatThaiShortDate(entry.date)} กะเวลา "${entry.shift}" มีข้อมูลใน Google Sheets แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกลง Google Sheets ไม่สำเร็จ: ${bundleRes.error || 'ตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือ Web App URL'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่อีกครั้ง)`,
+                'error'
+              );
             }
-          } else {
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            showToast('บันทึกข้อมูลไว้ในระบบแล้ว (กรุณาวาง Web App URL /exec ใน "ตั้งค่าลิงก์ชีท" เพื่อให้ส่งขึ้น Google Sheet อัตโนมัติ)', 'info');
+            return false;
           }
+
+          const dupLeaveSet = new Set(
+            (bundleRes.duplicateLeaveNames || []).map((n) => normalizeStaffNameKey(n))
+          );
+          const dupOtSet = new Set(
+            (bundleRes.duplicateOtNames || []).map((n) => normalizeStaffNameKey(n))
+          );
+          const confirmedLeaves = bundleRes.leavesOk
+            ? newLeaveEntries.filter((l) => !dupLeaveSet.has(normalizeStaffNameKey(l.staffName)))
+            : [];
+          const confirmedOt = bundleRes.otOk
+            ? newOtEntries.filter((o) => !dupOtSet.has(normalizeStaffNameKey(o.staffName)))
+            : [];
+
+          clearWorkloadTombstone(entry);
+          markWorkloadsRecentlySaved([entry]);
+          confirmedLeaves.forEach(clearLeaveTombstone);
+          if (confirmedLeaves.length > 0) markLeavesRecentlySaved(confirmedLeaves);
+          confirmedOt.forEach(clearOtTombstone);
+          if (confirmedOt.length > 0) markOtRecentlySaved(confirmedOt);
+          mutationSeqRef.current += 1;
+
+          if (bundleRes.readAll) {
+            await applyReadAllResponse(bundleRes.readAll, targetGasUrl);
+          } else {
+            commitWorkloadLocally([entry], confirmedLeaves, confirmedOt);
+            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+          }
+
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addWorkloads', {
+              workloads: [entry],
+              leaves: confirmedLeaves,
+              ot: confirmedOt,
+            });
+          }
+
+          const remoteWarnings = [...warningParts];
+          if ((bundleRes.duplicateLeaveNames || []).length > 0) {
+            remoteWarnings.push(`ข้ามวันลาซ้ำในชีท: ${bundleRes.duplicateLeaveNames!.join(', ')}`);
+          } else if (!bundleRes.leavesOk && newLeaveEntries.length > 0) {
+            remoteWarnings.push('บันทึกวันลาแนบไม่สำเร็จ');
+          }
+          if ((bundleRes.duplicateOtNames || []).length > 0) {
+            remoteWarnings.push(`ข้ามช่วยงานซ้ำในชีท: ${bundleRes.duplicateOtNames!.join(', ')}`);
+          } else if (!bundleRes.otOk && newOtEntries.length > 0) {
+            remoteWarnings.push('บันทึกรายการช่วยงานแนบไม่สำเร็จ');
+          }
+
+          if (remoteWarnings.length > 0) {
+            showToast(`${baseSuccessMsg} (${remoteWarnings.join(' • ')})`, 'info');
+          } else {
+            showToast(`${baseSuccessMsg} (ยืนยันบันทึกลง Google Sheets แล้ว)`, 'success');
+          }
+          return true;
         }
-        return true;
+
+        if (targetSheetId) {
+          const token = await getAccessToken();
+          if (!token) {
+            showToast(
+              'ไม่สามารถบันทึกลง Google Sheets ได้: ยังไม่ได้ตั้งค่า Web App URL (/exec) หรือยังไม่ได้เข้าสู่ระบบ Google',
+              'error'
+            );
+            return false;
+          }
+
+          const wRes = await appendDailyWorkloadToSheetDetailed(token, targetSheetId, entry);
+          if (!wRes.ok) {
+            if (wRes.duplicateConflict) {
+              await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+              showToast(
+                wRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: แผนก ${entry.clinic} วันที่ ${formatThaiShortDate(entry.date)} กะเวลา "${entry.shift}" มีข้อมูลใน Google Sheets แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกลง Google Sheets ผ่าน OAuth ไม่สำเร็จ: ${wRes.error || 'ตรวจสอบสิทธิ์การแก้ไขชีท'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
+            }
+            return false;
+          }
+
+          const confirmedLeaves: LeaveRecord[] = [];
+          const oauthWarnings = [...warningParts];
+          for (const lv of newLeaveEntries) {
+            const lr = await appendLeaveToSheetDetailed(token, targetSheetId, lv);
+            if (lr.ok) {
+              confirmedLeaves.push(lv);
+            } else if (lr.duplicateConflict) {
+              oauthWarnings.push(`ข้ามวันลาซ้ำ: ${lv.staffName}`);
+            } else {
+              oauthWarnings.push(`บันทึกวันลาไม่สำเร็จ (${lv.staffName})`);
+            }
+          }
+
+          const confirmedOt: OTAttendance[] = [];
+          for (const otItem of newOtEntries) {
+            const or = await appendOTToSheetDetailed(token, targetSheetId, otItem);
+            if (or.ok) {
+              confirmedOt.push(otItem);
+            } else if (or.duplicateConflict) {
+              oauthWarnings.push(`ข้ามช่วยงานซ้ำ: ${otItem.staffName}`);
+            } else {
+              oauthWarnings.push(`บันทึกรายการช่วยงานไม่สำเร็จ (${otItem.staffName})`);
+            }
+          }
+
+          commitWorkloadLocally([entry], confirmedLeaves, confirmedOt);
+          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addWorkloads', {
+              workloads: [entry],
+              leaves: confirmedLeaves,
+              ot: confirmedOt,
+            });
+          }
+
+          if (oauthWarnings.length > 0) {
+            showToast(`${baseSuccessMsg} (${oauthWarnings.join(' • ')})`, 'info');
+          } else {
+            showToast(`${baseSuccessMsg} (ยืนยันบันทึกลง Google Sheets แล้ว)`, 'success');
+          }
+          return true;
+        }
+
+        return false;
       });
     } finally {
       savingWorkloadSlotsRef.current.delete(entrySlotKey);
@@ -2051,178 +2159,213 @@ export default function App() {
         warningParts.push(`ข้ามช่วยปฏิบัติงานซ้ำ: ${skippedOtNames.join(', ')}`);
       }
 
-      entries.forEach(clearWorkloadTombstone);
-      markWorkloadsRecentlySaved(entries);
-      enqueuePendingOutboxWorkloads(entries);
-      if (newLeaveEntries.length > 0) {
-        markLeavesRecentlySaved(newLeaveEntries);
-        enqueuePendingOutboxLeaves(newLeaveEntries);
-      }
-      if (newOtEntries.length > 0) {
-        markOtRecentlySaved(newOtEntries);
-        enqueuePendingOutboxOt(newOtEntries);
-      }
-
-      mutationSeqRef.current += 1;
-      const baseDb = dbRef.current;
-      const nextDb = {
-        ...baseDb,
-        workloads: [...entries, ...baseDb.workloads],
-        leaves: deduplicateLeaves([...newLeaveEntries, ...baseDb.leaves]),
-        ot: [...newOtEntries, ...baseDb.ot],
-      };
-      dbRef.current = nextDb;
-      setDb(nextDb);
-
       const subCount = entries.filter(e => e.recordType === 'PREMIUM_SUB').length;
       const batchOffStaffCount = entries.reduce((sum, e) => sum + getWorkloadOffDutyStaff(e).length, 0);
       const offSuffix = batchOffStaffCount > 0 ? ` (Off เวรรายวัน ${batchOffStaffCount} คน)` : '';
-      const successMsg = isOffDutyWorkload(primaryEntry)
+      const baseSuccessMsg = isOffDutyWorkload(primaryEntry)
         ? `บันทึกสถานะ Off เวร ${PREMIUM_CLINIC_GROUP} สำเร็จ!`
         : subCount > 0
         ? `บันทึกข้อมูล ${PREMIUM_CLINIC_GROUP} (${subCount} แผนกย่อย)${offSuffix} สำเร็จ!`
         : `บันทึกข้อมูล ${PREMIUM_CLINIC_GROUP}${offSuffix} สำเร็จ!`;
-      if (warningParts.length > 0) {
-        showToast(`${successMsg} (${warningParts.join(' • ')})`, 'info');
-      } else {
-        showToast(successMsg, 'success');
+
+      const commitBatchLocally = (
+        confirmedW: DailyWorkload[],
+        confirmedL: LeaveRecord[],
+        confirmedO: OTAttendance[]
+      ) => {
+        confirmedW.forEach((w) => clearWorkloadTombstone(w));
+        if (confirmedW.length > 0) markWorkloadsRecentlySaved(confirmedW);
+        confirmedL.forEach((l) => clearLeaveTombstone(l));
+        if (confirmedL.length > 0) markLeavesRecentlySaved(confirmedL);
+        confirmedO.forEach((o) => clearOtTombstone(o));
+        if (confirmedO.length > 0) markOtRecentlySaved(confirmedO);
+        mutationSeqRef.current += 1;
+        const baseDb = dbRef.current;
+        const nextDb = {
+          ...baseDb,
+          workloads: [...confirmedW, ...baseDb.workloads],
+          leaves: deduplicateLeaves([...confirmedL, ...baseDb.leaves]),
+          ot: [...confirmedO, ...baseDb.ot],
+        };
+        dbRef.current = nextDb;
+        setDb(nextDb);
+      };
+
+      const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
+      const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+
+      if (!initialGasUrl && !initialSheetId) {
+        commitBatchLocally(entries, newLeaveEntries, newOtEntries);
+        if (warningParts.length > 0) {
+          showToast(`${baseSuccessMsg} (${warningParts.join(' • ')})`, 'info');
+        } else {
+          showToast(baseSuccessMsg, 'success');
+        }
+        return true;
       }
 
       return await enqueueSheetOperation(async () => {
-        const srvRes = (await propagateServerMutation('addWorkloads', {
-          workloads: entries,
-          leaves: newLeaveEntries,
-          ot: newOtEntries,
-        })) as any;
-
-        if (srvRes && srvRes.duplicateWorkloadsRejected) {
-          entries.forEach(removeWorkloadRecentlySaved);
-          markWorkloadOutboxSynced(entries);
-          if (srvRes.duplicateLeavesRejected && newLeaveEntries.length > 0) {
-            newLeaveEntries.forEach(removeLeaveRecentlySaved);
-            markLeaveOutboxSynced(newLeaveEntries);
-          }
-          if (srvRes.duplicateOtRejected && newOtEntries.length > 0) {
-            newOtEntries.forEach(removeOtRecentlySaved);
-            markOtOutboxSynced(newOtEntries);
-          }
-          showToast(
-            `ไม่สามารถบันทึกซ้ำได้: ข้อมูล ${PREMIUM_CLINIC_GROUP} วันที่ ${formatThaiShortDate(primaryEntry.date)} กะเวลา "${primaryEntry.shift}" มีผู้บันทึกแล้ว (ซิงค์ข้อมูลล่าสุดให้ตรงกันแล้ว)`,
-            'error'
-          );
-          return false;
-        }
-
-        const effectiveLeavesToPush = srvRes?.duplicateLeavesRejected
-          ? newLeaveEntries.filter((nl) => !(srvRes.skippedLeaves || []).includes(nl.staffName))
-          : newLeaveEntries;
-        const effectiveOtToPush = srvRes?.duplicateOtRejected
-          ? newOtEntries.filter((no) => !(srvRes.skippedOt || []).includes(no.staffName))
-          : newOtEntries;
-
-        if (srvRes?.duplicateLeavesRejected) {
-          const skippedL = newLeaveEntries.filter((nl) => !effectiveLeavesToPush.includes(nl));
-          if (skippedL.length > 0) {
-            skippedL.forEach(removeLeaveRecentlySaved);
-            markLeaveOutboxSynced(skippedL);
-          }
-        }
-        if (srvRes?.duplicateOtRejected) {
-          const skippedO = newOtEntries.filter((no) => !effectiveOtToPush.includes(no));
-          if (skippedO.length > 0) {
-            skippedO.forEach(removeOtRecentlySaved);
-            markOtOutboxSynced(skippedO);
-          }
-        }
-        if (srvRes?.duplicateLeavesRejected || srvRes?.duplicateOtRejected) {
-          const dupMsg = [
-            srvRes?.duplicateLeavesRejected ? `วันลาซ้ำ (${(srvRes.skippedLeaves || []).join(', ')})` : '',
-            srvRes?.duplicateOtRejected ? `OT ซ้ำ (${(srvRes.skippedOt || []).join(', ')})` : '',
-          ]
-            .filter(Boolean)
-            .join(' • ');
-          if (dupMsg) {
-            showToast(`บันทึกภาระงานแล้ว แต่ข้ามรายการที่ซ้ำจากผู้ใช้อื่น: ${dupMsg}`, 'info');
-          }
-        }
-
         const targetGasUrl = (dbRef.current.settings.gasUrl || '').trim();
         const targetSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
 
         if (targetGasUrl) {
           const bundleRes = await appendBundleViaAppsScriptDetailed(targetGasUrl, {
             workloads: entries,
-            leaves: effectiveLeavesToPush,
-            ot: effectiveOtToPush,
+            leaves: newLeaveEntries,
+            ot: newOtEntries,
             includeReadAll: true,
           });
-          if (bundleRes.workloadsOk) markWorkloadOutboxSynced(entries);
-          if (bundleRes.leavesOk && effectiveLeavesToPush.length > 0) {
-            markLeaveOutboxSynced(effectiveLeavesToPush);
-          }
-          if (bundleRes.otOk && effectiveOtToPush.length > 0) {
-            markOtOutboxSynced(effectiveOtToPush);
-          }
-          const syncRes = await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-          const stillPendingW = entries.some((ew) =>
-            getPendingOutboxWorkloads().some((pw) => pw.id === ew.id)
-          );
-          const stillPendingL = effectiveLeavesToPush.some((nl) =>
-            getPendingOutboxLeaves().some((pl) => pl.id === nl.id)
-          );
-          const stillPendingO = effectiveOtToPush.some((no) =>
-            getPendingOutboxOt().some((po) => po.id === no.id)
-          );
-          if (!bundleRes.ok && (stillPendingW || stillPendingL || stillPendingO)) {
-            const errDetail = bundleRes.error || syncRes.error || 'ตรวจสอบการเชื่อมต่อ Google Sheets';
-            showToast(`บันทึกในระบบแล้ว แต่ส่งขึ้น Google Sheet ไม่ครบถ้วน: ${errDetail}`, 'error');
-          }
-        } else if (targetSheetId) {
-          const token = await getAccessToken();
-          if (token) {
-            const [wOk, lResults, oResults] = await Promise.all([
-              appendDailyWorkloadToSheet(token, targetSheetId, entries).then((ok) => {
-                if (ok) markWorkloadOutboxSynced(entries);
-                return ok;
-              }),
-              Promise.all(
-                effectiveLeavesToPush.map((l) =>
-                  appendLeaveToSheet(token, targetSheetId, l).then((ok) => {
-                    if (ok) markLeaveOutboxSynced([l]);
-                    return ok;
-                  })
-                )
-              ),
-              Promise.all(
-                effectiveOtToPush.map((o) =>
-                  appendOTToSheet(token, targetSheetId, o).then((ok) => {
-                    if (ok) markOtOutboxSynced([o]);
-                    return ok;
-                  })
-                )
-              ),
-            ]);
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            const anyFailed =
-              !wOk || lResults.some((ok) => !ok) || oResults.some((ok) => !ok);
-            const stillPendingW = entries.some((ew) =>
-              getPendingOutboxWorkloads().some((pw) => pw.id === ew.id)
-            );
-            const stillPendingL = effectiveLeavesToPush.some((nl) =>
-              getPendingOutboxLeaves().some((pl) => pl.id === nl.id)
-            );
-            const stillPendingO = effectiveOtToPush.some((no) =>
-              getPendingOutboxOt().some((po) => po.id === no.id)
-            );
-            if (anyFailed && (stillPendingW || stillPendingL || stillPendingO)) {
-              showToast('บันทึกในระบบแล้ว แต่ส่งขึ้น Google Sheet ผ่าน OAuth ไม่ครบถ้วน กรุณากดซิงค์อีกครั้ง', 'error');
+
+          if (!bundleRes.ok) {
+            if (bundleRes.workloadsDuplicateConflict) {
+              if (bundleRes.readAll) {
+                await applyReadAllResponse(bundleRes.readAll, targetGasUrl);
+              } else {
+                await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+              }
+              showToast(
+                bundleRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: ข้อมูล ${PREMIUM_CLINIC_GROUP} วันที่ ${formatThaiShortDate(primaryEntry.date)} กะเวลา "${primaryEntry.shift}" มีใน Google Sheets แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกลง Google Sheets ไม่สำเร็จ: ${bundleRes.error || 'ตรวจสอบการเชื่อมต่ออินเทอร์เน็ตหรือ Web App URL'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่อีกครั้ง)`,
+                'error'
+              );
             }
-          } else {
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            showToast('บันทึกข้อมูลไว้ในระบบแล้ว (กรุณาวาง Web App URL /exec ใน "ตั้งค่าลิงก์ชีท" เพื่อให้ส่งขึ้น Google Sheet อัตโนมัติ)', 'info');
+            return false;
           }
+
+          const dupLeaveSet = new Set(
+            (bundleRes.duplicateLeaveNames || []).map((n) => normalizeStaffNameKey(n))
+          );
+          const dupOtSet = new Set(
+            (bundleRes.duplicateOtNames || []).map((n) => normalizeStaffNameKey(n))
+          );
+          const confirmedLeaves = bundleRes.leavesOk
+            ? newLeaveEntries.filter((l) => !dupLeaveSet.has(normalizeStaffNameKey(l.staffName)))
+            : [];
+          const confirmedOt = bundleRes.otOk
+            ? newOtEntries.filter((o) => !dupOtSet.has(normalizeStaffNameKey(o.staffName)))
+            : [];
+
+          entries.forEach(clearWorkloadTombstone);
+          markWorkloadsRecentlySaved(entries);
+          confirmedLeaves.forEach(clearLeaveTombstone);
+          if (confirmedLeaves.length > 0) markLeavesRecentlySaved(confirmedLeaves);
+          confirmedOt.forEach(clearOtTombstone);
+          if (confirmedOt.length > 0) markOtRecentlySaved(confirmedOt);
+          mutationSeqRef.current += 1;
+
+          if (bundleRes.readAll) {
+            await applyReadAllResponse(bundleRes.readAll, targetGasUrl);
+          } else {
+            commitBatchLocally(entries, confirmedLeaves, confirmedOt);
+            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+          }
+
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addWorkloads', {
+              workloads: entries,
+              leaves: confirmedLeaves,
+              ot: confirmedOt,
+            });
+          }
+
+          const remoteWarnings = [...warningParts];
+          if ((bundleRes.duplicateLeaveNames || []).length > 0) {
+            remoteWarnings.push(`ข้ามวันลาซ้ำในชีท: ${bundleRes.duplicateLeaveNames!.join(', ')}`);
+          } else if (!bundleRes.leavesOk && newLeaveEntries.length > 0) {
+            remoteWarnings.push('บันทึกวันลาแนบไม่สำเร็จ');
+          }
+          if ((bundleRes.duplicateOtNames || []).length > 0) {
+            remoteWarnings.push(`ข้ามช่วยงานซ้ำในชีท: ${bundleRes.duplicateOtNames!.join(', ')}`);
+          } else if (!bundleRes.otOk && newOtEntries.length > 0) {
+            remoteWarnings.push('บันทึกรายการช่วยงานแนบไม่สำเร็จ');
+          }
+
+          if (remoteWarnings.length > 0) {
+            showToast(`${baseSuccessMsg} (${remoteWarnings.join(' • ')})`, 'info');
+          } else {
+            showToast(`${baseSuccessMsg} (ยืนยันบันทึกลง Google Sheets แล้ว)`, 'success');
+          }
+          return true;
         }
-        return true;
+
+        if (targetSheetId) {
+          const token = await getAccessToken();
+          if (!token) {
+            showToast(
+              'ไม่สามารถบันทึกลง Google Sheets ได้: ยังไม่ได้ตั้งค่า Web App URL (/exec) หรือยังไม่ได้เข้าสู่ระบบ Google',
+              'error'
+            );
+            return false;
+          }
+
+          const wRes = await appendDailyWorkloadToSheetDetailed(token, targetSheetId, entries);
+          if (!wRes.ok) {
+            if (wRes.duplicateConflict) {
+              await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+              showToast(
+                wRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: ข้อมูล ${PREMIUM_CLINIC_GROUP} วันที่ ${formatThaiShortDate(primaryEntry.date)} กะเวลา "${primaryEntry.shift}" มีใน Google Sheets แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกลง Google Sheets ผ่าน OAuth ไม่สำเร็จ: ${wRes.error || 'ตรวจสอบสิทธิ์การแก้ไขชีท'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
+            }
+            return false;
+          }
+
+          const confirmedLeaves: LeaveRecord[] = [];
+          const oauthWarnings = [...warningParts];
+          for (const lv of newLeaveEntries) {
+            const lr = await appendLeaveToSheetDetailed(token, targetSheetId, lv);
+            if (lr.ok) {
+              confirmedLeaves.push(lv);
+            } else if (lr.duplicateConflict) {
+              oauthWarnings.push(`ข้ามวันลาซ้ำ: ${lv.staffName}`);
+            } else {
+              oauthWarnings.push(`บันทึกวันลาไม่สำเร็จ (${lv.staffName})`);
+            }
+          }
+
+          const confirmedOt: OTAttendance[] = [];
+          for (const otItem of newOtEntries) {
+            const or = await appendOTToSheetDetailed(token, targetSheetId, otItem);
+            if (or.ok) {
+              confirmedOt.push(otItem);
+            } else if (or.duplicateConflict) {
+              oauthWarnings.push(`ข้ามช่วยงานซ้ำ: ${otItem.staffName}`);
+            } else {
+              oauthWarnings.push(`บันทึกรายการช่วยงานไม่สำเร็จ (${otItem.staffName})`);
+            }
+          }
+
+          commitBatchLocally(entries, confirmedLeaves, confirmedOt);
+          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addWorkloads', {
+              workloads: entries,
+              leaves: confirmedLeaves,
+              ot: confirmedOt,
+            });
+          }
+
+          if (oauthWarnings.length > 0) {
+            showToast(`${baseSuccessMsg} (${oauthWarnings.join(' • ')})`, 'info');
+          } else {
+            showToast(`${baseSuccessMsg} (ยืนยันบันทึกลง Google Sheets แล้ว)`, 'success');
+          }
+          return true;
+        }
+
+        return false;
       });
     } finally {
       batchSlots.forEach((s) => savingWorkloadSlotsRef.current.delete(s));
@@ -2692,22 +2835,22 @@ export default function App() {
     );
   };
 
-  // Handler: Adjust Saved Patient Counts (Accessible by General Users & Admins — staffing/metadata locked)
-  const handleAdjustWorkloadPatients = (
+  // Handler: Adjust Saved Patient Counts (Accessible by General Users & Admins — staffing/metadata locked, updates single row in-place)
+  const handleAdjustWorkloadPatients = async (
     target: DailyWorkload,
     patch: AdjustPatientPatch,
     adjusterName: string,
     reason: string
-  ) => {
+  ): Promise<boolean> => {
     const cleanAdjuster = adjusterName.trim();
     const cleanReason = reason.trim();
     if (!cleanAdjuster) {
       showToast('กรุณาระบุชื่อผู้ปรับยอดผู้ป่วย', 'error');
-      return;
+      return false;
     }
     if (!cleanReason) {
       showToast('กรุณาระบุเหตุผลการปรับยอดผู้ป่วย', 'error');
-      return;
+      return false;
     }
 
     const baseDb = dbRef.current;
@@ -2725,7 +2868,7 @@ export default function App() {
       isPremiumPoolClinicName(prevItem.clinic)
     ) {
       showToast('รายการ Off เวร หรือแถวกำลังคนรวม ไม่อนุญาตให้ปรับยอดผู้ป่วยทั่วไป', 'error');
-      return;
+      return false;
     }
 
     const isRef = isReferralWorkload(prevItem);
@@ -2784,90 +2927,118 @@ export default function App() {
       reason: cleanReason,
       editedBy: cleanAdjuster,
     };
-    enqueuePendingOutboxAuditLogs([auditEntry]);
 
-    const nextWorkloads = baseDb.workloads.some((w) => w.id === prevItem.id)
-      ? baseDb.workloads.map((w) => (w.id === prevItem.id ? stamped : w))
-      : [stamped, ...baseDb.workloads];
+    const applyCommittedAdjustment = (syncedOverride?: AppDatabase) => {
+      const current = dbRef.current;
+      const nextWorkloads = current.workloads.some((w) => w.id === prevItem.id)
+        ? current.workloads.map((w) => (w.id === prevItem.id ? stamped : w))
+        : [stamped, ...current.workloads];
+      const prevWasInOutbox = getPendingOutboxWorkloads().some(
+        (w) => w.id === prevItem.id || getWorkloadKey(w) === getWorkloadKey(prevItem)
+      );
+      removeWorkloadRecentlySaved(prevItem);
+      if (prevWasInOutbox) {
+        markWorkloadOutboxSynced([prevItem]);
+        enqueuePendingOutboxWorkloads([stamped]);
+      }
+      const oldKey = getWorkloadKey(prevItem);
+      const newKey = getWorkloadKey(stamped);
+      if (oldKey !== newKey && !nextWorkloads.some((w) => getWorkloadKey(w) === oldKey)) {
+        recordDeletedWorkloadTombstone(prevItem);
+      }
+      clearWorkloadTombstone(stamped);
+      markWorkloadsRecentlySaved([stamped]);
+      mutationSeqRef.current += 1;
 
-    const prevWasInOutbox = getPendingOutboxWorkloads().some(
-      (w) => w.id === prevItem.id || getWorkloadKey(w) === getWorkloadKey(prevItem)
-    );
-    removeWorkloadRecentlySaved(prevItem);
-    if (prevWasInOutbox) {
-      markWorkloadOutboxSynced([prevItem]);
-      enqueuePendingOutboxWorkloads([stamped]);
-    }
-    const oldKey = getWorkloadKey(prevItem);
-    const newKey = getWorkloadKey(stamped);
-    if (oldKey !== newKey && !nextWorkloads.some((w) => getWorkloadKey(w) === oldKey)) {
-      recordDeletedWorkloadTombstone(prevItem);
-    }
-    clearWorkloadTombstone(stamped);
-    markWorkloadsRecentlySaved([stamped]);
-
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markWorkloadsDirty();
-    const nextDb: AppDatabase = {
-      ...baseDb,
-      workloads: nextWorkloads,
-      auditLogs: [auditEntry, ...(baseDb.auditLogs || [])],
+      const finalDb: AppDatabase = syncedOverride || {
+        ...current,
+        workloads: nextWorkloads,
+        auditLogs: [auditEntry, ...(current.auditLogs || [])],
+      };
+      dbRef.current = finalDb;
+      setDb(finalDb);
+      if (syncedOverride) {
+        lastSyncEpochRef.current = Date.now();
+        setLastSyncedAt(formatSyncTime());
+      }
     };
-    dbRef.current = nextDb;
-    setDb(nextDb);
 
-    showToast(
-      `ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) พร้อมซิงค์ระบบแล้ว`,
-      'success'
-    );
+    const initialGasUrl = (baseDb.settings.gasUrl || '').trim();
+    const initialSheetId = (baseDb.settings.spreadsheetId || '').trim();
 
-    void enqueueSheetOperation(async () => {
+    if (!initialGasUrl && !initialSheetId) {
+      enqueuePendingOutboxAuditLogs([auditEntry]);
+      applyCommittedAdjustment();
+      if (isServerBackendAvailable()) {
+        void propagateServerMutation('adjustWorkloadPatients', {
+          target: prevItem,
+          updated: stamped,
+          auditEntry,
+        });
+      }
+      showToast(`ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) เรียบร้อยแล้ว`, 'success');
+      return true;
+    }
+
+    return await enqueueSheetOperation(async () => {
       await waitForInFlightWorkloadAppends();
-      await propagateServerMutation('adjustWorkloadPatients', {
-        target: prevItem,
-        updated: stamped,
-        auditEntry,
-      });
       const latestDb = dbRef.current;
       const targetGasUrl = (latestDb.settings.gasUrl || '').trim();
       const targetSheetId = (latestDb.settings.spreadsheetId || '').trim();
       const pin = unlockedAdminPinRef.current;
+
+      const candidateWorkloads = latestDb.workloads.some((w) => w.id === prevItem.id)
+        ? latestDb.workloads.map((w) => (w.id === prevItem.id ? stamped : w))
+        : [stamped, ...latestDb.workloads];
+      const candidateDb: AppDatabase = {
+        ...latestDb,
+        workloads: candidateWorkloads,
+        auditLogs: [auditEntry, ...(latestDb.auditLogs || [])],
+      };
+
+      let lastErrMsg = '';
 
       if (targetGasUrl) {
         const adjRes = await pushPublicWorkloadPatientAdjustmentViaAppsScript({
           gasUrl: targetGasUrl,
           target: prevItem,
           updated: stamped,
-          db: latestDb,
+          db: candidateDb,
           auditEntry,
-          expectedDirtyVersion: dirtyVer,
         });
 
-        if (
-          adjRes.syncedDb &&
-          mutationSeqRef.current === opSeq &&
-          (adjRes.ok || adjRes.notFound)
-        ) {
-          dbRef.current = adjRes.syncedDb;
-          setDb(adjRes.syncedDb);
-          lastSyncEpochRef.current = Date.now();
-          setLastSyncedAt(formatSyncTime());
-          await broadcastSyncedSnapshot(adjRes.syncedDb);
-        }
-
         if (adjRes.ok) {
-          lastSyncEpochRef.current = Date.now();
-          setLastSyncedAt(formatSyncTime());
-          return;
+          applyCommittedAdjustment(adjRes.syncedDb);
+          if (adjRes.syncedDb) {
+            await broadcastSyncedSnapshot(adjRes.syncedDb, 'gas');
+          }
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('adjustWorkloadPatients', {
+              target: prevItem,
+              updated: stamped,
+              auditEntry,
+            });
+          }
+          showToast(
+            `ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) ลง Google Sheets สำเร็จ`,
+            'success'
+          );
+          return true;
         }
 
         if (adjRes.notFound) {
+          if (adjRes.syncedDb) {
+            dbRef.current = adjRes.syncedDb;
+            setDb(adjRes.syncedDb);
+            lastSyncEpochRef.current = Date.now();
+            setLastSyncedAt(formatSyncTime());
+            await broadcastSyncedSnapshot(adjRes.syncedDb, 'gas');
+          }
           showToast(
             adjRes.error || 'ไม่พบรายการเดิมใน Google Sheets ระบบซิงค์ข้อมูลล่าสุดให้แล้ว',
-            'info'
+            'error'
           );
-          return;
+          return false;
         }
 
         if (adjRes.unsupportedAction && isAdmin && pin) {
@@ -2878,51 +3049,32 @@ export default function App() {
             table: 'workloads',
             target: prevItem,
             updated: stamped,
-            db: latestDb,
+            db: candidateDb,
             auditEntry,
-            expectedDirtyVersion: dirtyVer,
             insertIfMissing: false,
           });
-          if (
-            adminFallbackRes.syncedDb &&
-            mutationSeqRef.current === opSeq &&
-            adminFallbackRes.ok
-          ) {
-            dbRef.current = adminFallbackRes.syncedDb;
-            setDb(adminFallbackRes.syncedDb);
-            lastSyncEpochRef.current = Date.now();
-            setLastSyncedAt(formatSyncTime());
-            await broadcastSyncedSnapshot(adminFallbackRes.syncedDb);
-          }
           if (adminFallbackRes.ok) {
-            return;
+            applyCommittedAdjustment(adminFallbackRes.syncedDb);
+            if (adminFallbackRes.syncedDb) {
+              await broadcastSyncedSnapshot(adminFallbackRes.syncedDb, 'gas');
+            }
+            if (isServerBackendAvailable()) {
+              void propagateServerMutation('adjustWorkloadPatients', {
+                target: prevItem,
+                updated: stamped,
+                auditEntry,
+              });
+            }
+            showToast(
+              `ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) ลง Google Sheets สำเร็จ`,
+              'success'
+            );
+            return true;
           }
+          if (adminFallbackRes.error) lastErrMsg = adminFallbackRes.error;
         }
 
-        const token = await getAccessToken();
-        if (token && targetSheetId) {
-          const oauthRes = await pushTargetedAdminRowViaOAuth({
-            accessToken: token,
-            spreadsheetId: targetSheetId,
-            action: 'updateWorkload',
-            table: 'workloads',
-            target: prevItem,
-            updated: stamped,
-            insertIfMissing: false,
-            auditEntry,
-            expectedDirtyVersion: dirtyVer,
-          });
-          if (oauthRes.ok) {
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            return;
-          }
-        }
-
-        showToast(
-          `ปรับยอดบนหน้าเว็บแล้ว แต่บันทึกลง Google Sheet ไม่สำเร็จ: ${adjRes.error || 'กรุณาตรวจสอบ Web App URL / Code.gs'}`,
-          'error'
-        );
-        return;
+        if (adjRes.error) lastErrMsg = adjRes.error;
       }
 
       if (targetSheetId) {
@@ -2937,21 +3089,34 @@ export default function App() {
             updated: stamped,
             insertIfMissing: false,
             auditEntry,
-            expectedDirtyVersion: dirtyVer,
           });
           if (oauthRes.ok) {
+            applyCommittedAdjustment();
             await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            return;
+            if (isServerBackendAvailable()) {
+              void propagateServerMutation('adjustWorkloadPatients', {
+                target: prevItem,
+                updated: stamped,
+                auditEntry,
+              });
+            }
+            showToast(
+              `ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) ลง Google Sheets สำเร็จ`,
+              'success'
+            );
+            return true;
           }
-          showToast(
-            `ปรับยอดบนหน้าเว็บแล้ว แต่เขียนทับ Google Sheet ไม่สำเร็จ: ${oauthRes.error || 'OAuth error'}`,
-            'error'
-          );
-          return;
+          if (oauthRes.error) lastErrMsg = oauthRes.error;
+        } else if (!targetGasUrl) {
+          lastErrMsg = 'ยังไม่ได้ตั้งค่า Web App URL (/exec) หรือเข้าสู่ระบบ Google (OAuth)';
         }
       }
 
-      await recordAuditToSheet(auditEntry);
+      showToast(
+        `ปรับยอดผู้ป่วยลง Google Sheets ไม่สำเร็จ: ${lastErrMsg || 'กรุณาตรวจสอบการเชื่อมต่อ / Web App URL (/exec)'} (ข้อมูลเดิมยังไม่เปลี่ยนแปลง กรุณากดบันทึกใหม่)`,
+        'error'
+      );
+      return false;
     });
   };
 
@@ -3054,63 +3219,122 @@ export default function App() {
 
     savingLeaveSlotsRef.current.add(slotKey);
     try {
-      clearLeaveTombstone(normalizedLeave);
-      markLeavesRecentlySaved([normalizedLeave]);
-      enqueuePendingOutboxLeaves([normalizedLeave]);
-      mutationSeqRef.current += 1;
-      const baseDb = dbRef.current;
-      const nextDb = {
-        ...baseDb,
-        leaves: deduplicateLeaves([normalizedLeave, ...baseDb.leaves]),
+      const commitLeaveLocally = (lv: LeaveRecord) => {
+        clearLeaveTombstone(lv);
+        markLeavesRecentlySaved([lv]);
+        mutationSeqRef.current += 1;
+        const baseDb = dbRef.current;
+        const nextDb = {
+          ...baseDb,
+          leaves: deduplicateLeaves([lv, ...baseDb.leaves]),
+        };
+        dbRef.current = nextDb;
+        setDb(nextDb);
       };
-      dbRef.current = nextDb;
-      setDb(nextDb);
-      showToast(`บันทึกวันลา ${normalizedLeave.staffName} สำเร็จ!`, 'success');
+
+      const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
+      const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+
+      if (!initialGasUrl && !initialSheetId) {
+        commitLeaveLocally(normalizedLeave);
+        if (isServerBackendAvailable()) {
+          void propagateServerMutation('addLeave', { leave: normalizedLeave });
+        }
+        showToast(`บันทึกวันลา ${normalizedLeave.staffName} สำเร็จ!`, 'success');
+        return true;
+      }
 
       return await enqueueSheetOperation(async () => {
-        const srvRes = (await propagateServerMutation('addLeave', { leave: normalizedLeave })) as any;
-        if (srvRes && (srvRes.duplicateRejected || srvRes.missingReasonRejected)) {
-          markLeaveOutboxSynced([normalizedLeave]);
-          removeLeaveRecentlySaved(normalizedLeave);
-          showToast(
-            srvRes.missingReasonRejected
-              ? `กรุณาระบุเหตุผลการลา สำหรับ "${normalizedLeave.leaveType}" ก่อนบันทึก`
-              : `ไม่สามารถบันทึกซ้ำได้: ${cleanName} มีประวัติการลาในวันที่ซ้ำซ้อนอยู่แล้ว (ซิงค์ข้อมูลล่าสุดให้ตรงกันแล้ว)`,
-            'error'
-          );
-          return false;
-        }
-
         const targetGasUrl = (dbRef.current.settings.gasUrl || '').trim();
         const targetSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
 
         if (targetGasUrl) {
-          const appendRes = await appendViaAppsScriptDetailed(targetGasUrl, 'appendLeave', normalizedLeave);
-          if (appendRes.ok) markLeaveOutboxSynced([normalizedLeave]);
-          const syncRes = await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-          const stillPending = getPendingOutboxLeaves().some((l) => l.id === normalizedLeave.id);
-          if (!appendRes.ok && stillPending) {
+          const appendRes = await appendViaAppsScriptDetailed(
+            targetGasUrl,
+            'appendLeave',
+            normalizedLeave,
+            { includeReadAll: true }
+          );
+          if (!appendRes.ok) {
+            if (appendRes.duplicateConflict) {
+              if (appendRes.readAll) {
+                await applyReadAllResponse(appendRes.readAll, targetGasUrl);
+              } else {
+                await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+              }
+              showToast(
+                appendRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: ${cleanName} มีประวัติการลาในวันที่ซ้ำซ้อนอยู่ใน Google Sheets แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกวันลาลง Google Sheets ไม่สำเร็จ: ${appendRes.error || 'ตรวจสอบการเชื่อมต่อ'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
+            }
+            return false;
+          }
+
+          clearLeaveTombstone(normalizedLeave);
+          markLeavesRecentlySaved([normalizedLeave]);
+          mutationSeqRef.current += 1;
+
+          if (appendRes.readAll) {
+            await applyReadAllResponse(appendRes.readAll, targetGasUrl);
+          } else {
+            commitLeaveLocally(normalizedLeave);
+            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+          }
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addLeave', { leave: normalizedLeave });
+          }
+          showToast(
+            `บันทึกวันลา ${normalizedLeave.staffName} ลง Google Sheets สำเร็จ!`,
+            'success'
+          );
+          return true;
+        }
+
+        if (targetSheetId) {
+          const token = await getAccessToken();
+          if (!token) {
             showToast(
-              `บันทึกวันลาในระบบแล้ว แต่ส่งขึ้น Google Sheet ไม่สำเร็จ: ${appendRes.error || syncRes.error || 'ตรวจสอบการเชื่อมต่อ Google Sheets'}`,
+              'ไม่สามารถบันทึกวันลาลง Google Sheets ได้: ยังไม่ได้ตั้งค่า Web App URL (/exec) หรือยังไม่ได้เข้าสู่ระบบ Google',
               'error'
             );
+            return false;
           }
-        } else if (targetSheetId) {
-          const token = await getAccessToken();
-          if (token) {
-            const ok = await appendLeaveToSheet(token, targetSheetId, normalizedLeave);
-            if (ok) markLeaveOutboxSynced([normalizedLeave]);
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            const stillPending = getPendingOutboxLeaves().some((l) => l.id === normalizedLeave.id);
-            if (!ok && stillPending) {
-              showToast('บันทึกวันลาในระบบแล้ว แต่ส่งขึ้น Google Sheet ผ่าน OAuth ไม่สำเร็จ กรุณากดซิงค์อีกครั้ง', 'error');
+          const oauthRes = await appendLeaveToSheetDetailed(token, targetSheetId, normalizedLeave);
+          if (!oauthRes.ok) {
+            if (oauthRes.duplicateConflict) {
+              await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+              showToast(
+                oauthRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: ${cleanName} มีประวัติการลาในวันที่ซ้ำซ้อนอยู่ใน Google Sheets แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกวันลาลง Google Sheets ผ่าน OAuth ไม่สำเร็จ: ${oauthRes.error || 'OAuth error'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
             }
-          } else {
-            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-            showToast('บันทึกวันลาไว้ในระบบแล้ว (กรุณาวาง Web App URL /exec ใน "ตั้งค่าลิงก์ชีท" เพื่อให้ส่งขึ้น Google Sheet อัตโนมัติ)', 'info');
+            return false;
           }
+          commitLeaveLocally(normalizedLeave);
+          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addLeave', { leave: normalizedLeave });
+          }
+          showToast(
+            `บันทึกวันลา ${normalizedLeave.staffName} ลง Google Sheets สำเร็จ!`,
+            'success'
+          );
+          return true;
         }
-        return true;
+
+        return false;
       });
     } finally {
       savingLeaveSlotsRef.current.delete(slotKey);
@@ -3313,92 +3537,181 @@ export default function App() {
       return false;
     }
 
-    validRecords.forEach(clearOtTombstone);
-    markOtRecentlySaved(validRecords);
-    enqueuePendingOutboxOt(validRecords);
-    mutationSeqRef.current += 1;
-    const baseDb = dbRef.current;
-    const nextDb = {
-      ...baseDb,
-      ot: [...validRecords, ...baseDb.ot],
+    const commitOtLocally = (recs: OTAttendance[]) => {
+      recs.forEach(clearOtTombstone);
+      markOtRecentlySaved(recs);
+      mutationSeqRef.current += 1;
+      const baseDb = dbRef.current;
+      const nextDb = {
+        ...baseDb,
+        ot: [...recs, ...baseDb.ot],
+      };
+      dbRef.current = nextDb;
+      setDb(nextDb);
     };
-    dbRef.current = nextDb;
-    setDb(nextDb);
-    if (duplicateNames.length > 0) {
-      showToast(
-        `บันทึกเวรนอกเวลาจำนวน ${validRecords.length} คนสำเร็จ (ข้ามรายการซ้ำ: ${duplicateNames.join(', ')})`,
-        'info'
-      );
-    } else {
-      showToast(`บันทึกเวรนอกเวลาจำนวน ${validRecords.length} คน เรียบร้อยแล้ว!`, 'success');
+
+    const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
+    const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+
+    if (!initialGasUrl && !initialSheetId) {
+      commitOtLocally(validRecords);
+      if (isServerBackendAvailable()) {
+        void propagateServerMutation('addOt', { records: validRecords });
+      }
+      if (duplicateNames.length > 0) {
+        showToast(
+          `บันทึกเวรนอกเวลาจำนวน ${validRecords.length} คนสำเร็จ (ข้ามรายการซ้ำ: ${duplicateNames.join(', ')})`,
+          'info'
+        );
+      } else {
+        showToast(`บันทึกเวรนอกเวลาจำนวน ${validRecords.length} คน เรียบร้อยแล้ว!`, 'success');
+      }
+      return true;
     }
 
     return await enqueueSheetOperation(async () => {
-      const srvRes = (await propagateServerMutation('addOt', { records: validRecords })) as any;
-      const skippedNames: string[] = Array.isArray(srvRes?.skippedOt) ? srvRes.skippedOt : [];
-      const skippedSet = new Set(skippedNames.map((n) => normalizeStaffNameKey(n)));
-
-      let recordsToPush = validRecords;
-      if (srvRes?.duplicateOtRejected && skippedSet.size > 0) {
-        const rejectedRecords = validRecords.filter((r) => skippedSet.has(normalizeStaffNameKey(r.staffName)));
-        recordsToPush = validRecords.filter((r) => !skippedSet.has(normalizeStaffNameKey(r.staffName)));
-        if (rejectedRecords.length > 0) {
-          rejectedRecords.forEach(removeOtRecentlySaved);
-          markOtOutboxSynced(rejectedRecords);
-        }
-        if (recordsToPush.length === 0) {
-          showToast(
-            `ไม่สามารถบันทึก OT ซ้ำในวันและกะเวลาเดียวกันได้ (${skippedNames.join(', ')}) — ซิงค์ข้อมูลล่าสุดให้ตรงกันแล้ว`,
-            'error'
-          );
-          return false;
-        }
-        showToast(
-          `บันทึกเวรนอกเวลาแล้ว ${recordsToPush.length} คน (ข้ามรายชื่อที่ซ้ำจากผู้ใช้อื่น: ${skippedNames.join(', ')})`,
-          'info'
-        );
-      }
-
       const targetGasUrl = (dbRef.current.settings.gasUrl || '').trim();
       const targetSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
 
       if (targetGasUrl) {
-        const appendRes = await appendViaAppsScriptDetailed(targetGasUrl, 'appendOT', recordsToPush);
-        if (appendRes.ok) markOtOutboxSynced(recordsToPush);
-        const syncRes = await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-        const stillPending = recordsToPush.some((r) =>
-          getPendingOutboxOt().some((po) => po.id === r.id)
+        const appendRes = await appendViaAppsScriptDetailed(
+          targetGasUrl,
+          'appendOT',
+          validRecords,
+          { includeReadAll: true }
         );
-        if (!appendRes.ok && stillPending) {
+        if (!appendRes.ok) {
+          if (appendRes.duplicateConflict) {
+            if (appendRes.readAll) {
+              await applyReadAllResponse(appendRes.readAll, targetGasUrl);
+            } else {
+              await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+            }
+            showToast(
+              appendRes.error ||
+                `ไม่สามารถบันทึก OT ซ้ำในวันและกะเวลาเดียวกันได้ (${validRecords.map((r) => r.staffName).join(', ')})`,
+              'error'
+            );
+          } else {
+            showToast(
+              `บันทึกเวร OT ลง Google Sheets ไม่สำเร็จ: ${appendRes.error || 'ตรวจสอบการเชื่อมต่อ'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+              'error'
+            );
+          }
+          return false;
+        }
+
+        const dupRemoteSet = new Set(
+          (appendRes.duplicateNames || []).map((n) => normalizeStaffNameKey(n))
+        );
+        const savedRecords = validRecords.filter(
+          (r) => !dupRemoteSet.has(normalizeStaffNameKey(r.staffName))
+        );
+        const targetToCommit = savedRecords.length > 0 ? savedRecords : validRecords;
+
+        targetToCommit.forEach(clearOtTombstone);
+        markOtRecentlySaved(targetToCommit);
+        mutationSeqRef.current += 1;
+
+        if (appendRes.readAll) {
+          await applyReadAllResponse(appendRes.readAll, targetGasUrl);
+        } else {
+          commitOtLocally(targetToCommit);
+          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+        }
+        if (isServerBackendAvailable()) {
+          void propagateServerMutation('addOt', { records: targetToCommit });
+        }
+
+        const allSkipped = [...duplicateNames, ...(appendRes.duplicateNames || [])];
+        if (allSkipped.length > 0) {
           showToast(
-            `บันทึกเวร OT ในระบบแล้ว แต่ส่งขึ้น Google Sheet ไม่สำเร็จ: ${appendRes.error || syncRes.error || 'ตรวจสอบการเชื่อมต่อ Google Sheets'}`,
+            `บันทึกเวรนอกเวลาจำนวน ${targetToCommit.length} คน ลง Google Sheets สำเร็จ (ข้ามรายชื่อซ้ำ: ${allSkipped.join(', ')})`,
+            'info'
+          );
+        } else {
+          showToast(
+            `บันทึกเวรนอกเวลาจำนวน ${targetToCommit.length} คน ลง Google Sheets เรียบร้อยแล้ว!`,
+            'success'
+          );
+        }
+        return true;
+      }
+
+      if (targetSheetId) {
+        const token = await getAccessToken();
+        if (!token) {
+          showToast(
+            'ไม่สามารถบันทึกเวร OT ลง Google Sheets ได้: ยังไม่ได้ตั้งค่า Web App URL (/exec) หรือยังไม่ได้เข้าสู่ระบบ Google',
             'error'
           );
+          return false;
         }
-      } else if (targetSheetId) {
-        const token = await getAccessToken();
-        if (token) {
-          const results = await Promise.all(
-            recordsToPush.map((r) =>
-              appendOTToSheet(token, targetSheetId, r).then((ok) => {
-                if (ok) markOtOutboxSynced([r]);
-                return ok;
-              })
-            )
-          );
-          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-          const stillPending = recordsToPush.some((r) =>
-            getPendingOutboxOt().some((po) => po.id === r.id)
-          );
-          if (results.some((ok) => !ok) && stillPending) {
-            showToast('บันทึกเวร OT ในระบบแล้ว แต่ส่งขึ้น Google Sheet ผ่าน OAuth ไม่ครบถ้วน กรุณากดซิงค์อีกครั้ง', 'error');
+
+        const savedRecords: OTAttendance[] = [];
+        const dupRemoteNames: string[] = [];
+        const failedNames: string[] = [];
+        let lastErr = '';
+        let anyDup = false;
+
+        for (const rec of validRecords) {
+          const or = await appendOTToSheetDetailed(token, targetSheetId, rec);
+          if (or.ok) {
+            savedRecords.push(rec);
+          } else if (or.duplicateConflict) {
+            anyDup = true;
+            dupRemoteNames.push(rec.staffName);
+          } else {
+            failedNames.push(rec.staffName);
+            if (or.error) lastErr = or.error;
           }
-        } else {
-          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
-          showToast('บันทึกเวร OT ไว้ในระบบแล้ว (กรุณาวาง Web App URL /exec ใน "ตั้งค่าลิงก์ชีท" เพื่อให้ส่งขึ้น Google Sheet อัตโนมัติ)', 'info');
         }
+
+        if (savedRecords.length === 0) {
+          if (anyDup) {
+            await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+            showToast(
+              `ไม่สามารถบันทึก OT ซ้ำในวันและกะเวลาเดียวกันได้ (${dupRemoteNames.join(', ')})`,
+              'error'
+            );
+          } else {
+            showToast(
+              `บันทึกเวร OT ลง Google Sheets ผ่าน OAuth ไม่สำเร็จ: ${lastErr || 'OAuth error'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+              'error'
+            );
+          }
+          return false;
+        }
+
+        commitOtLocally(savedRecords);
+        await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+        if (isServerBackendAvailable()) {
+          void propagateServerMutation('addOt', { records: savedRecords });
+        }
+
+        const allWarnings: string[] = [];
+        if ([...duplicateNames, ...dupRemoteNames].length > 0) {
+          allWarnings.push(`ข้ามซ้ำ: ${[...duplicateNames, ...dupRemoteNames].join(', ')}`);
+        }
+        if (failedNames.length > 0) {
+          allWarnings.push(`ส่งไม่สำเร็จ: ${failedNames.join(', ')}`);
+        }
+
+        if (allWarnings.length > 0) {
+          showToast(
+            `บันทึกเวรนอกเวลา ${savedRecords.length} คน ลง Google Sheets แล้ว (${allWarnings.join(' • ')})`,
+            'info'
+          );
+        } else {
+          showToast(
+            `บันทึกเวรนอกเวลาจำนวน ${savedRecords.length} คน ลง Google Sheets เรียบร้อยแล้ว!`,
+            'success'
+          );
+        }
+        return true;
       }
-      return true;
+
+      return false;
     });
   };
 
@@ -4919,6 +5232,10 @@ export default function App() {
         isAdmin={isAdmin}
         adminOwnerName={adminOwnerName}
         activeTabLabel={activeTabTitle}
+        isSyncingSheet={isSyncingSheet}
+        lastSyncedAt={lastSyncedAt}
+        sheetConnected={Boolean((db.settings.gasUrl || '').trim() || (db.settings.spreadsheetId || '').trim())}
+        onManualSync={() => void handleSyncSpreadsheet()}
         onLockAdmin={handleLockAdmin}
         onOpenCqi={() => setShowCqiModal(true)}
       />

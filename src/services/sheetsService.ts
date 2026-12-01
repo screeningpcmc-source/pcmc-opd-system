@@ -52,8 +52,10 @@ import {
   isLeaveDuplicateConflict,
   isTrainingLeaveType,
   normalizeLeaveDateStr,
+  normalizeLeaveRange,
   normalizeStaffNameKey,
   parseLeavePeriodFromNote,
+  isOtDuplicateConflict,
 } from '../types';
 import {
   INITIAL_STAFF_LIST,
@@ -301,9 +303,12 @@ function parseSheetOtRecord(r: string[], fallbackId: string, staffList?: StaffMe
   const homeClinic = String(r[4] || '').trim();
   const isLikelyExternal = !matchedStaff && homeClinic === 'ภายนอก OPD';
 
+  const rawDate = String(r[0] || '').trim();
+  const normDate = normalizeWorkloadDateStr(rawDate) || rawDate;
+
   return {
     id: fallbackId,
-    date: String(r[0] || '').trim(),
+    date: normDate,
     shift,
     staffName,
     employeeCode,
@@ -949,6 +954,8 @@ export const loadLocalDatabase = (): AppDatabase => {
       ).map((s: StaffMember) => ({
         ...s,
         position: normalizeStaffPosition(s.position),
+        startDate: s.startDate ? normalizeWorkloadDateStr(s.startDate) || s.startDate : undefined,
+        endDate: s.endDate ? normalizeWorkloadDateStr(s.endDate) || s.endDate : undefined,
       }));
 
       const mergedPremiumClinics =
@@ -978,10 +985,16 @@ export const loadLocalDatabase = (): AppDatabase => {
       const migratedLeaves = (needsDemoPurge
         ? rawLeaves.filter((l) => !isDemoLeaveId(l.id))
         : rawLeaves
-      ).map((l: any) => ({
-        ...l,
-        position: normalizeStaffPosition(l.position),
-      }));
+      ).map((l: any) => {
+        const { start, end } = normalizeLeaveRange(l.startDate, l.endDate);
+        return {
+          ...l,
+          startDate: start || String(l.startDate || '').trim(),
+          endDate: end || start || String(l.endDate || l.startDate || '').trim(),
+          staffName: normalizeStaffNameKey(l.staffName),
+          position: normalizeStaffPosition(l.position),
+        };
+      });
 
       const rawOt: any[] = parsed.ot || INITIAL_OT;
       const migratedOt = (needsDemoPurge
@@ -989,6 +1002,7 @@ export const loadLocalDatabase = (): AppDatabase => {
         : rawOt
       ).map((o: any) => ({
         ...o,
+        date: normalizeWorkloadDateStr(o.date) || String(o.date || '').trim(),
         position: normalizeStaffPosition(o.position),
       }));
 
@@ -1266,18 +1280,30 @@ export const normalizeIncomingServerDb = (
     );
   });
 
-  const migratedLeaves = rawLeaves.map((l: any) => ({
-    ...l,
-    position: normalizeStaffPosition(l.position),
-  }));
+  const migratedLeaves = rawLeaves.map((l: any) => {
+    const { start, end } = normalizeLeaveRange(l.startDate, l.endDate);
+    return {
+      ...l,
+      startDate: start || String(l.startDate || '').trim(),
+      endDate: end || start || String(l.endDate || l.startDate || '').trim(),
+      staffName: normalizeStaffNameKey(l.staffName),
+      position: normalizeStaffPosition(l.position),
+    };
+  });
 
   const migratedOt = rawOt.map((o: any) => ({
     ...o,
+    date: normalizeWorkloadDateStr(o.date) || String(o.date || '').trim(),
     position: normalizeStaffPosition(o.position),
   }));
 
   const hydrated = hydrateUnifiedStaffAndOt(
-    rawStaff.map((s: StaffMember) => ({ ...s, position: normalizeStaffPosition(s.position) })),
+    rawStaff.map((s: StaffMember) => ({
+      ...s,
+      position: normalizeStaffPosition(s.position),
+      startDate: s.startDate ? normalizeWorkloadDateStr(s.startDate) || s.startDate : undefined,
+      endDate: s.endDate ? normalizeWorkloadDateStr(s.endDate) || s.endDate : undefined,
+    })),
     migratedOt
   );
 
@@ -1291,12 +1317,59 @@ export const normalizeIncomingServerDb = (
   };
 };
 
-export const fetchServerDatabaseSnapshot = async (): Promise<ServerSnapshotResponse | null> => {
+let backendAvailableCache: boolean | null = null;
+
+export const isServerBackendAvailable = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  if (backendAvailableCache === false) return false;
+  const host = String(window.location.hostname || '').toLowerCase();
+  if (host.endsWith('.github.io')) {
+    backendAvailableCache = false;
+    return false;
+  }
+  return true;
+};
+
+export const markServerBackendUnavailable = (): void => {
+  backendAvailableCache = false;
+};
+
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit | undefined,
+  timeoutMs: number
+): Promise<Response> {
+  if (typeof AbortController === 'undefined' || timeoutMs <= 0) {
+    return fetch(input, init);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch('/api/db', { cache: 'no-store' });
+    return await fetch(input, {
+      ...(init || {}),
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export const fetchServerDatabaseSnapshot = async (): Promise<ServerSnapshotResponse | null> => {
+  if (!isServerBackendAvailable()) return null;
+  try {
+    const res = await fetchWithTimeout('/api/db', { cache: 'no-store' }, 6000);
+    const contentType = res.headers.get('content-type') || '';
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      markServerBackendUnavailable();
+      return null;
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as ServerSnapshotResponse;
-    return data && data.ok ? data : null;
+    if (data && data.ok) {
+      backendAvailableCache = true;
+      return data;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -1307,12 +1380,22 @@ export const pushServerMutation = async (params: {
   action: string;
   payload: any;
 }): Promise<ServerSnapshotResponse | null> => {
+  if (!isServerBackendAvailable()) return null;
   try {
-    const res = await fetch('/api/db/mutate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-    });
+    const res = await fetchWithTimeout(
+      '/api/db/mutate',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      },
+      8000
+    );
+    const contentType = res.headers.get('content-type') || '';
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      markServerBackendUnavailable();
+      return null;
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as ServerSnapshotResponse;
     return data && data.ok ? data : null;
@@ -1329,20 +1412,30 @@ export const pushServerSync = async (params: {
   syncSource?: 'gas' | 'oauth' | 'public';
   db: AppDatabase;
 }): Promise<ServerSnapshotResponse | null> => {
+  if (!isServerBackendAvailable()) return null;
   try {
-    const res = await fetch('/api/db/sync', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        clientId: params.clientId,
-        baseVersion: params.baseVersion,
-        forceOverwrite: params.forceOverwrite,
-        mergeFromRemote: params.mergeFromRemote,
-        syncSource: params.syncSource,
-        db: params.db,
-        tombstones: getAllTombstonesSnapshot(),
-      }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/db/sync',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: params.clientId,
+          baseVersion: params.baseVersion,
+          forceOverwrite: params.forceOverwrite,
+          mergeFromRemote: params.mergeFromRemote,
+          syncSource: params.syncSource,
+          db: params.db,
+          tombstones: getAllTombstonesSnapshot(),
+        }),
+      },
+      8000
+    );
+    const contentType = res.headers.get('content-type') || '';
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      markServerBackendUnavailable();
+      return null;
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as ServerSnapshotResponse;
     return data && data.ok ? data : null;
@@ -1669,6 +1762,27 @@ export function getWorkloadSlotKey(w: DailyWorkload): string {
   return `${normDate}|${normShift}|${normClinic}|${recGroup}`;
 }
 
+function scoreWorkloadRecord(w: DailyWorkload): number {
+  const totalPt = getEffectiveTotalPt(w);
+  const admit = Number(w.admit || 0);
+  const offDuty = isOffDutyWorkload(w);
+  const staffSum =
+    Number(w.hn || 0) +
+    Number(w.rn || 0) +
+    Number(w.pn || 0) +
+    Number(w.na !== undefined ? w.na : (w.pca || 0)) +
+    Number(w.clerk || 0) +
+    Number(w.serviceWorker || 0);
+  let score = 0;
+  if (totalPt > 0 || admit > 0) score += 100000;
+  if (offDuty) score += 50000;
+  if (w.lastEditedAt) score += 20000;
+  if ((w.note || '').trim()) score += 500;
+  if ((w.reporter || '').trim()) score += 100;
+  score += totalPt * 10 + admit * 20 + staffSum;
+  return score;
+}
+
 export function deduplicateWorkloads(
   items: DailyWorkload[],
   premiumSubClinics?: string[]
@@ -1691,8 +1805,15 @@ export function deduplicateWorkloads(
     const itemEdited = Boolean(item.lastEditedAt);
     if (itemEdited && !existingEdited) {
       bySlot.set(slotKey, item);
-    } else if (itemEdited && existingEdited && String(item.lastEditedAt) > String(existing.lastEditedAt)) {
-      bySlot.set(slotKey, item);
+    } else if (itemEdited && existingEdited) {
+      const cmp = String(item.lastEditedAt).localeCompare(String(existing.lastEditedAt));
+      if (cmp > 0 || (cmp === 0 && scoreWorkloadRecord(item) > scoreWorkloadRecord(existing))) {
+        bySlot.set(slotKey, item);
+      }
+    } else if (!itemEdited && !existingEdited) {
+      if (scoreWorkloadRecord(item) > scoreWorkloadRecord(existing)) {
+        bySlot.set(slotKey, item);
+      }
     }
   }
   return Array.from(bySlot.values());
@@ -1703,8 +1824,7 @@ function workloadKey(w: DailyWorkload): string {
 }
 
 export function getLeaveKey(l: LeaveRecord): string {
-  const sDate = normalizeLeaveDateStr(l.startDate);
-  const eDate = normalizeLeaveDateStr(l.endDate || l.startDate) || sDate;
+  const { start: sDate, end: eDate } = normalizeLeaveRange(l.startDate, l.endDate);
   const isTrain = isTrainingLeaveType(l.leaveType);
   const daysNum = Number(l.days || 1);
   const period = daysNum === 0.5 ? parseLeavePeriodFromNote(l.note) : '';
@@ -1729,8 +1849,9 @@ export function getOtKey(o: OTAttendance): string {
     parsedClinic.periodLabel
   );
   const effHours = getEffectiveOtHours(o);
+  const normDate = normalizeWorkloadDateStr(o.date) || (o.date || '').trim();
   return [
-    (o.date || '').trim(),
+    normDate,
     (o.shift || '').trim(),
     (o.staffName || '').trim(),
     (o.homeClinic || '').trim(),
@@ -1934,8 +2055,11 @@ export const syncAllWithGoogleSheet = async (
     .filter((r) => (r[0] || '').trim() && (r[2] || '').trim())
     .map((r, idx) => {
       const rawPos = (r[3] || 'RN').trim();
-      const sDate = normalizeLeaveDateStr(String(r[0] || '').trim());
-      const eDate = normalizeLeaveDateStr(String(r[1] || r[0] || '').trim()) || sDate;
+      const { start: sDate, end: eDate } = normalizeLeaveRange(
+        String(r[0] || '').trim(),
+        String(r[1] || r[0] || '').trim()
+      );
+      const rawDays = Number(r[6]);
       return {
         id: `LV-GS-${Date.now()}-${idx}`,
         startDate: sDate,
@@ -1944,7 +2068,7 @@ export const syncAllWithGoogleSheet = async (
         position: normalizeStaffPosition(rawPos),
         clinic: String(r[4] || '').trim(),
         leaveType: (String(r[5] || 'ลาป่วย').trim()) as LeaveType,
-        days: Number(r[6] || 1),
+        days: Number.isFinite(rawDays) && rawDays > 0 ? rawDays : 1,
         note: String(r[7] || '').trim(),
       };
     });
@@ -2630,20 +2754,84 @@ export const syncAllWithGoogleSheet = async (
   };
 };
 
+export interface OAuthAppendResult {
+  ok: boolean;
+  appended: number;
+  skippedDuplicates: number;
+  duplicateConflict?: boolean;
+  duplicateLabels?: string[];
+  error?: string;
+}
+
 /**
- * Appends a daily workload entry to Google Sheets
+ * Appends a daily workload entry to Google Sheets with pre-append slot duplicate verification
  */
-export const appendDailyWorkloadToSheet = async (
+export const appendDailyWorkloadToSheetDetailed = async (
   accessToken: string,
   spreadsheetId: string,
   entryOrEntries: DailyWorkload | DailyWorkload[]
-): Promise<boolean> => {
+): Promise<OAuthAppendResult> => {
   try {
-    const entries = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
-    if (entries.length === 0) return true;
-    const rows = entries.map((entry) => [
-      entry.date,
-      entry.shift,
+    const rawEntries = Array.isArray(entryOrEntries) ? entryOrEntries : [entryOrEntries];
+    if (rawEntries.length === 0) return { ok: true, appended: 0, skippedDuplicates: 0 };
+
+    // Read existing sheet rows to prevent same-date/shift/clinic duplicate inserts
+    const getRes = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent('Daily_Workload!A:R')}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      15000
+    );
+    if (!getRes.ok) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates: 0,
+        error: parseSheetsApiError(await getRes.text(), 'ตรวจสอบข้อมูลเดิมใน Daily_Workload ไม่สำเร็จ').message,
+      };
+    }
+    const getData = await getRes.json();
+    const existingWorkloads = parseRemoteWorkloadsOnly((getData.values || []).slice(1));
+    const existingSlotMap = new Map<string, DailyWorkload>();
+    existingWorkloads.forEach((w) => {
+      const slot = getWorkloadSlotKey(w);
+      if (!existingSlotMap.has(slot)) existingSlotMap.set(slot, w);
+    });
+
+    const toAppend: DailyWorkload[] = [];
+    const seenBatchSlots = new Set<string>();
+    const duplicateLabels: string[] = [];
+    let skippedDuplicates = 0;
+
+    for (const entry of rawEntries) {
+      const slot = getWorkloadSlotKey(entry);
+      const existing = existingSlotMap.get(slot);
+      if (existing || seenBatchSlots.has(slot)) {
+        skippedDuplicates += 1;
+        duplicateLabels.push(
+          existing
+            ? `${entry.clinic} (ผู้ป่วย ${getEffectiveTotalPt(existing)} คน • รายงานโดย ${existing.reporter || '-'})`
+            : entry.clinic
+        );
+        continue;
+      }
+      seenBatchSlots.add(slot);
+      toAppend.push(entry);
+    }
+
+    if (toAppend.length === 0) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates,
+        duplicateConflict: true,
+        duplicateLabels,
+        error: `ไม่สามารถบันทึกซ้ำได้: ${duplicateLabels.join(', ')} มีข้อมูลในวันและกะเวลาเดียวกันแล้วใน Google Sheets`,
+      };
+    }
+
+    const rows = toAppend.map((entry) => [
+      normalizeWorkloadDateStr(entry.date) || entry.date,
+      normalizeWorkloadShiftStr(entry.shift) || entry.shift,
       entry.clinic,
       getEffectiveTotalPt(entry),
       entry.adultPt,
@@ -2662,7 +2850,7 @@ export const appendDailyWorkloadToSheet = async (
       entry.recordType || 'STANDARD',
     ]);
 
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Daily_Workload!A1:append?valueInputOption=USER_ENTERED`,
       {
         method: 'POST',
@@ -2671,28 +2859,74 @@ export const appendDailyWorkloadToSheet = async (
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ values: rows }),
-      }
+      },
+      20000
     );
-    return res.ok;
-  } catch (err) {
+    if (!res.ok) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates,
+        error: parseSheetsApiError(await res.text(), 'บันทึก Daily_Workload ไม่สำเร็จ').message,
+      };
+    }
+    return { ok: true, appended: toAppend.length, skippedDuplicates, duplicateLabels };
+  } catch (err: any) {
     console.error('Failed to append daily workload to sheet:', err);
-    return false;
+    return { ok: false, appended: 0, skippedDuplicates: 0, error: String(err?.message || err || 'Network error') };
   }
 };
 
+export const appendDailyWorkloadToSheet = async (
+  accessToken: string,
+  spreadsheetId: string,
+  entryOrEntries: DailyWorkload | DailyWorkload[]
+): Promise<boolean> => {
+  const res = await appendDailyWorkloadToSheetDetailed(accessToken, spreadsheetId, entryOrEntries);
+  return res.ok;
+};
+
 /**
- * Appends a leave record to Google Sheets
+ * Appends a leave record to Google Sheets with pre-append duplicate verification
  */
-export const appendLeaveToSheet = async (
+export const appendLeaveToSheetDetailed = async (
   accessToken: string,
   spreadsheetId: string,
   leave: LeaveRecord
-): Promise<boolean> => {
+): Promise<OAuthAppendResult> => {
   try {
+    const getRes = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent('Leave_Records!A:H')}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      15000
+    );
+    if (!getRes.ok) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates: 0,
+        error: parseSheetsApiError(await getRes.text(), 'ตรวจสอบข้อมูลเดิมใน Leave_Records ไม่สำเร็จ').message,
+      };
+    }
+    const getData = await getRes.json();
+    const existingLeaves = parseRemoteLeavesOnly((getData.values || []).slice(1));
+    if (existingLeaves.some((ex) => isLeaveDuplicateConflict(ex, leave))) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates: 1,
+        duplicateConflict: true,
+        duplicateLabels: [leave.staffName],
+        error: `ไม่สามารถบันทึกซ้ำได้: ${leave.staffName} มีรายการลาซ้ำซ้อนในวันที่เลือกแล้วใน Google Sheets`,
+      };
+    }
+
+    const sDate = normalizeLeaveDateStr(leave.startDate) || leave.startDate;
+    const eDate = normalizeLeaveDateStr(leave.endDate || leave.startDate) || sDate;
     const row = [
-      leave.startDate,
-      leave.endDate,
-      leave.staffName,
+      sDate,
+      eDate,
+      normalizeStaffNameKey(leave.staffName),
       leave.position,
       leave.clinic,
       leave.leaveType,
@@ -2700,7 +2934,7 @@ export const appendLeaveToSheet = async (
       leave.note || '',
     ];
 
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Leave_Records!A1:append?valueInputOption=USER_ENTERED`,
       {
         method: 'POST',
@@ -2709,36 +2943,100 @@ export const appendLeaveToSheet = async (
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ values: [row] }),
-      }
+      },
+      20000
     );
-    return res.ok;
-  } catch (err) {
+    if (!res.ok) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates: 0,
+        error: parseSheetsApiError(await res.text(), 'บันทึก Leave_Records ไม่สำเร็จ').message,
+      };
+    }
+    return { ok: true, appended: 1, skippedDuplicates: 0 };
+  } catch (err: any) {
     console.error('Failed to append leave to sheet:', err);
-    return false;
+    return { ok: false, appended: 0, skippedDuplicates: 0, error: String(err?.message || err || 'Network error') };
   }
 };
 
-/**
- * Appends an OT record to Google Sheets
- */
-export const appendOTToSheet = async (
+export const appendLeaveToSheet = async (
   accessToken: string,
   spreadsheetId: string,
-  ot: OTAttendance
+  leave: LeaveRecord
 ): Promise<boolean> => {
+  const res = await appendLeaveToSheetDetailed(accessToken, spreadsheetId, leave);
+  return res.ok;
+};
+
+/**
+ * Appends an OT record to Google Sheets with pre-append duplicate verification
+ */
+export const appendOTToSheetDetailed = async (
+  accessToken: string,
+  spreadsheetId: string,
+  otOrList: OTAttendance | OTAttendance[]
+): Promise<OAuthAppendResult> => {
   try {
-    const row = [
-      ot.date,
-      ot.shift,
-      ot.staffName,
+    const rawList = Array.isArray(otOrList) ? otOrList : [otOrList];
+    if (rawList.length === 0) return { ok: true, appended: 0, skippedDuplicates: 0 };
+
+    const getRes = await fetchWithTimeout(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent('OT_Attendance!A:H')}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      15000
+    );
+    if (!getRes.ok) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates: 0,
+        error: parseSheetsApiError(await getRes.text(), 'ตรวจสอบข้อมูลเดิมใน OT_Attendance ไม่สำเร็จ').message,
+      };
+    }
+    const getData = await getRes.json();
+    const existingOt = parseRemoteOtOnly((getData.values || []).slice(1));
+
+    const toAppend: OTAttendance[] = [];
+    const duplicateLabels: string[] = [];
+    let skippedDuplicates = 0;
+
+    for (const ot of rawList) {
+      const dup =
+        existingOt.some((ex) => isOtDuplicateConflict(ex, ot)) ||
+        toAppend.some((ex) => isOtDuplicateConflict(ex, ot));
+      if (dup) {
+        skippedDuplicates += 1;
+        duplicateLabels.push(ot.staffName);
+        continue;
+      }
+      toAppend.push(ot);
+    }
+
+    if (toAppend.length === 0) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates,
+        duplicateConflict: true,
+        duplicateLabels,
+        error: `ไม่สามารถบันทึก OT ซ้ำในวันและกะเวลาเดียวกันได้ (${duplicateLabels.join(', ')})`,
+      };
+    }
+
+    const rows = toAppend.map((ot) => [
+      normalizeWorkloadDateStr(ot.date) || ot.date,
+      normalizeWorkloadShiftStr(ot.shift) || ot.shift,
+      normalizeStaffNameKey(ot.staffName),
       ot.position,
       ot.homeClinic,
       formatOtWorkClinicForSheet(ot.workClinic, ot.hours, ot.shift),
       getEffectiveOtHours(ot),
       ot.employeeCode || '',
-    ];
+    ]);
 
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/OT_Attendance!A1:append?valueInputOption=USER_ENTERED`,
       {
         method: 'POST',
@@ -2746,14 +3044,32 @@ export const appendOTToSheet = async (
           Authorization: `Bearer ${accessToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ values: [row] }),
-      }
+        body: JSON.stringify({ values: rows }),
+      },
+      20000
     );
-    return res.ok;
-  } catch (err) {
+    if (!res.ok) {
+      return {
+        ok: false,
+        appended: 0,
+        skippedDuplicates,
+        error: parseSheetsApiError(await res.text(), 'บันทึก OT_Attendance ไม่สำเร็จ').message,
+      };
+    }
+    return { ok: true, appended: toAppend.length, skippedDuplicates, duplicateLabels };
+  } catch (err: any) {
     console.error('Failed to append OT to sheet:', err);
-    return false;
+    return { ok: false, appended: 0, skippedDuplicates: 0, error: String(err?.message || err || 'Network error') };
   }
+};
+
+export const appendOTToSheet = async (
+  accessToken: string,
+  spreadsheetId: string,
+  ot: OTAttendance
+): Promise<boolean> => {
+  const res = await appendOTToSheetDetailed(accessToken, spreadsheetId, ot);
+  return res.ok;
 };
 
 /**
@@ -2893,20 +3209,26 @@ export async function requestGasEndpoint(
   }
 
   // Prefer same-origin Node server proxy when available to eliminate CORS/302 iframe issues and get exact HTTP/auth diagnostics
-  if (typeof window !== 'undefined') {
+  if (isServerBackendAvailable()) {
     try {
-      const proxyRes = await fetch('/api/sheets/gas-proxy', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          gasUrl: trimmed,
-          method: options.method,
-          action: options.action,
-          body: options.body,
-        }),
-      });
+      const proxyRes = await fetchWithTimeout(
+        '/api/sheets/gas-proxy',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            gasUrl: trimmed,
+            method: options.method,
+            action: options.action,
+            body: options.body,
+          }),
+        },
+        25000
+      );
       const contentType = proxyRes.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (proxyRes.status === 404 || proxyRes.status === 405 || !contentType.includes('application/json')) {
+        markServerBackendUnavailable();
+      } else {
         const parsed = await proxyRes.json();
         if (parsed && typeof parsed.ok === 'boolean') {
           return {
@@ -2930,16 +3252,20 @@ export async function requestGasEndpoint(
       options.method === 'GET'
         ? `${trimmed}${sep}action=${encodeURIComponent(options.action || 'readAll')}&_ts=${Date.now()}`
         : trimmed;
-    const res = await fetch(targetUrl, {
-      method: options.method,
-      cache: 'no-store',
-      ...(options.method === 'POST'
-        ? {
-            headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-            body: typeof options.body === 'string' ? options.body : JSON.stringify(options.body ?? {}),
-          }
-        : {}),
-    });
+    const res = await fetchWithTimeout(
+      targetUrl,
+      {
+        method: options.method,
+        cache: 'no-store',
+        ...(options.method === 'POST'
+          ? {
+              headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+              body: typeof options.body === 'string' ? options.body : JSON.stringify(options.body ?? {}),
+            }
+          : {}),
+      },
+      25000
+    );
 
     if (res.status === 404) {
       return {
@@ -2992,11 +3318,14 @@ export async function requestGasEndpoint(
       };
     }
   } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
       httpStatus: 0,
-      errorCode: 'NETWORK_ERROR',
-      error: `เชื่อมต่อ Apps Script ไม่สำเร็จ (${err?.message || 'CORS หรือ Web App URL ไม่ถูกต้อง/ยังไม่ได้เปิดสิทธิ์ Anyone'})`,
+      errorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
+      error: isAbort
+        ? 'หมดเวลาการเชื่อมต่อ Apps Script (เกิน 25 วินาที) กรุณาลองใหม่อีกครั้ง'
+        : `เชื่อมต่อ Apps Script ไม่สำเร็จ (${err?.message || 'CORS หรือ Web App URL ไม่ถูกต้อง/ยังไม่ได้เปิดสิทธิ์ Anyone'})`,
     };
   }
 }
@@ -3010,14 +3339,17 @@ async function fetchGvizSheetRowsWithMeta(
     return { ok: false, httpStatus: 0, rows: null, errorCode: 'MISSING_ID', error: 'ยังไม่ได้ระบุ Google Sheet ID' };
   }
 
-  if (typeof window !== 'undefined') {
+  if (isServerBackendAvailable()) {
     try {
-      const proxyRes = await fetch(
+      const proxyRes = await fetchWithTimeout(
         `/api/sheets/gviz-proxy?spreadsheetId=${encodeURIComponent(cleanId)}&sheet=${encodeURIComponent(sheetName)}`,
-        { method: 'GET', cache: 'no-store' }
+        { method: 'GET', cache: 'no-store' },
+        15000
       );
       const contentType = proxyRes.headers.get('content-type') || '';
-      if (contentType.includes('application/json')) {
+      if (proxyRes.status === 404 || proxyRes.status === 405 || !contentType.includes('application/json')) {
+        markServerBackendUnavailable();
+      } else {
         const parsed = await proxyRes.json();
         if (parsed && typeof parsed.ok === 'boolean') {
           return {
@@ -3038,7 +3370,7 @@ async function fetchGvizSheetRowsWithMeta(
     const url = `https://docs.google.com/spreadsheets/d/${encodeURIComponent(
       cleanId
     )}/gviz/tq?tqx=out:json&headers=1&sheet=${encodeURIComponent(sheetName)}&_ts=${Date.now()}`;
-    const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+    const res = await fetchWithTimeout(url, { method: 'GET', cache: 'no-store' }, 15000);
     if (res.status === 404) {
       return {
         ok: false,
@@ -3083,12 +3415,15 @@ async function fetchGvizSheetRowsWithMeta(
       rows: rows.map((row) => (Array.isArray(row.c) ? row.c : []).map((cell: any) => formatGvizCell(cell))),
     };
   } catch (err: any) {
+    const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
       httpStatus: 0,
       rows: null,
-      errorCode: 'NETWORK_ERROR',
-      error: String(err?.message || err || 'เชื่อมต่อ Google Sheets ไม่สำเร็จ'),
+      errorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
+      error: isAbort
+        ? 'หมดเวลาการอ่านข้อมูลจาก Google Sheets (เกิน 15 วินาที)'
+        : String(err?.message || err || 'เชื่อมต่อ Google Sheets ไม่สำเร็จ'),
     };
   }
 }
@@ -3151,8 +3486,8 @@ function mergeRemoteDataRows(
         position: pos,
         homeClinic: (r[3] || '').trim(),
         status,
-        startDate: (r[5] || '').trim() || undefined,
-        endDate: (r[6] || '').trim() || undefined,
+        startDate: r[5] ? normalizeWorkloadDateStr(String(r[5] || '').trim()) || undefined : undefined,
+        endDate: r[6] ? normalizeWorkloadDateStr(String(r[6] || '').trim()) || undefined : undefined,
       };
     });
 
@@ -3163,8 +3498,8 @@ function mergeRemoteDataRows(
 
   const deletedWKeys = getDeletedWorkloadKeySet();
   let mergedWorkloads: DailyWorkload[];
-  if (isWorkloadsDirty() || params.workloadRows === null) {
-    mergedWorkloads = [...db.workloads];
+  if (params.workloadRows === null) {
+    mergedWorkloads = deduplicateWorkloads([...db.workloads], remotePremiumClinics);
   } else {
     const existingWorkloadQueue = new Map<string, DailyWorkload[]>();
     const existingWorkloadBySlot = new Map<string, DailyWorkload>();
@@ -3237,39 +3572,51 @@ function mergeRemoteDataRows(
       })
       .filter((w) => !deletedWKeys.has(workloadKey(w)));
 
-    const sheetWKeys = new Set(sheetWorkloads.map(workloadKey));
-    pruneOutboxSyncedAgainstRemote({ remoteWKeys: sheetWKeys });
-
-    pruneExpiredRecentSaved();
-    recentSavedWorkloads = recentSavedWorkloads.filter((x) => !sheetWKeys.has(x.key));
-
-    const outboxAndJustPushedW: DailyWorkload[] = [];
-    const seenPendingW = new Set<string>();
-    [
-      ...getPendingOutboxWorkloads(),
-      ...(extra?.justPushedWorkloads || []),
-      ...recentSavedWorkloads.map((x) => x.item),
-    ].forEach((w) => {
-      const normalized = normalizeWorkloadRecord(
-        { ...w, totalPt: getEffectiveTotalPt(w) },
-        remotePremiumClinics
+    if (isWorkloadsDirty()) {
+      // Preserve dirty local edits/deletes while still merging concurrent remote rows from OTHER slots
+      const localSlots = new Set(db.workloads.map(getWorkloadSlotKey));
+      const nonConflictingRemote = sheetWorkloads.filter(
+        (sw) => !localSlots.has(getWorkloadSlotKey(sw))
       );
-      const k = workloadKey(normalized);
-      if (!deletedWKeys.has(k) && !sheetWKeys.has(k) && !seenPendingW.has(w.id || k)) {
-        seenPendingW.add(w.id || k);
-        outboxAndJustPushedW.push(normalized);
-      }
-    });
+      mergedWorkloads = deduplicateWorkloads(
+        [...db.workloads, ...nonConflictingRemote],
+        remotePremiumClinics
+      ).sort((a, b) => b.date.localeCompare(a.date));
+    } else {
+      const sheetWKeys = new Set(sheetWorkloads.map(workloadKey));
+      pruneOutboxSyncedAgainstRemote({ remoteWKeys: sheetWKeys });
 
-    mergedWorkloads = deduplicateWorkloads(
-      [...outboxAndJustPushedW, ...sheetWorkloads],
-      remotePremiumClinics
-    ).sort((a, b) => b.date.localeCompare(a.date));
+      pruneExpiredRecentSaved();
+      recentSavedWorkloads = recentSavedWorkloads.filter((x) => !sheetWKeys.has(x.key));
+
+      const outboxAndJustPushedW: DailyWorkload[] = [];
+      const seenPendingW = new Set<string>();
+      [
+        ...getPendingOutboxWorkloads(),
+        ...(extra?.justPushedWorkloads || []),
+        ...recentSavedWorkloads.map((x) => x.item),
+      ].forEach((w) => {
+        const normalized = normalizeWorkloadRecord(
+          { ...w, totalPt: getEffectiveTotalPt(w) },
+          remotePremiumClinics
+        );
+        const k = workloadKey(normalized);
+        if (!deletedWKeys.has(k) && !sheetWKeys.has(k) && !seenPendingW.has(w.id || k)) {
+          seenPendingW.add(w.id || k);
+          outboxAndJustPushedW.push(normalized);
+        }
+      });
+
+      mergedWorkloads = deduplicateWorkloads(
+        [...outboxAndJustPushedW, ...sheetWorkloads],
+        remotePremiumClinics
+      ).sort((a, b) => b.date.localeCompare(a.date));
+    }
   }
 
   const deletedLKeys = getDeletedLeaveKeySet();
   let mergedLeaves: LeaveRecord[];
-  if (isLeavesDirty() || params.leaveRows === null) {
+  if (params.leaveRows === null) {
     mergedLeaves = deduplicateLeaves([...db.leaves]).sort((a, b) =>
       b.startDate.localeCompare(a.startDate)
     );
@@ -3286,8 +3633,11 @@ function mergeRemoteDataRows(
       .filter((r) => (r[0] || '').trim() && (r[2] || '').trim())
       .map((r, idx) => {
         const rawPos = (r[3] || 'RN').trim();
-        const sDate = normalizeLeaveDateStr(String(r[0] || '').trim());
-        const eDate = normalizeLeaveDateStr(String(r[1] || r[0] || '').trim()) || sDate;
+        const { start: sDate, end: eDate } = normalizeLeaveRange(
+          String(r[0] || '').trim(),
+          String(r[1] || r[0] || '').trim()
+        );
+        const rawDays = Number(r[6]);
         const item: LeaveRecord = {
           id: `LV-GS-${Date.now()}-${idx}`,
           startDate: sDate,
@@ -3296,7 +3646,7 @@ function mergeRemoteDataRows(
           position: normalizeStaffPosition(rawPos),
           clinic: String(r[4] || '').trim(),
           leaveType: String(r[5] || 'ลาป่วย').trim() as LeaveType,
-          days: Number(r[6] || 1),
+          days: Number.isFinite(rawDays) && rawDays > 0 ? rawDays : 1,
           note: String(r[7] || '').trim(),
         };
         const matches = existingLeaveQueue.get(leaveKey(item));
@@ -3313,39 +3663,48 @@ function mergeRemoteDataRows(
       .filter((l) => !deletedLKeys.has(leaveKey(l)));
 
     const sheetLeaves = deduplicateLeaves(rawSheetLeaves);
-    const sheetLKeys = new Set(sheetLeaves.map(leaveKey));
-    pruneOutboxSyncedAgainstRemote({ remoteLKeys: sheetLKeys });
+    if (isLeavesDirty()) {
+      const nonConflictingRemoteL = sheetLeaves.filter(
+        (sl) => !db.leaves.some((ll) => isLeaveDuplicateConflict(ll, sl))
+      );
+      mergedLeaves = deduplicateLeaves([...db.leaves, ...nonConflictingRemoteL]).sort((a, b) =>
+        b.startDate.localeCompare(a.startDate)
+      );
+    } else {
+      const sheetLKeys = new Set(sheetLeaves.map(leaveKey));
+      pruneOutboxSyncedAgainstRemote({ remoteLKeys: sheetLKeys });
 
-    pruneExpiredRecentSaved();
-    recentSavedLeaves = recentSavedLeaves.filter((x) => !sheetLKeys.has(x.key));
+      pruneExpiredRecentSaved();
+      recentSavedLeaves = recentSavedLeaves.filter((x) => !sheetLKeys.has(x.key));
 
-    const outboxAndJustPushedL: LeaveRecord[] = [];
-    const seenPendingL = new Set<string>();
-    [
-      ...getPendingOutboxLeaves(),
-      ...(extra?.justPushedLeaves || []),
-      ...recentSavedLeaves.map((x) => x.item),
-    ].forEach((l) => {
-      const k = leaveKey(l);
-      if (
-        !deletedLKeys.has(k) &&
-        !sheetLKeys.has(k) &&
-        !sheetLeaves.some((sl) => isLeaveDuplicateConflict(sl, l)) &&
-        !seenPendingL.has(l.id || k)
-      ) {
-        seenPendingL.add(l.id || k);
-        outboxAndJustPushedL.push(l);
-      }
-    });
+      const outboxAndJustPushedL: LeaveRecord[] = [];
+      const seenPendingL = new Set<string>();
+      [
+        ...getPendingOutboxLeaves(),
+        ...(extra?.justPushedLeaves || []),
+        ...recentSavedLeaves.map((x) => x.item),
+      ].forEach((l) => {
+        const k = leaveKey(l);
+        if (
+          !deletedLKeys.has(k) &&
+          !sheetLKeys.has(k) &&
+          !sheetLeaves.some((sl) => isLeaveDuplicateConflict(sl, l)) &&
+          !seenPendingL.has(l.id || k)
+        ) {
+          seenPendingL.add(l.id || k);
+          outboxAndJustPushedL.push(l);
+        }
+      });
 
-    mergedLeaves = deduplicateLeaves([...outboxAndJustPushedL, ...sheetLeaves]).sort((a, b) =>
-      b.startDate.localeCompare(a.startDate)
-    );
+      mergedLeaves = deduplicateLeaves([...outboxAndJustPushedL, ...sheetLeaves]).sort((a, b) =>
+        b.startDate.localeCompare(a.startDate)
+      );
+    }
   }
 
   const deletedOKeys = getDeletedOtKeySet();
   let rawMergedOt: OTAttendance[];
-  if (isOtDirty() || params.otRows === null) {
+  if (params.otRows === null) {
     rawMergedOt = [...db.ot];
   } else {
     const existingOtQueue = new Map<string, OTAttendance[]>();
@@ -3759,21 +4118,74 @@ export const readViaAppsScript = async (
   }
 };
 
-/**
- * Appends new data-entry records ONLY via Apps Script Web App URL and returns rich error diagnostics.
- */
-export const appendViaAppsScriptDetailed = async (
-  gasUrl: string,
-  action: 'appendWorkload' | 'appendLeave' | 'appendOT',
-  payload: unknown
-): Promise<{
+export const buildMergedAppDatabaseFromReadAll = (
+  data: any,
+  db: AppDatabase,
+  extra?: MergeRemoteExtraOptions & { gasUrl?: string }
+): AppDatabase => {
+  const merged = mergeRemoteDataRows(
+    {
+      staffRows: Array.isArray(data?.staffRows) ? data.staffRows : [],
+      workloadRows: Array.isArray(data?.workloadRows) ? data.workloadRows : [],
+      leaveRows: Array.isArray(data?.leaveRows) ? data.leaveRows : [],
+      otRows: Array.isArray(data?.otRows) ? data.otRows : [],
+      settingsRows: Array.isArray(data?.settingsRows) ? data.settingsRows : [],
+      auditRows: Array.isArray(data?.auditRows) ? data.auditRows : [],
+    },
+    db,
+    extra
+  );
+  const resolvedSheetId =
+    merged.settings.spreadsheetId || String(data?.spreadsheetId || '').trim();
+  const resolvedGasUrl =
+    merged.settings.gasUrl || String(data?.gasUrl || extra?.gasUrl || '').trim();
+  return {
+    ...merged,
+    settings: {
+      ...merged.settings,
+      spreadsheetId: resolvedSheetId || undefined,
+      spreadsheetUrl:
+        merged.settings.spreadsheetUrl ||
+        (resolvedSheetId
+          ? `https://docs.google.com/spreadsheets/d/${resolvedSheetId}/edit`
+          : undefined),
+      gasUrl: resolvedGasUrl || undefined,
+    },
+  };
+};
+
+export interface AppsScriptDuplicateSlotInfo {
+  slotKey?: string;
+  date?: string;
+  shift?: string;
+  clinic?: string;
+  totalPt?: number;
+  admit?: number;
+  reporter?: string;
+}
+
+export interface AppsScriptAppendDetailResult {
   ok: boolean;
   httpStatus?: number;
   error?: string;
   appended?: number;
   skippedDuplicates?: number;
+  duplicateConflict?: boolean;
+  duplicateSlots?: AppsScriptDuplicateSlotInfo[];
+  duplicateNames?: string[];
+  readAll?: any;
   data?: any;
-}> => {
+}
+
+/**
+ * Appends new data-entry records ONLY via Apps Script Web App URL and returns rich diagnostics.
+ */
+export const appendViaAppsScriptDetailed = async (
+  gasUrl: string,
+  action: 'appendWorkload' | 'appendLeave' | 'appendOT',
+  payload: unknown,
+  options?: { includeReadAll?: boolean }
+): Promise<AppsScriptAppendDetailResult> => {
   const claimedWorkloadSlots: string[] = [];
   if (action === 'appendWorkload') {
     const rawItems = (Array.isArray(payload) ? payload : [payload]) as DailyWorkload[];
@@ -3796,14 +4208,7 @@ export const appendViaAppsScriptDetailed = async (
     payload = Array.isArray(payload) ? uniqueItems : uniqueItems[0];
   }
 
-  const runPromise = (async (): Promise<{
-    ok: boolean;
-    httpStatus?: number;
-    error?: string;
-    appended?: number;
-    skippedDuplicates?: number;
-    data?: any;
-  }> => {
+  const runPromise = (async (): Promise<AppsScriptAppendDetailResult> => {
     try {
       const normalizedPayload =
         action === 'appendWorkload'
@@ -3815,14 +4220,16 @@ export const appendViaAppsScriptDetailed = async (
             ? (payload as OTAttendance[]).map(prepareOtForRemote)
             : prepareOtForRemote(payload as OTAttendance)
           : payload;
+      const includeReadAll = Boolean(options?.includeReadAll);
       const bodyObj =
         action === 'appendWorkload'
           ? {
               action,
+              includeReadAll,
               payload: normalizedPayload,
               records: Array.isArray(normalizedPayload) ? normalizedPayload : [normalizedPayload],
             }
-          : { action, payload: normalizedPayload };
+          : { action, includeReadAll, payload: normalizedPayload };
       const res = await requestGasEndpoint(gasUrl, {
         method: 'POST',
         body: bodyObj,
@@ -3831,12 +4238,39 @@ export const appendViaAppsScriptDetailed = async (
         console.error(`Apps Script failed for ${action}:`, res.error);
         return { ok: false, httpStatus: res.httpStatus, error: res.error, data: res.data };
       }
+      const appended = typeof res.data?.appended === 'number' ? res.data.appended : undefined;
+      const skippedDuplicates =
+        typeof res.data?.skippedDuplicates === 'number' ? res.data.skippedDuplicates : 0;
+      const duplicateSlots: AppsScriptDuplicateSlotInfo[] | undefined = Array.isArray(
+        res.data?.duplicateSlots
+      )
+        ? res.data.duplicateSlots
+        : undefined;
+      const duplicateNames: string[] | undefined = Array.isArray(res.data?.duplicateNames)
+        ? res.data.duplicateNames
+        : undefined;
+      const duplicateConflict = appended === 0 && skippedDuplicates > 0;
+      let duplicateError: string | undefined;
+      if (duplicateConflict) {
+        if (action === 'appendWorkload' && duplicateSlots && duplicateSlots.length > 0) {
+          const first = duplicateSlots[0];
+          duplicateError = `ไม่สามารถบันทึกซ้ำได้: แผนก ${first.clinic || ''} มีข้อมูลในวันและกะเวลานี้แล้วใน Google Sheets (ผู้ป่วย ${Number(first.totalPt || 0)} ราย • รายงานโดย ${first.reporter || '-'}) — หากต้องการแก้ไขยอด กรุณาใช้ปุ่ม "ปรับยอดผู้ป่วย"`;
+        } else if (duplicateNames && duplicateNames.length > 0) {
+          duplicateError = `ไม่สามารถบันทึกซ้ำได้: ${duplicateNames.join(', ')} มีข้อมูลซ้ำซ้อนอยู่ใน Google Sheets แล้ว`;
+        } else {
+          duplicateError = 'ไม่สามารถบันทึกซ้ำได้: พบข้อมูลวันและกะเวลาเดียวกันอยู่แล้วใน Google Sheets';
+        }
+      }
       return {
-        ok: true,
+        ok: !duplicateConflict,
         httpStatus: res.httpStatus,
-        appended: typeof res.data?.appended === 'number' ? res.data.appended : undefined,
-        skippedDuplicates:
-          typeof res.data?.skippedDuplicates === 'number' ? res.data.skippedDuplicates : undefined,
+        appended,
+        skippedDuplicates,
+        duplicateConflict,
+        duplicateSlots,
+        duplicateNames,
+        readAll: res.data?.readAll,
+        error: duplicateError,
         data: res.data,
       };
     } catch (err: any) {
@@ -3875,6 +4309,12 @@ export const appendBundleViaAppsScriptDetailed = async (
   workloadsOk: boolean;
   leavesOk: boolean;
   otOk: boolean;
+  workloadsDuplicateConflict?: boolean;
+  leavesDuplicateConflict?: boolean;
+  otDuplicateConflict?: boolean;
+  duplicateSlots?: AppsScriptDuplicateSlotInfo[];
+  duplicateLeaveNames?: string[];
+  duplicateOtNames?: string[];
   readAll?: any;
 }> => {
   const rawWorkloads = Array.isArray(bundle.workloads) ? bundle.workloads : [];
@@ -3885,20 +4325,56 @@ export const appendBundleViaAppsScriptDetailed = async (
     return { ok: true, workloadsOk: true, leavesOk: true, otOk: true };
   }
 
-  // Single-table requests reuse appendViaAppsScriptDetailed directly
+  // Single-table requests reuse appendViaAppsScriptDetailed directly (1 round-trip, works on all Code.gs versions)
   const activeTables =
     (rawWorkloads.length > 0 ? 1 : 0) + (rawLeaves.length > 0 ? 1 : 0) + (rawOt.length > 0 ? 1 : 0);
-  if (activeTables === 1 && !bundle.includeReadAll) {
+  if (activeTables === 1) {
     if (rawWorkloads.length > 0) {
-      const r = await appendViaAppsScriptDetailed(gasUrl, 'appendWorkload', rawWorkloads);
-      return { ok: r.ok, httpStatus: r.httpStatus, error: r.error, workloadsOk: r.ok, leavesOk: true, otOk: true };
+      const r = await appendViaAppsScriptDetailed(gasUrl, 'appendWorkload', rawWorkloads, {
+        includeReadAll: bundle.includeReadAll,
+      });
+      return {
+        ok: r.ok,
+        httpStatus: r.httpStatus,
+        error: r.error,
+        workloadsOk: r.ok,
+        leavesOk: true,
+        otOk: true,
+        workloadsDuplicateConflict: r.duplicateConflict,
+        duplicateSlots: r.duplicateSlots,
+        readAll: r.readAll,
+      };
     }
     if (rawLeaves.length > 0) {
-      const r = await appendViaAppsScriptDetailed(gasUrl, 'appendLeave', rawLeaves);
-      return { ok: r.ok, httpStatus: r.httpStatus, error: r.error, workloadsOk: true, leavesOk: r.ok, otOk: true };
+      const r = await appendViaAppsScriptDetailed(gasUrl, 'appendLeave', rawLeaves, {
+        includeReadAll: bundle.includeReadAll,
+      });
+      return {
+        ok: r.ok,
+        httpStatus: r.httpStatus,
+        error: r.error,
+        workloadsOk: true,
+        leavesOk: r.ok,
+        otOk: true,
+        leavesDuplicateConflict: r.duplicateConflict,
+        duplicateLeaveNames: r.duplicateNames,
+        readAll: r.readAll,
+      };
     }
-    const r = await appendViaAppsScriptDetailed(gasUrl, 'appendOT', rawOt);
-    return { ok: r.ok, httpStatus: r.httpStatus, error: r.error, workloadsOk: true, leavesOk: true, otOk: r.ok };
+    const r = await appendViaAppsScriptDetailed(gasUrl, 'appendOT', rawOt, {
+      includeReadAll: bundle.includeReadAll,
+    });
+    return {
+      ok: r.ok,
+      httpStatus: r.httpStatus,
+      error: r.error,
+      workloadsOk: true,
+      leavesOk: true,
+      otOk: r.ok,
+      otDuplicateConflict: r.duplicateConflict,
+      duplicateOtNames: r.duplicateNames,
+      readAll: r.readAll,
+    };
   }
 
   const claimedWorkloadSlots: string[] = [];
@@ -3929,12 +4405,59 @@ export const appendBundleViaAppsScriptDetailed = async (
         },
       });
       if (res.ok && res.data?.bundled) {
+        const wApp = Number(res.data.workloadsAppended || 0);
+        const wSkip = Number(res.data.workloadsSkippedDuplicates || 0);
+        const lApp = Number(res.data.leavesAppended || 0);
+        const lSkip = Number(res.data.leavesSkippedDuplicates || 0);
+        const oApp = Number(res.data.otAppended || 0);
+        const oSkip = Number(res.data.otSkippedDuplicates || 0);
+
+        const workloadsDuplicateConflict = uniqueWorkloads.length > 0 && wApp === 0 && wSkip > 0;
+        const leavesDuplicateConflict = rawLeaves.length > 0 && lApp === 0 && lSkip > 0;
+        const otDuplicateConflict = rawOt.length > 0 && oApp === 0 && oSkip > 0;
+
+        const duplicateSlots: AppsScriptDuplicateSlotInfo[] = Array.isArray(
+          res.data.workloadsDuplicates
+        )
+          ? res.data.workloadsDuplicates
+          : [];
+        const duplicateLeaveNames: string[] = Array.isArray(res.data.leavesDuplicates)
+          ? res.data.leavesDuplicates
+          : [];
+        const duplicateOtNames: string[] = Array.isArray(res.data.otDuplicates)
+          ? res.data.otDuplicates
+          : [];
+
+        let dupMsg: string | undefined;
+        if (workloadsDuplicateConflict) {
+          const first = duplicateSlots[0];
+          dupMsg = first
+            ? `ไม่สามารถบันทึกซ้ำได้: แผนก ${first.clinic || ''} มีข้อมูลในวันและกะเวลานี้แล้วใน Google Sheets (ผู้ป่วย ${Number(first.totalPt || 0)} ราย • รายงานโดย ${first.reporter || '-'})`
+            : 'ไม่สามารถบันทึกซ้ำได้: พบข้อมูลภาระงานวันและกะเวลาเดียวกันใน Google Sheets แล้ว';
+        } else if (uniqueWorkloads.length === 0 && (leavesDuplicateConflict || otDuplicateConflict)) {
+          const dupNames = [...duplicateLeaveNames, ...duplicateOtNames];
+          dupMsg = dupNames.length > 0
+            ? `ไม่สามารถบันทึกซ้ำได้: ${dupNames.join(', ')} มีข้อมูลซ้ำซ้อนอยู่ใน Google Sheets แล้ว`
+            : 'ไม่สามารถบันทึกซ้ำได้: พบข้อมูลซ้ำซ้อนอยู่ใน Google Sheets แล้ว';
+        }
+
+        const workloadsOk = !workloadsDuplicateConflict;
+        const leavesOk = !leavesDuplicateConflict;
+        const otOk = !otDuplicateConflict;
+
         return {
-          ok: true,
+          ok: uniqueWorkloads.length > 0 ? workloadsOk : (leavesOk || otOk),
           httpStatus: res.httpStatus,
-          workloadsOk: true,
-          leavesOk: true,
-          otOk: true,
+          error: dupMsg,
+          workloadsOk,
+          leavesOk,
+          otOk,
+          workloadsDuplicateConflict,
+          leavesDuplicateConflict,
+          otDuplicateConflict,
+          duplicateSlots,
+          duplicateLeaveNames,
+          duplicateOtNames,
           readAll: res.data.readAll,
         };
       }
@@ -3967,35 +4490,68 @@ export const appendBundleViaAppsScriptDetailed = async (
     let workloadsOk = true;
     let leavesOk = true;
     let otOk = true;
+    let workloadsDuplicateConflict = false;
+    let leavesDuplicateConflict = false;
+    let otDuplicateConflict = false;
+    let duplicateSlots: AppsScriptDuplicateSlotInfo[] | undefined;
+    let duplicateLeaveNames: string[] | undefined;
+    let duplicateOtNames: string[] | undefined;
+    let latestReadAll: any;
     const errors: string[] = [];
     let lastStatus: number | undefined;
 
+    const wantReadAllOnLast = Boolean(bundle.includeReadAll);
+    const hasOt = rawOt.length > 0;
+    const hasLeaves = rawLeaves.length > 0;
+
     if (uniqueWorkloads.length > 0) {
-      const wr = await appendViaAppsScriptDetailed(gasUrl, 'appendWorkload', uniqueWorkloads);
+      const wr = await appendViaAppsScriptDetailed(gasUrl, 'appendWorkload', uniqueWorkloads, {
+        includeReadAll: wantReadAllOnLast && !hasLeaves && !hasOt,
+      });
       workloadsOk = wr.ok;
+      workloadsDuplicateConflict = Boolean(wr.duplicateConflict);
+      duplicateSlots = wr.duplicateSlots;
+      latestReadAll = wr.readAll || latestReadAll;
       lastStatus = wr.httpStatus ?? lastStatus;
       if (!wr.ok && wr.error) errors.push(wr.error);
     }
-    if (rawLeaves.length > 0) {
-      const lr = await appendViaAppsScriptDetailed(gasUrl, 'appendLeave', rawLeaves);
+    if (hasLeaves && !workloadsDuplicateConflict) {
+      const lr = await appendViaAppsScriptDetailed(gasUrl, 'appendLeave', rawLeaves, {
+        includeReadAll: wantReadAllOnLast && !hasOt,
+      });
       leavesOk = lr.ok;
+      leavesDuplicateConflict = Boolean(lr.duplicateConflict);
+      duplicateLeaveNames = lr.duplicateNames;
+      latestReadAll = lr.readAll || latestReadAll;
       lastStatus = lr.httpStatus ?? lastStatus;
       if (!lr.ok && lr.error) errors.push(lr.error);
     }
-    if (rawOt.length > 0) {
-      const or = await appendViaAppsScriptDetailed(gasUrl, 'appendOT', rawOt);
+    if (hasOt && !workloadsDuplicateConflict) {
+      const or = await appendViaAppsScriptDetailed(gasUrl, 'appendOT', rawOt, {
+        includeReadAll: wantReadAllOnLast,
+      });
       otOk = or.ok;
+      otDuplicateConflict = Boolean(or.duplicateConflict);
+      duplicateOtNames = or.duplicateNames;
+      latestReadAll = or.readAll || latestReadAll;
       lastStatus = or.httpStatus ?? lastStatus;
       if (!or.ok && or.error) errors.push(or.error);
     }
 
     return {
-      ok: workloadsOk && leavesOk && otOk,
+      ok: uniqueWorkloads.length > 0 ? workloadsOk : (leavesOk || otOk),
       httpStatus: lastStatus,
       error: errors.length > 0 ? errors.join(' • ') : undefined,
       workloadsOk,
       leavesOk,
       otOk,
+      workloadsDuplicateConflict,
+      leavesDuplicateConflict,
+      otDuplicateConflict,
+      duplicateSlots,
+      duplicateLeaveNames,
+      duplicateOtNames,
+      readAll: latestReadAll,
     };
   })();
 
@@ -4250,8 +4806,11 @@ function parseRemoteLeavesOnly(leaveRows: unknown): LeaveRecord[] {
     .filter((r: string[]) => (r[0] || '').trim() && (r[2] || '').trim())
     .map((r: string[], idx: number) => {
       const rawPos = (r[3] || 'RN').trim();
-      const sDate = normalizeLeaveDateStr(String(r[0] || '').trim());
-      const eDate = normalizeLeaveDateStr(String(r[1] || r[0] || '').trim()) || sDate;
+      const { start: sDate, end: eDate } = normalizeLeaveRange(
+        String(r[0] || '').trim(),
+        String(r[1] || r[0] || '').trim()
+      );
+      const rawDays = Number(r[6]);
       return {
         id: `LV-CHK-${idx}`,
         startDate: sDate,
@@ -4260,7 +4819,7 @@ function parseRemoteLeavesOnly(leaveRows: unknown): LeaveRecord[] {
         position: normalizeStaffPosition(rawPos),
         clinic: String(r[4] || '').trim(),
         leaveType: String(r[5] || 'ลาป่วย').trim() as LeaveType,
-        days: Number(r[6] || 1),
+        days: Number.isFinite(rawDays) && rawDays > 0 ? rawDays : 1,
         note: String(r[7] || '').trim(),
       };
     });
@@ -4517,7 +5076,7 @@ export const pushTargetedAdminRowMutationViaAppsScript = async (params: {
   updated?: DailyWorkload | LeaveRecord | OTAttendance;
   db: AppDatabase;
   auditEntry: AuditLogEntry;
-  expectedDirtyVersion: number;
+  expectedDirtyVersion?: number;
   insertIfMissing?: boolean;
 }): Promise<{
   ok: boolean;
@@ -4611,13 +5170,13 @@ export const pushTargetedAdminRowMutationViaAppsScript = async (params: {
     if (data && data.targeted === true) {
       if (data.notFound) {
         if (table === 'workloads') {
-          clearWorkloadsDirty(expectedDirtyVersion);
+          if (expectedDirtyVersion !== undefined) clearWorkloadsDirty(expectedDirtyVersion);
           clearWorkloadTombstone(target as DailyWorkload);
         } else if (table === 'leaves') {
-          clearLeavesDirty(expectedDirtyVersion);
+          if (expectedDirtyVersion !== undefined) clearLeavesDirty(expectedDirtyVersion);
           clearLeaveTombstone(target as LeaveRecord);
         } else {
-          clearOtDirty(expectedDirtyVersion);
+          if (expectedDirtyVersion !== undefined) clearOtDirty(expectedDirtyVersion);
           clearOtTombstone(target as OTAttendance);
         }
         const syncedDb = buildSyncedDbFromPayload(data, db);
@@ -4634,13 +5193,13 @@ export const pushTargetedAdminRowMutationViaAppsScript = async (params: {
       }
 
       if (table === 'workloads') {
-        clearWorkloadsDirty(expectedDirtyVersion);
+        if (expectedDirtyVersion !== undefined) clearWorkloadsDirty(expectedDirtyVersion);
         if (getWorkloadsDirtyVersion() === 0) clearAllWorkloadTombstones();
       } else if (table === 'leaves') {
-        clearLeavesDirty(expectedDirtyVersion);
+        if (expectedDirtyVersion !== undefined) clearLeavesDirty(expectedDirtyVersion);
         if (getLeavesDirtyVersion() === 0) clearAllLeaveTombstones();
       } else {
-        clearOtDirty(expectedDirtyVersion);
+        if (expectedDirtyVersion !== undefined) clearOtDirty(expectedDirtyVersion);
         if (getOtDirtyVersion() === 0) clearAllOtTombstones();
       }
       markAuditOutboxSynced([auditEntry]);
@@ -4748,7 +5307,7 @@ export const pushTargetedAdminRowMutationViaAppsScript = async (params: {
           error: 'Google Sheet ยังคืนค่ารายการเดิมหลังลบ/แก้ไข กรุณาอัปเดตและ Deploy Code.gs เวอร์ชันล่าสุด',
         };
       }
-      clearWorkloadsDirty(expectedDirtyVersion);
+      if (expectedDirtyVersion !== undefined) clearWorkloadsDirty(expectedDirtyVersion);
       if (getWorkloadsDirtyVersion() === 0) clearAllWorkloadTombstones();
     } else if (table === 'leaves' && Array.isArray(rmwData.leaveRows)) {
       const remoteParsed = parseRemoteLeavesOnly(rmwData.leaveRows);
@@ -4759,7 +5318,7 @@ export const pushTargetedAdminRowMutationViaAppsScript = async (params: {
           error: 'Google Sheet ยังคืนค่าวันลาเดิมหลังลบ/แก้ไข กรุณาอัปเดตและ Deploy Code.gs เวอร์ชันล่าสุด',
         };
       }
-      clearLeavesDirty(expectedDirtyVersion);
+      if (expectedDirtyVersion !== undefined) clearLeavesDirty(expectedDirtyVersion);
       if (getLeavesDirtyVersion() === 0) clearAllLeaveTombstones();
     } else if (table === 'ot' && Array.isArray(rmwData.otRows)) {
       const remoteParsed = parseRemoteOtOnly(rmwData.otRows);
@@ -4770,7 +5329,7 @@ export const pushTargetedAdminRowMutationViaAppsScript = async (params: {
           error: 'Google Sheet ยังคืนค่ารายการ OT เดิมหลังลบ/แก้ไข กรุณาอัปเดตและ Deploy Code.gs เวอร์ชันล่าสุด',
         };
       }
-      clearOtDirty(expectedDirtyVersion);
+      if (expectedDirtyVersion !== undefined) clearOtDirty(expectedDirtyVersion);
       if (getOtDirtyVersion() === 0) clearAllOtTombstones();
     }
     markAuditOutboxSynced([auditEntry]);
@@ -4793,7 +5352,7 @@ export const pushPublicWorkloadPatientAdjustmentViaAppsScript = async (params: {
   updated: DailyWorkload;
   db: AppDatabase;
   auditEntry: AuditLogEntry;
-  expectedDirtyVersion: number;
+  expectedDirtyVersion?: number;
 }): Promise<{
   ok: boolean;
   notFound?: boolean;
@@ -4859,7 +5418,9 @@ export const pushPublicWorkloadPatientAdjustmentViaAppsScript = async (params: {
 
     if (data && data.targeted === true) {
       if (data.notFound) {
-        clearWorkloadsDirty(expectedDirtyVersion);
+        if (expectedDirtyVersion !== undefined) {
+          clearWorkloadsDirty(expectedDirtyVersion);
+        }
         clearWorkloadTombstone(target);
         const syncedDb = buildSyncedDbFromPayload(data, db);
         return {
@@ -4872,8 +5433,12 @@ export const pushPublicWorkloadPatientAdjustmentViaAppsScript = async (params: {
       if (data.success === false) {
         return { ok: false, error: String(data.error || 'Apps Script ปฏิเสธการปรับยอดผู้ป่วย') };
       }
-      clearWorkloadsDirty(expectedDirtyVersion);
-      if (getWorkloadsDirtyVersion() === 0) clearAllWorkloadTombstones();
+      if (expectedDirtyVersion !== undefined) {
+        clearWorkloadsDirty(expectedDirtyVersion);
+        if (getWorkloadsDirtyVersion() === 0) clearAllWorkloadTombstones();
+      } else {
+        clearWorkloadTombstone(target);
+      }
       markAuditOutboxSynced([auditEntry]);
       const syncedDb = buildSyncedDbFromPayload(data, db, [auditEntry]);
       return { ok: true, syncedDb };
@@ -5205,7 +5770,7 @@ export const pushTargetedAdminRowViaOAuth = async (params: {
   updated?: DailyWorkload | LeaveRecord | OTAttendance;
   insertIfMissing?: boolean;
   auditEntry?: AuditLogEntry;
-  expectedDirtyVersion: number;
+  expectedDirtyVersion?: number;
 }): Promise<{ ok: boolean; error?: string }> => {
   const {
     accessToken,
@@ -5393,15 +5958,15 @@ export const pushTargetedAdminRowViaOAuth = async (params: {
     }
 
     if (table === 'workloads') {
-      clearWorkloadsDirty(expectedDirtyVersion);
+      if (expectedDirtyVersion !== undefined) clearWorkloadsDirty(expectedDirtyVersion);
       if (isDelete) clearWorkloadTombstone(target as DailyWorkload);
       if (getWorkloadsDirtyVersion() === 0) clearAllWorkloadTombstones();
     } else if (table === 'leaves') {
-      clearLeavesDirty(expectedDirtyVersion);
+      if (expectedDirtyVersion !== undefined) clearLeavesDirty(expectedDirtyVersion);
       if (isDelete) clearLeaveTombstone(target as LeaveRecord);
       if (getLeavesDirtyVersion() === 0) clearAllLeaveTombstones();
     } else {
-      clearOtDirty(expectedDirtyVersion);
+      if (expectedDirtyVersion !== undefined) clearOtDirty(expectedDirtyVersion);
       if (isDelete) clearOtTombstone(target as OTAttendance);
       if (getOtDirtyVersion() === 0) clearAllOtTombstones();
     }
@@ -5760,6 +6325,9 @@ export const syncAdminViaAppsScript = async (
           workloads: workingDb.workloads.map(prepareWorkloadForRemote),
           leaves: workingDb.leaves,
           ot: workingDb.ot.map(prepareOtForRemote),
+          deletedWorkloadKeys: Array.from(getDeletedWorkloadKeySet()),
+          deletedLeaveKeys: Array.from(getDeletedLeaveKeySet()),
+          deletedOtKeys: Array.from(getDeletedOtKeySet()),
           auditLogs: pendingAudits,
           settings: {
             ...workingDb.settings,
@@ -5943,15 +6511,19 @@ export const fetchServerLineStatus = async (
   targetId?: string,
   refresh = false
 ): Promise<LineServerStatusInfo | null> => {
+  if (!isServerBackendAvailable()) return null;
   try {
     const qs = new URLSearchParams();
     if (targetId && targetId.trim()) qs.set('targetId', targetId.trim());
     if (refresh) qs.set('refresh', '1');
     const url = `/api/line/status${qs.toString() ? `?${qs.toString()}` : ''}`;
-    const res = await fetch(url);
-    if (!res.ok) return null;
+    const res = await fetchWithTimeout(url, undefined, 8000);
     const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) return null;
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      markServerBackendUnavailable();
+      return null;
+    }
+    if (!res.ok) return null;
     const data = await res.json();
     if (!data || data.ok === false) return null;
     return data as LineServerStatusInfo;
@@ -5977,21 +6549,27 @@ export const sendLineMessageViaServerProxy = async (params: {
   sentCount?: number;
   error?: string;
 }> => {
+  if (!isServerBackendAvailable()) return { available: false, ok: false };
   try {
-    const res = await fetch('/api/line/send', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        targetId: (params.targetId || DEFAULT_LINE_GROUP_ID).trim(),
-        ...(params.targetIds && params.targetIds.length > 0 ? { targetIds: params.targetIds } : {}),
-        message: params.message,
-        ...(params.imageUrl ? { imageUrl: params.imageUrl } : {}),
-        ...(params.previewImageUrl ? { previewImageUrl: params.previewImageUrl } : {}),
-        ...(params.sendFormat ? { sendFormat: params.sendFormat } : {}),
-      }),
-    });
+    const res = await fetchWithTimeout(
+      '/api/line/send',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          targetId: (params.targetId || DEFAULT_LINE_GROUP_ID).trim(),
+          ...(params.targetIds && params.targetIds.length > 0 ? { targetIds: params.targetIds } : {}),
+          message: params.message,
+          ...(params.imageUrl ? { imageUrl: params.imageUrl } : {}),
+          ...(params.previewImageUrl ? { previewImageUrl: params.previewImageUrl } : {}),
+          ...(params.sendFormat ? { sendFormat: params.sendFormat } : {}),
+        }),
+      },
+      15000
+    );
     const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      markServerBackendUnavailable();
       return { available: false, ok: false };
     }
     const data = await res.json();
@@ -6043,14 +6621,20 @@ export const configureLineViaServerProxy = async (params: {
   gasError?: string;
   gasData?: Record<string, unknown> | null;
 }> => {
+  if (!isServerBackendAvailable()) return { available: false, ok: false };
   try {
-    const res = await fetch('/api/line/configure', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-    });
+    const res = await fetchWithTimeout(
+      '/api/line/configure',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(params),
+      },
+      12000
+    );
     const contentType = res.headers.get('content-type') || '';
-    if (!contentType.includes('application/json')) {
+    if (res.status === 404 || res.status === 405 || !contentType.includes('application/json')) {
+      markServerBackendUnavailable();
       return { available: false, ok: false };
     }
     const data = await res.json();

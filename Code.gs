@@ -329,15 +329,16 @@ function doPost(e) {
     lock = LockService.getScriptLock();
     lock.waitLock(15000);
 
+    var includeReadAll = Boolean(req.includeReadAll || (payload && payload.includeReadAll));
     if (action === 'appendWorkload') {
       var workloadInput = (req.records !== undefined) ? req.records : payload;
-      return jsonResponse_(appendWorkloadFromApi_(workloadInput));
+      return jsonResponse_(appendWorkloadFromApi_(workloadInput, includeReadAll));
     }
     if (action === 'appendLeave') {
-      return jsonResponse_(appendLeaveFromApi_(payload));
+      return jsonResponse_(appendLeaveFromApi_(payload, includeReadAll));
     }
     if (action === 'appendOT') {
-      return jsonResponse_(appendOTFromApi_(payload));
+      return jsonResponse_(appendOTFromApi_(payload, includeReadAll));
     }
     if (action === 'appendBundle') {
       return jsonResponse_(appendBundleFromApi_(payload || {}));
@@ -519,7 +520,13 @@ function formatCellValue_(val) {
     }
     return Utilities.formatDate(val, 'Asia/Bangkok', 'yyyy-MM-dd');
   }
-  return val === null || val === undefined ? '' : String(val);
+  if (val === null || val === undefined) return '';
+  var s = String(val);
+  if (/^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}\s+\d{4}\s+\d{2}:\d{2}:\d{2}/i.test(s.trim())) {
+    var norm = normalizeSheetDateGas_(s);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(norm)) return norm;
+  }
+  return s;
 }
 
 function getSheetRowsNormalized_(sheetName, minCols) {
@@ -645,13 +652,23 @@ function buildPublicReadAllPayload_() {
       gasUrl: activeGasUrl,
       staffRows: nonEmptyStaff.map(function(r) { return r.slice(0, 8); }),
       workloadRows: nonEmptyWorkloads.map(function(r) {
-        return workloadHasId ? r.slice(1, 19) : r.slice(0, 18);
+        var row = workloadHasId ? r.slice(1, 19) : r.slice(0, 18);
+        row[0] = normalizeSheetDateGas_(row[0]) || row[0];
+        return row;
       }),
       leaveRows: nonEmptyLeaves.map(function(r) {
-        return leaveHasId ? r.slice(1, 9) : r.slice(0, 8);
+        var row = leaveHasId ? r.slice(1, 9) : r.slice(0, 8);
+        var range = normalizeLeaveRangeGas_(row[0], row[1] || row[0]);
+        if (range.start) {
+          row[0] = range.start;
+          row[1] = range.end;
+        }
+        return row;
       }),
       otRows: nonEmptyOt.map(function(r) {
-        return otHasId ? r.slice(1, 9) : r.slice(0, 8);
+        var row = otHasId ? r.slice(1, 9) : r.slice(0, 8);
+        row[0] = normalizeSheetDateGas_(row[0]) || row[0];
+        return row;
       }),
       settingsRows: settingsRows,
       auditRows: nonEmptyAudit.map(function(r) { return r.slice(0, 6); })
@@ -674,7 +691,14 @@ function ensureSheetWithHeaders_(sheetName, defaultHeaders) {
   return sheet;
 }
 
-function appendWorkloadFromApi_(payload) {
+function getWorkloadTypeGroupGas_(recordType) {
+  var rawType = String(recordType || 'STANDARD').replace(/\s+/g, ' ').trim().toUpperCase();
+  if (rawType === 'PREMIUM_SUB') return 'PREMIUM_SUB';
+  if (rawType === 'PREMIUM_POOL') return 'PREMIUM_POOL';
+  return 'STANDARD';
+}
+
+function appendWorkloadFromApi_(payload, includeReadAll) {
   var list = Array.isArray(payload) ? payload : [payload];
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.WORKLOAD, WORKLOAD_BASE_HEADERS);
   ensureWorkloadColumns_(sheet);
@@ -695,12 +719,26 @@ function appendWorkloadFromApi_(payload) {
         if (exId) existingIds[exId] = true;
       }
       var exDate = normalizeSheetDateGas_(r[off]);
-      var exShift = String(r[off + 1] || '').replace(/\s+/g, ' ').trim();
-      var exClinic = String(r[off + 2] || '').trim();
-      var exRawType = String(r[off + 17] || 'STANDARD').trim().toUpperCase();
-      var exTypeGroup = (exRawType === 'PREMIUM_SUB') ? 'PREMIUM_SUB' : ((exRawType === 'PREMIUM_POOL') ? 'PREMIUM_POOL' : 'STANDARD');
+      var exShift = normGasKeyText_(r[off + 1]);
+      var exClinic = normGasKeyText_(r[off + 2]);
+      var exTypeGroup = getWorkloadTypeGroupGas_(r[off + 17]);
       if (exDate && exClinic) {
-        existingSlots[exDate + '|' + exShift + '|' + exClinic + '|' + exTypeGroup] = true;
+        var exSlotKey = exDate + '|' + exShift + '|' + exClinic + '|' + exTypeGroup;
+        var exAdult = Number(r[off + 4] || 0);
+        var exChild = Number(r[off + 5] || 0);
+        var exTotal = Math.max(Number(r[off + 3] || 0), exAdult + exChild);
+        var exReporter = normGasKeyText_(r[off + 14]);
+        if (!existingSlots[exSlotKey] || exTotal > existingSlots[exSlotKey].totalPt) {
+          existingSlots[exSlotKey] = {
+            slotKey: exSlotKey,
+            date: exDate,
+            shift: exShift,
+            clinic: exClinic,
+            totalPt: exTotal,
+            admit: Number(r[off + 6] || 0),
+            reporter: exReporter
+          };
+        }
       }
     }
   }
@@ -708,6 +746,7 @@ function appendWorkloadFromApi_(payload) {
   var rowsToAppend = [];
   var validInputCount = 0;
   var skippedDuplicates = 0;
+  var duplicateSlots = [];
 
   list.forEach(function(entry) {
     if (!entry || !entry.date || !entry.clinic) return;
@@ -715,14 +754,26 @@ function appendWorkloadFromApi_(payload) {
 
     var entryId = String(entry.id || '').trim();
     var normDate = normalizeSheetDateGas_(entry.date);
-    var normShift = String(entry.shift || '').replace(/\s+/g, ' ').trim();
-    var normClinic = String(entry.clinic || '').trim();
-    var rawType = String(entry.recordType || 'STANDARD').trim().toUpperCase();
-    var typeGroup = (rawType === 'PREMIUM_SUB') ? 'PREMIUM_SUB' : ((rawType === 'PREMIUM_POOL') ? 'PREMIUM_POOL' : 'STANDARD');
+    var normShift = normGasKeyText_(entry.shift);
+    var normClinic = normGasKeyText_(entry.clinic);
+    var typeGroup = getWorkloadTypeGroupGas_(entry.recordType);
     var slotKey = normDate + '|' + normShift + '|' + normClinic + '|' + typeGroup;
 
     if ((entryId && existingIds[entryId]) || (normDate && normClinic && existingSlots[slotKey])) {
       skippedDuplicates += 1;
+      if (existingSlots[slotKey]) {
+        duplicateSlots.push(existingSlots[slotKey]);
+      } else {
+        duplicateSlots.push({
+          slotKey: slotKey,
+          date: normDate,
+          shift: normShift,
+          clinic: normClinic,
+          totalPt: Number(entry.totalPt || 0),
+          admit: Number(entry.admit || 0),
+          reporter: normGasKeyText_(entry.reporter)
+        });
+      }
       return;
     }
 
@@ -730,9 +781,9 @@ function appendWorkloadFromApi_(payload) {
     var childPt = Number(entry.childPt || 0);
     var totalPt = Math.max(Number(entry.totalPt || 0), adultPt + childPt);
     var baseRow = [
-      String(entry.date || ''),
-      String(entry.shift || ''),
-      String(entry.clinic || ''),
+      normDate || String(entry.date || ''),
+      normShift || String(entry.shift || ''),
+      normClinic || String(entry.clinic || ''),
       totalPt,
       adultPt,
       childPt,
@@ -757,19 +808,38 @@ function appendWorkloadFromApi_(payload) {
       rowsToAppend.push(baseRow);
     }
     if (normDate && normClinic) {
-      existingSlots[slotKey] = true;
+      existingSlots[slotKey] = {
+        slotKey: slotKey,
+        date: normDate,
+        shift: normShift,
+        clinic: normClinic,
+        totalPt: totalPt,
+        admit: Number(entry.admit || 0),
+        reporter: normGasKeyText_(entry.reporter)
+      };
     }
   });
 
   if (validInputCount === 0) {
     return { success: false, error: 'ข้อมูลภาระงานไม่ครบถ้วน' };
   }
-  if (rowsToAppend.length === 0) {
-    return { success: true, appended: 0, skippedDuplicates: skippedDuplicates };
+  if (rowsToAppend.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
+    SpreadsheetApp.flush();
   }
-  sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
-  SpreadsheetApp.flush();
-  return { success: true, appended: rowsToAppend.length, skippedDuplicates: skippedDuplicates };
+  var res = {
+    success: true,
+    appended: rowsToAppend.length,
+    skippedDuplicates: skippedDuplicates,
+    duplicateSlots: duplicateSlots
+  };
+  if (includeReadAll) {
+    var snap = buildPublicReadAllPayload_();
+    if (snap && snap.success) {
+      res.readAll = snap;
+    }
+  }
+  return res;
 }
 
 function normalizeStaffNameGas_(name) {
@@ -946,7 +1016,7 @@ function deduplicateLeaveSheetRows_() {
   return res;
 }
 
-function appendLeaveFromApi_(payload) {
+function appendLeaveFromApi_(payload, includeReadAll) {
   var list = Array.isArray(payload) ? payload : [payload];
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.LEAVE, [
     'Start_Date', 'End_Date', 'Staff_Name', 'Position', 'Clinic', 'Leave_Type', 'Days', 'Note'
@@ -984,6 +1054,7 @@ function appendLeaveFromApi_(payload) {
   var rowsToAppend = [];
   var validInputCount = 0;
   var skippedDuplicates = 0;
+  var duplicateNames = [];
 
   list.forEach(function(leave) {
     if (!leave || !leave.startDate || !leave.staffName) return;
@@ -1008,6 +1079,7 @@ function appendLeaveFromApi_(payload) {
     });
     if (hasConflict) {
       skippedDuplicates += 1;
+      if (duplicateNames.indexOf(normName) === -1) duplicateNames.push(normName);
       return;
     }
 
@@ -1035,15 +1107,26 @@ function appendLeaveFromApi_(payload) {
   if (validInputCount === 0) {
     return { success: false, error: 'ข้อมูลวันลาไม่ครบถ้วน' };
   }
-  if (rowsToAppend.length === 0) {
-    return { success: true, appended: 0, skippedDuplicates: skippedDuplicates };
+  if (rowsToAppend.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
+    SpreadsheetApp.flush();
   }
-  sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
-  SpreadsheetApp.flush();
-  return { success: true, appended: rowsToAppend.length, skippedDuplicates: skippedDuplicates };
+  var res = {
+    success: true,
+    appended: rowsToAppend.length,
+    skippedDuplicates: skippedDuplicates,
+    duplicateNames: duplicateNames
+  };
+  if (includeReadAll) {
+    var snap = buildPublicReadAllPayload_();
+    if (snap && snap.success) {
+      res.readAll = snap;
+    }
+  }
+  return res;
 }
 
-function appendOTFromApi_(payload) {
+function appendOTFromApi_(payload, includeReadAll) {
   var list = Array.isArray(payload) ? payload : [payload];
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.OT, [
     'Date', 'Shift', 'Staff_Name', 'Position', 'Home_Clinic', 'Work_Clinic', 'Hours', 'Employee_Code'
@@ -1067,7 +1150,7 @@ function appendOTFromApi_(payload) {
       }
       var oKey = [
         normalizeSheetDateGas_(r[off]),
-        String(r[off + 1] || '').replace(/\s+/g, ' ').trim(),
+        normGasKeyText_(r[off + 1]),
         normalizeStaffNameGas_(r[off + 2])
       ].join('|');
       existingKeys[oKey] = true;
@@ -1077,25 +1160,28 @@ function appendOTFromApi_(payload) {
   var rowsToAppend = [];
   var validInputCount = 0;
   var skippedDuplicates = 0;
+  var duplicateNames = [];
 
   list.forEach(function(ot) {
     if (!ot || !ot.date || !ot.staffName) return;
     validInputCount += 1;
     var rawOtId = String(ot.id || '').trim();
     var cleanOtName = normalizeStaffNameGas_(ot.staffName);
+    var normOtDate = normalizeSheetDateGas_(ot.date);
     var oKey = [
-      normalizeSheetDateGas_(ot.date),
-      String(ot.shift || '').replace(/\s+/g, ' ').trim(),
+      normOtDate,
+      normGasKeyText_(ot.shift),
       cleanOtName
     ].join('|');
     if ((rawOtId && existingIds[rawOtId]) || existingKeys[oKey]) {
       skippedDuplicates += 1;
+      if (duplicateNames.indexOf(cleanOtName) === -1) duplicateNames.push(cleanOtName);
       return;
     }
 
     var baseRow = [
-      String(ot.date || ''),
-      String(ot.shift || ''),
+      normOtDate || String(ot.date || ''),
+      normGasKeyText_(ot.shift) || String(ot.shift || ''),
       cleanOtName,
       String(ot.position || 'RN'),
       String(ot.homeClinic || ''),
@@ -1116,12 +1202,23 @@ function appendOTFromApi_(payload) {
   if (validInputCount === 0) {
     return { success: false, error: 'ข้อมูลเวรนอกเวลาไม่ครบถ้วน' };
   }
-  if (rowsToAppend.length === 0) {
-    return { success: true, appended: 0, skippedDuplicates: skippedDuplicates };
+  if (rowsToAppend.length > 0) {
+    sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
+    SpreadsheetApp.flush();
   }
-  sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
-  SpreadsheetApp.flush();
-  return { success: true, appended: rowsToAppend.length, skippedDuplicates: skippedDuplicates };
+  var res = {
+    success: true,
+    appended: rowsToAppend.length,
+    skippedDuplicates: skippedDuplicates,
+    duplicateNames: duplicateNames
+  };
+  if (includeReadAll) {
+    var snap = buildPublicReadAllPayload_();
+    if (snap && snap.success) {
+      res.readAll = snap;
+    }
+  }
+  return res;
 }
 
 function appendBundleFromApi_(payload) {
@@ -1132,15 +1229,15 @@ function appendBundleFromApi_(payload) {
     return { success: false, error: 'ไม่มีข้อมูลสำหรับบันทึกแบบรวม' };
   }
 
-  var wRes = workloads.length > 0 ? appendWorkloadFromApi_(workloads) : { success: true, appended: 0, skippedDuplicates: 0 };
+  var wRes = workloads.length > 0 ? appendWorkloadFromApi_(workloads, false) : { success: true, appended: 0, skippedDuplicates: 0, duplicateSlots: [] };
   if (wRes && wRes.success === false) {
     return { success: false, stage: 'workloads', error: wRes.error || 'บันทึกภาระงานไม่สำเร็จ' };
   }
-  var lRes = leaves.length > 0 ? appendLeaveFromApi_(leaves) : { success: true, appended: 0, skippedDuplicates: 0 };
+  var lRes = leaves.length > 0 ? appendLeaveFromApi_(leaves, false) : { success: true, appended: 0, skippedDuplicates: 0, duplicateNames: [] };
   if (lRes && lRes.success === false) {
     return { success: false, stage: 'leaves', error: lRes.error || 'บันทึกวันลาไม่สำเร็จ', workloadsResult: wRes };
   }
-  var oRes = ot.length > 0 ? appendOTFromApi_(ot) : { success: true, appended: 0, skippedDuplicates: 0 };
+  var oRes = ot.length > 0 ? appendOTFromApi_(ot, false) : { success: true, appended: 0, skippedDuplicates: 0, duplicateNames: [] };
   if (oRes && oRes.success === false) {
     return { success: false, stage: 'ot', error: oRes.error || 'บันทึกเวร OT ไม่สำเร็จ', workloadsResult: wRes, leavesResult: lRes };
   }
@@ -1150,10 +1247,13 @@ function appendBundleFromApi_(payload) {
     bundled: true,
     workloadsAppended: Number(wRes.appended || 0),
     workloadsSkippedDuplicates: Number(wRes.skippedDuplicates || 0),
+    workloadsDuplicates: wRes.duplicateSlots || [],
     leavesAppended: Number(lRes.appended || 0),
     leavesSkippedDuplicates: Number(lRes.skippedDuplicates || 0),
+    leavesDuplicates: lRes.duplicateNames || [],
     otAppended: Number(oRes.appended || 0),
-    otSkippedDuplicates: Number(oRes.skippedDuplicates || 0)
+    otSkippedDuplicates: Number(oRes.skippedDuplicates || 0),
+    otDuplicates: oRes.duplicateNames || []
   };
   if (payload.includeReadAll) {
     var snap = buildPublicReadAllPayload_();
@@ -1278,18 +1378,67 @@ function writeStaffRowsToSheet_(staffList) {
   replaceSheetBodyRows_(sheet, rows);
 }
 
+function scoreWorkloadObjGas_(w) {
+  if (!w) return -1;
+  var score = 0;
+  if (w.lastEditedAt) score += 10000;
+  var adult = Number(w.adultPt || 0);
+  var child = Number(w.childPt || 0);
+  var total = Math.max(Number(w.totalPt || 0), adult + child);
+  var admit = Number(w.admit || 0);
+  var noteStr = String(w.note || '').trim();
+  var isOff = Boolean(w.isOffDuty) || noteStr.indexOf('[[OFF_DUTY_JSON:') !== -1;
+  if (total > 0 || admit > 0 || isOff) score += 1000;
+  score += Math.min(500, total);
+  score += Math.min(100, admit);
+  var staffSum = Number(w.hn || 0) + Number(w.rn || 0) + Number(w.pn || 0) +
+    Number(w.na !== undefined ? w.na : (w.pca || 0)) + Number(w.clerk || 0) + Number(w.serviceWorker || 0);
+  score += Math.min(50, staffSum);
+  if (noteStr) score += 10;
+  if (String(w.reporter || '').trim()) score += 5;
+  return score;
+}
+
+function deduplicateWorkloadObjectsGas_(workloads) {
+  var list = Array.isArray(workloads) ? workloads : [];
+  var bySlot = {};
+  var orderedKeys = [];
+  for (var i = 0; i < list.length; i++) {
+    var w = list[i];
+    if (!w || !w.date || !w.clinic) continue;
+    var normDate = normalizeSheetDateGas_(w.date);
+    var normShift = normGasKeyText_(w.shift);
+    var normClinic = normGasKeyText_(w.clinic);
+    if (!normDate || !normClinic) continue;
+    var slotKey = normDate + '|' + normShift + '|' + normClinic + '|' + getWorkloadTypeGroupGas_(w.recordType);
+    if (!bySlot[slotKey]) {
+      bySlot[slotKey] = w;
+      orderedKeys.push(slotKey);
+    } else {
+      var prev = bySlot[slotKey];
+      if (w.lastEditedAt && prev.lastEditedAt) {
+        if (String(w.lastEditedAt) > String(prev.lastEditedAt)) bySlot[slotKey] = w;
+      } else if (scoreWorkloadObjGas_(w) > scoreWorkloadObjGas_(prev)) {
+        bySlot[slotKey] = w;
+      }
+    }
+  }
+  return orderedKeys.map(function(k) { return bySlot[k]; });
+}
+
 function writeWorkloadRowsToSheet_(workloads) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.WORKLOAD, WORKLOAD_BASE_HEADERS);
   ensureWorkloadColumns_(sheet);
   var firstHeader = String(sheet.getRange(1, 1).getValue() || '').trim();
-  var rows = (workloads || []).map(function(entry, idx) {
+  var cleanWorkloads = deduplicateWorkloadObjectsGas_(workloads || []);
+  var rows = cleanWorkloads.map(function(entry, idx) {
     var adultPt = Number(entry.adultPt || 0);
     var childPt = Number(entry.childPt || 0);
     var totalPt = Math.max(Number(entry.totalPt || 0), adultPt + childPt);
     var baseRow = [
-      String(entry.date || ''),
-      String(entry.shift || ''),
-      String(entry.clinic || ''),
+      normalizeSheetDateGas_(entry.date) || String(entry.date || ''),
+      normGasKeyText_(entry.shift) || String(entry.shift || ''),
+      normGasKeyText_(entry.clinic) || String(entry.clinic || ''),
       totalPt,
       adultPt,
       childPt,
@@ -1439,6 +1588,24 @@ function writeSettingsToSheet_(settings) {
     ['Line_Send_Format', lineSendFormatVal],
     ['Line_Channel_Token_Set', hasLineTokenProp ? 'true' : 'false']
   ];
+  var boobyOwnerNameVal = String(
+    settings.boobyOwnerName !== undefined
+      ? settings.boobyOwnerName
+      : (existingMap['Booby_Owner_Name'] || 'คุณทรงยศ')
+  ).trim() || 'คุณทรงยศ';
+  var boobyOwnerUserIdVal = String(
+    settings.boobyOwnerUserId !== undefined
+      ? settings.boobyOwnerUserId
+      : (existingMap['Booby_Owner_User_ID'] || '')
+  ).trim();
+  var boobyGroupMentionOnlyVal = settings.boobyGroupMentionOnly !== undefined
+    ? (settings.boobyGroupMentionOnly ? 'true' : 'false')
+    : (existingMap['Booby_Group_Mention_Only'] || 'true');
+
+  entries.push(['Booby_Owner_Name', boobyOwnerNameVal]);
+  entries.push(['Booby_Owner_User_ID', boobyOwnerUserIdVal]);
+  entries.push(['Booby_Group_Mention_Only', boobyGroupMentionOnlyVal]);
+
   if (existingMap['Line_Last_Sent_At']) entries.push(['Line_Last_Sent_At', existingMap['Line_Last_Sent_At']]);
   if (existingMap['Line_Last_Sent_Report_Date']) entries.push(['Line_Last_Sent_Report_Date', existingMap['Line_Last_Sent_Report_Date']]);
   if (existingMap['Line_Last_Status']) entries.push(['Line_Last_Status', existingMap['Line_Last_Status']]);
@@ -1506,7 +1673,10 @@ function deleteSheetBodyRowAt_(sheet, rowIdx) {
 }
 
 function normGasKeyText_(val) {
-  return String(val || '').replace(/\s+/g, ' ').trim();
+  return String(val || '')
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 function buildWorkloadFullKeyGas_(r, offset) {
@@ -1530,7 +1700,7 @@ function buildWorkloadFullKeyGas_(r, offset) {
     normGasKeyText_(r[offset + 13]),
     normGasKeyText_(r[offset + 14]),
     normGasKeyText_(r[offset + 15]),
-    normGasKeyText_(r[offset + 17] || 'STANDARD') || 'STANDARD'
+    getWorkloadTypeGroupGas_(r[offset + 17])
   ].join('|');
 }
 
@@ -1555,7 +1725,7 @@ function buildWorkloadObjFullKeyGas_(w) {
     normGasKeyText_(w.note),
     normGasKeyText_(w.reporter),
     normGasKeyText_(w.clinicGroup),
-    normGasKeyText_(w.recordType || 'STANDARD') || 'STANDARD'
+    getWorkloadTypeGroupGas_(w.recordType)
   ].join('|');
 }
 
@@ -1567,6 +1737,44 @@ function buildWorkloadCoreKeyGas_(date, shift, clinic, totalPt, reporter) {
     Number(totalPt || 0),
     normGasKeyText_(reporter)
   ].join('|');
+}
+
+function findAllWorkloadSlotRowIndices_(sheet, dateVal, shiftVal, clinicVal, recordTypeVal) {
+  var indices = [];
+  if (!sheet || sheet.getLastRow() <= 1) return indices;
+  var tDate = normalizeSheetDateGas_(dateVal);
+  var tShift = normGasKeyText_(shiftVal);
+  var tClinic = normGasKeyText_(clinicVal);
+  var tRecGroup = getWorkloadTypeGroupGas_(recordTypeVal);
+  if (!tDate || !tClinic) return indices;
+
+  var lastCol = Math.max(19, sheet.getLastColumn());
+  var allValues = sheet.getRange(1, 1, sheet.getLastRow(), lastCol).getValues();
+  var firstHeader = String(allValues[0][0] || '').trim();
+  var hasId = firstHeader === 'Record_ID';
+  var offset = hasId ? 1 : 0;
+
+  for (var m = 1; m < allValues.length; m++) {
+    var normM = allValues[m].map(formatCellValue_);
+    var mDate = normalizeSheetDateGas_(normM[offset]);
+    var mShift = normGasKeyText_(normM[offset + 1]);
+    var mClinic = normGasKeyText_(normM[offset + 2]);
+    var mRecGroup = getWorkloadTypeGroupGas_(normM[offset + 17]);
+    if (mDate === tDate && mShift === tShift && mClinic === tClinic && mRecGroup === tRecGroup) {
+      indices.push(m + 1);
+    }
+  }
+  return indices;
+}
+
+function removeDuplicateSlotRowsExcept_(sheet, keepRowIdx, dateVal, shiftVal, clinicVal, recordTypeVal) {
+  var matches = findAllWorkloadSlotRowIndices_(sheet, dateVal, shiftVal, clinicVal, recordTypeVal);
+  var extras = matches.filter(function(idx) { return idx !== keepRowIdx; });
+  extras.sort(function(a, b) { return b - a; });
+  for (var i = 0; i < extras.length; i++) {
+    deleteSheetBodyRowAt_(sheet, extras[i]);
+  }
+  return extras.length;
 }
 
 function findWorkloadSheetRowIndex_(sheet, targetObj) {
@@ -1610,22 +1818,28 @@ function findWorkloadSheetRowIndex_(sheet, targetObj) {
   var tDate = normalizeSheetDateGas_(targetObj.date);
   var tShift = normGasKeyText_(targetObj.shift);
   var tClinic = normGasKeyText_(targetObj.clinic);
-  var tRecType = normGasKeyText_(targetObj.recordType || 'STANDARD') || 'STANDARD';
-  var tripletMatches = [];
+  var tRecGroup = getWorkloadTypeGroupGas_(targetObj.recordType);
+  var bestRowIdx = -1;
+  var bestScore = -1;
   for (var m = 1; m < allValues.length; m++) {
     var normM = allValues[m].map(formatCellValue_);
     var mDate = normalizeSheetDateGas_(normM[offset]);
     var mShift = normGasKeyText_(normM[offset + 1]);
     var mClinic = normGasKeyText_(normM[offset + 2]);
-    var mRecType = normGasKeyText_(normM[offset + 17] || 'STANDARD') || 'STANDARD';
-    if (mDate === tDate && mShift === tShift && mClinic === tClinic && mRecType === tRecType) {
-      tripletMatches.push(m + 1);
+    var mRecGroup = getWorkloadTypeGroupGas_(normM[offset + 17]);
+    if (mDate === tDate && mShift === tShift && mClinic === tClinic && mRecGroup === tRecGroup) {
+      var mAdult = Number(normM[offset + 4] || 0);
+      var mChild = Number(normM[offset + 5] || 0);
+      var mTotal = Math.max(Number(normM[offset + 3] || 0), mAdult + mChild);
+      var mAdmit = Number(normM[offset + 6] || 0);
+      var mScore = (mTotal > 0 || mAdmit > 0 ? 1000 : 0) + mTotal;
+      if (bestRowIdx === -1 || mScore > bestScore) {
+        bestRowIdx = m + 1;
+        bestScore = mScore;
+      }
     }
   }
-  if (tripletMatches.length === 1) {
-    return tripletMatches[0];
-  }
-  return -1;
+  return bestRowIdx;
 }
 
 function workloadObjToRowArray_(entry, hasId, existingId) {
@@ -1633,9 +1847,9 @@ function workloadObjToRowArray_(entry, hasId, existingId) {
   var childPt = Number(entry.childPt || 0);
   var totalPt = Math.max(Number(entry.totalPt || 0), adultPt + childPt);
   var baseRow = [
-    String(entry.date || ''),
-    String(entry.shift || ''),
-    String(entry.clinic || ''),
+    normalizeSheetDateGas_(entry.date) || String(entry.date || ''),
+    normGasKeyText_(entry.shift) || String(entry.shift || ''),
+    normGasKeyText_(entry.clinic) || String(entry.clinic || ''),
     totalPt,
     adultPt,
     childPt,
@@ -1667,6 +1881,10 @@ function updateWorkloadRowFromApi_(payload) {
   var hasId = firstHeader === 'Record_ID';
   var rowIdx = findWorkloadSheetRowIndex_(sheet, target || updated);
 
+  if (rowIdx === -1 && target && updated) {
+    rowIdx = findWorkloadSheetRowIndex_(sheet, updated);
+  }
+
   if (rowIdx === -1) {
     if (payload.insertIfMissing) {
       var newRowValues = workloadObjToRowArray_(updated, hasId, updated.id || '');
@@ -1692,6 +1910,9 @@ function updateWorkloadRowFromApi_(payload) {
   var rowValues = workloadObjToRowArray_(updated, hasId, existingId);
   sheet.getRange(rowIdx, 1, 1, rowValues.length).setValues([rowValues]);
   SpreadsheetApp.flush();
+
+  // Enforce 1 record per (date, shift, clinic, recordType) slot: remove any accidental duplicate rows for this slot
+  removeDuplicateSlotRowsExcept_(sheet, rowIdx, updated.date, updated.shift, updated.clinic, updated.recordType);
 
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -1724,6 +1945,9 @@ function adjustWorkloadPatientsFromApi_(payload) {
   var hasId = firstHeader === 'Record_ID';
   var offset = hasId ? 1 : 0;
   var rowIdx = findWorkloadSheetRowIndex_(sheet, target || updated);
+  if (rowIdx === -1 && target && updated) {
+    rowIdx = findWorkloadSheetRowIndex_(sheet, updated);
+  }
 
   if (rowIdx === -1) {
     var notFoundRes = buildPublicReadAllPayload_();
@@ -1738,7 +1962,7 @@ function adjustWorkloadPatientsFromApi_(payload) {
   var rawRow = sheet.getRange(rowIdx, 1, 1, totalCols).getValues()[0];
   var normRow = rawRow.map(formatCellValue_);
 
-  var existingClinic = String(normRow[offset + 2] || '').trim();
+  var existingClinic = normGasKeyText_(normRow[offset + 2]);
   var existingRecordType = String(normRow[offset + 17] || 'STANDARD').trim() || 'STANDARD';
   var existingNote = String(normRow[offset + 13] || '').trim();
 
@@ -1782,7 +2006,7 @@ function adjustWorkloadPatientsFromApi_(payload) {
   var mergedEntry = {
     id: hasId ? String(rawRow[0] || '').trim() : '',
     date: normalizeSheetDateGas_(normRow[offset]),
-    shift: String(normRow[offset + 1] || '').trim(),
+    shift: normGasKeyText_(normRow[offset + 1]),
     clinic: existingClinic,
     totalPt: nextTotal,
     adultPt: nextAdult,
@@ -1805,6 +2029,9 @@ function adjustWorkloadPatientsFromApi_(payload) {
   var rowValues = workloadObjToRowArray_(mergedEntry, hasId, existingId);
   sheet.getRange(rowIdx, 1, 1, rowValues.length).setValues([rowValues]);
   SpreadsheetApp.flush();
+
+  // Remove any extra accidental duplicate rows for this exact slot
+  removeDuplicateSlotRowsExcept_(sheet, rowIdx, mergedEntry.date, mergedEntry.shift, mergedEntry.clinic, mergedEntry.recordType);
 
   var auditToAppend = {
     timestamp: String((auditEntry && auditEntry.timestamp) || new Date().toISOString()),
@@ -2477,15 +2704,100 @@ function uploadLineReportJpegFromApi_(payload) {
   }
 }
 
+function readCurrentWorkloadsAsObjectsGas_() {
+  var sheetData = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
+  var hasId = sheetData.headers[0] === 'Record_ID';
+  var off = hasId ? 1 : 0;
+  var out = [];
+  sheetData.rows.forEach(function(r, idx) {
+    var d = normalizeSheetDateGas_(r[off]);
+    var c = normGasKeyText_(r[off + 2]);
+    if (!d || !c) return;
+    var adult = Number(r[off + 4] || 0);
+    var child = Number(r[off + 5] || 0);
+    var total = Math.max(Number(r[off + 3] || 0), adult + child);
+    out.push({
+      id: hasId ? String(r[0] || ('REC-GS-' + idx)).trim() : ('REC-GS-' + idx),
+      date: d,
+      shift: normGasKeyText_(r[off + 1]),
+      clinic: c,
+      totalPt: total,
+      adultPt: adult,
+      childPt: child,
+      admit: Number(r[off + 6] || 0),
+      hn: Number(r[off + 7] || 0),
+      rn: Number(r[off + 8] || 0),
+      pn: Number(r[off + 9] || 0),
+      na: Number(r[off + 10] || 0),
+      clerk: Number(r[off + 11] || 0),
+      serviceWorker: Number(r[off + 12] || 0),
+      note: String(r[off + 13] || '').trim(),
+      reporter: String(r[off + 14] || '').trim(),
+      clinicGroup: String(r[off + 15] || '').trim(),
+      poolId: String(r[off + 16] || '').trim(),
+      recordType: String(r[off + 17] || 'STANDARD').trim() || 'STANDARD'
+    });
+  });
+  return out;
+}
+
+function readCurrentOtAsObjectsGas_() {
+  var sheetData = getSheetRowsNormalized_(SHEET_NAMES.OT, 9);
+  var hasId = sheetData.headers[0] === 'OT_ID';
+  var off = hasId ? 1 : 0;
+  var out = [];
+  sheetData.rows.forEach(function(r, idx) {
+    var d = normalizeSheetDateGas_(r[off]);
+    var name = normalizeStaffNameGas_(r[off + 2]);
+    if (!d || !name) return;
+    out.push({
+      id: hasId ? String(r[0] || ('OT-GS-' + idx)).trim() : ('OT-GS-' + idx),
+      date: d,
+      shift: normGasKeyText_(r[off + 1]),
+      staffName: name,
+      position: String(r[off + 3] || 'RN').trim(),
+      homeClinic: String(r[off + 4] || '').trim(),
+      workClinic: String(r[off + 5] || '').trim(),
+      hours: r[off + 6] !== '' && r[off + 6] !== undefined ? Number(r[off + 6]) : '',
+      employeeCode: String(r[off + 7] || '').trim()
+    });
+  });
+  return out;
+}
+
 function syncAdminAllFromApi_(payload) {
   var dirty = payload.dirty || {};
   var staffData = getSheetRowsNormalized_(SHEET_NAMES.STAFF, 8);
+  var deletedWSet = {};
+  (Array.isArray(payload.deletedWorkloadKeys) ? payload.deletedWorkloadKeys : []).forEach(function(k) {
+    deletedWSet[String(k || '')] = true;
+  });
+  var deletedOSet = {};
+  (Array.isArray(payload.deletedOtKeys) ? payload.deletedOtKeys : []).forEach(function(k) {
+    deletedOSet[String(k || '')] = true;
+  });
 
   if (dirty.staff || (staffData.rows.length === 0 && Array.isArray(payload.staff) && payload.staff.length > 0)) {
     writeStaffRowsToSheet_(payload.staff || []);
   }
   if (dirty.workloads && Array.isArray(payload.workloads)) {
-    writeWorkloadRowsToSheet_(payload.workloads);
+    var mergedW = payload.workloads.slice();
+    var payloadSlots = {};
+    mergedW.forEach(function(w) {
+      if (!w || !w.date || !w.clinic) return;
+      var sKey = normalizeSheetDateGas_(w.date) + '|' + normGasKeyText_(w.shift) + '|' + normGasKeyText_(w.clinic) + '|' + getWorkloadTypeGroupGas_(w.recordType);
+      payloadSlots[sKey] = true;
+    });
+    // Non-destructive merge: preserve any concurrent remote sheet rows not deleted by Admin
+    readCurrentWorkloadsAsObjectsGas_().forEach(function(rw) {
+      var rSlot = rw.date + '|' + rw.shift + '|' + rw.clinic + '|' + getWorkloadTypeGroupGas_(rw.recordType);
+      var rFullKey = buildWorkloadObjFullKeyGas_(rw);
+      if (!payloadSlots[rSlot] && !deletedWSet[rFullKey]) {
+        payloadSlots[rSlot] = true;
+        mergedW.push(rw);
+      }
+    });
+    writeWorkloadRowsToSheet_(mergedW);
   }
   if (dirty.leaves && Array.isArray(payload.leaves)) {
     writeLeaveRowsToSheet_(payload.leaves);
@@ -2493,7 +2805,21 @@ function syncAdminAllFromApi_(payload) {
     deduplicateLeaveSheetRows_();
   }
   if (dirty.ot && Array.isArray(payload.ot)) {
-    writeOtRowsToSheet_(payload.ot);
+    var mergedOt = payload.ot.slice();
+    var payloadOtSlots = {};
+    mergedOt.forEach(function(o) {
+      if (!o || !o.date || !o.staffName) return;
+      payloadOtSlots[normalizeSheetDateGas_(o.date) + '|' + normGasKeyText_(o.shift) + '|' + normalizeStaffNameGas_(o.staffName)] = true;
+    });
+    readCurrentOtAsObjectsGas_().forEach(function(ro) {
+      var oSlot = ro.date + '|' + ro.shift + '|' + ro.staffName;
+      var oKey = buildOtKeyGas_(ro.date, ro.shift, ro.staffName, ro.homeClinic, ro.workClinic);
+      if (!payloadOtSlots[oSlot] && !deletedOSet[oKey]) {
+        payloadOtSlots[oSlot] = true;
+        mergedOt.push(ro);
+      }
+    });
+    writeOtRowsToSheet_(mergedOt);
   }
   if (dirty.settings && payload.settings) {
     writeSettingsToSheet_(payload.settings);
@@ -3283,6 +3609,14 @@ function replyLineMessageGas_(channelAccessToken, replyToken, text) {
   }
 }
 
+function safeJsonParseGas_(text, fallback) {
+  try {
+    return JSON.parse(String(text || '').trim() || '{}');
+  } catch (e) {
+    return fallback !== undefined ? fallback : {};
+  }
+}
+
 function fetchLineGroupNameGas_(channelAccessToken, groupId) {
   if (!channelAccessToken || !groupId) return '';
   try {
@@ -3292,7 +3626,7 @@ function fetchLineGroupNameGas_(channelAccessToken, groupId) {
       muteHttpExceptions: true
     });
     if (res.getResponseCode() === 200) {
-      var data = JSON.parse(res.getContentText());
+      var data = safeJsonParseGas_(res.getContentText(), {});
       return String(data.groupName || '').trim();
     }
   } catch (e) {
@@ -3302,22 +3636,77 @@ function fetchLineGroupNameGas_(channelAccessToken, groupId) {
 }
 
 function normalizeSheetDateGas_(raw) {
+  if (raw instanceof Date) {
+    if (isNaN(raw.getTime())) return '';
+    return Utilities.formatDate(raw, 'Asia/Bangkok', 'yyyy-MM-dd');
+  }
   var s = String(raw || '').trim();
   if (!s) return '';
-  var iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (iso) {
-    var y = Number(iso[1]);
+
+  var pad2 = function(n) { return (n < 10 ? '0' : '') + n; };
+  var formatYmd = function(year, month, day) {
+    var y = Number(year);
+    var m = Number(month);
+    var d = Number(day);
     if (y >= 2400) y -= 543;
-    return y + '-' + String(Number(iso[2])).padStart(2, '0') + '-' + String(Number(iso[3])).padStart(2, '0');
+    if (!isFinite(y) || y < 1900 || y > 2200) return '';
+    if (!isFinite(m) || m < 1 || m > 12) return '';
+    if (!isFinite(d) || d < 1 || d > 31) return '';
+    return y + '-' + pad2(m) + '-' + pad2(d);
+  };
+
+  if (/^\d{4}-\d{1,2}-\d{1,2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+    var isoMs = Date.parse(s);
+    if (!isNaN(isoMs)) {
+      return Utilities.formatDate(new Date(isoMs), 'Asia/Bangkok', 'yyyy-MM-dd');
+    }
   }
-  var slash = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+
+  var iso = s.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})(?:$|[\sT])/);
+  if (iso) {
+    var isoYmd = formatYmd(iso[1], iso[2], iso[3]);
+    if (isoYmd) return isoYmd;
+  }
+
+  var slash = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})(?:$|\s)/);
   if (slash) {
     var d = Number(slash[1]);
     var m = Number(slash[2]);
     var yr = Number(slash[3]);
-    if (yr < 100) yr += (yr >= 60 ? 2500 - 543 : 2000);
-    else if (yr >= 2400) yr -= 543;
-    return yr + '-' + String(m).padStart(2, '0') + '-' + String(d).padStart(2, '0');
+    if (yr < 100) yr += (yr >= 55 ? 2500 - 543 : 2000);
+    var slashYmd = formatYmd(yr, m, d);
+    if (slashYmd) return slashYmd;
+  }
+
+  var gviz = s.match(/^Date\(\s*(\d{4})\s*,\s*(\d{1,2})\s*,\s*(\d{1,2})(?:\s*,|\s*\))/i);
+  if (gviz) {
+    var gvizYmd = formatYmd(gviz[1], Number(gviz[2]) + 1, gviz[3]);
+    if (gvizYmd) return gvizYmd;
+  }
+
+  var enMonths = {
+    jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+    jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12
+  };
+  var enMdy = s.match(/^(?:[A-Za-z]{3,9},?\s+)?(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s.\-]+(\d{1,2}),?[\s\-]+(\d{4})(?:\s|$)/i);
+  if (enMdy) {
+    var mIdx = enMonths[enMdy[1].toLowerCase()];
+    var enMdyYmd = formatYmd(enMdy[3], mIdx, enMdy[2]);
+    if (enMdyYmd) return enMdyYmd;
+  }
+  var enDmy = s.match(/^(\d{1,2})[\s\-]+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s,\-]+(\d{4})(?:\s|$)/i);
+  if (enDmy) {
+    var dmyIdx = enMonths[enDmy[2].toLowerCase()];
+    var enDmyYmd = formatYmd(enDmy[3], dmyIdx, enDmy[1]);
+    if (enDmyYmd) return enDmyYmd;
+  }
+
+  if (/[a-zA-Z]{3}/.test(s)) {
+    var stripped = s.replace(/\s*\([^)]*\)\s*$/, '').trim();
+    var parsedMs = Date.parse(stripped);
+    if (!isNaN(parsedMs)) {
+      return Utilities.formatDate(new Date(parsedMs), 'Asia/Bangkok', 'yyyy-MM-dd');
+    }
   }
   return s;
 }
@@ -4119,26 +4508,47 @@ function handleLineWebhookEvents_(events) {
     var detectedId = String(ev.source.groupId || ev.source.roomId || ev.source.userId || '').trim();
     if (!detectedId) continue;
 
-    var groupName = ev.source.groupId ? fetchLineGroupNameGas_(token, detectedId) : '';
-    if (isGroupChat) {
-      var updates = [['Line_Detected_Group_ID', detectedId]];
-      if (groupName) updates.push(['Line_Detected_Group_Name', groupName]);
-      upsertSettingsEntriesGas_(updates);
-    }
-
     var rawText = ev.type === 'message' && ev.message && ev.message.type === 'text'
       ? String(ev.message.text || '').trim()
       : '';
     var txt = rawText.toLowerCase();
-    if (!token || !ev.replyToken || !txt) continue;
 
     // Chat Environment Gate:
     // - 1-on-1 Private Chat: respond immediately
-    // - Group Chat: when groupMentionOnly=true, respond ONLY when called ("บูบี้", "@บูบี้", "booby"), Replied/Quoted, or /id
-    var isIdCmd = (txt === '/id' || txt === '/groupid' || txt === 'ขอรหัสกลุ่ม' || txt === 'id' || txt === 'whoami');
-    var isMentioned = /บูบี้|booby/i.test(rawText);
-    var isReplyToQuote = Boolean(ev.message && ev.message.quotedMessageId);
-    if (isGroupChat && groupMentionOnly && !isIdCmd && !isMentioned && !isReplyToQuote) {
+    // - Group Chat: when groupMentionOnly=true, respond ONLY when explicitly called ("@บูบี้", "บูบี้", LINE @mention isSelf) or /id
+    var isIdCmd = (
+      txt === '/id' ||
+      txt === '/groupid' ||
+      txt === 'ขอรหัสกลุ่ม' ||
+      txt === '/whoami' ||
+      (!isGroupChat && (txt === 'id' || txt === 'whoami'))
+    );
+    var mentionList = (ev.message && ev.message.mention && Array.isArray(ev.message.mention.mentionees))
+      ? ev.message.mention.mentionees
+      : [];
+    var isLineSelfMention = mentionList.some(function(m) { return Boolean(m && m.isSelf); });
+    var isAtBoobyMention = /@บูบี้|@booby/i.test(rawText);
+    var isDirectCallStart = /^(?:(?:สวัสดี|หวัดดี|เฮ้|พี่|น้อง|คุณ|ถึง|เรียก|ถาม|ขอถาม|ช่วย|ให้)\s*)*(?:บูบี้|booby)(?:$|[\s,.:;!?ครับค่ะคะนะจ๊ะจ๋า])/i.test(rawText);
+    var isDirectCallEnd = /(?:^|[\s,])(?:พี่|น้อง|คุณ)?(?:บูบี้|booby)(?:\s*(?:ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ๋า|ด้วย|หน่อย|ที|เลย|[!?.,]))*$/i.test(rawText);
+    var isBoobyInvoked = isLineSelfMention || isAtBoobyMention || isDirectCallStart || isDirectCallEnd;
+
+    var shouldRefreshGroupMeta = isGroupChat && (
+      ev.type === 'join' ||
+      detectedId !== String(settingsMap['Line_Detected_Group_ID'] || '').trim() ||
+      isIdCmd ||
+      isBoobyInvoked
+    );
+    var groupName = (shouldRefreshGroupMeta && ev.source.groupId) ? fetchLineGroupNameGas_(token, detectedId) : '';
+    if (shouldRefreshGroupMeta) {
+      var updates = [['Line_Detected_Group_ID', detectedId]];
+      if (groupName) updates.push(['Line_Detected_Group_Name', groupName]);
+      upsertSettingsEntriesGas_(updates);
+      settingsMap['Line_Detected_Group_ID'] = detectedId;
+    }
+
+    if (!token || !ev.replyToken || !txt) continue;
+
+    if (isGroupChat && groupMentionOnly && !isIdCmd && !isBoobyInvoked) {
       continue;
     }
 
@@ -4156,7 +4566,23 @@ function handleLineWebhookEvents_(events) {
 
     var replyText = '';
     var addClosingWit = false;
-    var cmdText = rawText.replace(/@?บูบี้/gi, '').replace(/\bbooby\b/gi, '').trim();
+    var strippedRawText = rawText;
+    var selfSpans = mentionList
+      .filter(function(m) {
+        return Boolean(m && m.isSelf && typeof m.index === 'number' && typeof m.length === 'number' && m.length > 0);
+      })
+      .sort(function(a, b) { return Number(b.index) - Number(a.index); });
+    for (var sm = 0; sm < selfSpans.length; sm++) {
+      var sIdx = Number(selfSpans[sm].index);
+      var sLen = Number(selfSpans[sm].length);
+      strippedRawText = strippedRawText.slice(0, sIdx) + ' ' + strippedRawText.slice(sIdx + sLen);
+    }
+    var cmdText = strippedRawText
+      .replace(/^(?:(?:สวัสดี|หวัดดี|เฮ้|พี่|น้อง|คุณ|ถึง|เรียก|ถาม|ขอถาม)\s*)*(?:@?บูบี้|@?\bbooby\b)(?:\s*(?:ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ๋า|หน่อย|ที|ด้วย|[,.:;\-]))*/i, '')
+      .replace(/(?:^|\s)(?:พี่|น้อง|คุณ)?(?:@?บูบี้|@?\bbooby\b)(?:\s*(?:ครับ|ค่ะ|คะ|นะ|จ๊ะ|จ๋า|ด้วย|หน่อย|ที|เลย|[!?.,]))*$/i, '')
+      .replace(/@?บูบี้/gi, '')
+      .replace(/@?\bbooby\b/gi, '')
+      .trim();
     var cmdLower = cmdText.toLowerCase();
     var wantsPrivateScope = (!isGroupChat) || /ส่วนตัว|เฉพาะผม|เฉพาะฉัน|ความลับ/.test(cmdLower);
     var noteGroupScopeId = wantsPrivateScope ? ('PRIVATE:' + String(ev.source.userId || detectedId)) : detectedId;
@@ -5371,7 +5797,7 @@ function handleLineWebhookEvents_(events) {
           replyText = formatBoobyPersonaReplyGas_('📒 ' + speakerCall + ' ครับ พบข้อตกลง/บันทึกที่เกี่ยวข้องในความจำ:\n' + mLines.join('\n'), speakerCall, false);
         }
       }
-      if (!replyText && (!isGroupChat || isMentioned || isReplyToQuote)) {
+      if (!replyText && (!isGroupChat || isBoobyInvoked)) {
         replyText = formatBoobyPersonaReplyGas_(
           '🎩 ' + speakerCall + ' ครับ บูบี้พร้อมช่วยจัดระเบียบงานครับ ลองระบุคำสั่งสั้นๆ เช่น "ยอดภาระงานในเวลาวันนี้", "หน่วยงานไหนยังไม่ได้รายงานบ้าง", "ใครลาวันนี้", หรือพิมพ์ "เมนู" เพื่อดูความสามารถทั้งหมดได้เลยครับ',
           speakerCall,
@@ -6068,6 +6494,3 @@ function manualSendDailyCensusToLineUi() {
     ui.alert('ส่งเข้า LINE ไม่สำเร็จ: ' + (res.error || 'กรุณาตั้งค่า Token และ Group ID ก่อน'));
   }
 }
-
-
-

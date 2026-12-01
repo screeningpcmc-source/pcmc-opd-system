@@ -1068,11 +1068,35 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const handleCopyCodeGs = async () => {
     setCopyCodeGsError('');
     try {
-      const res = await fetch('/api/sheets/code-gs', { cache: 'no-store' });
-      if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+      const candidates = ['/api/sheets/code-gs', './Code.gs'];
+      let codeText = '';
+      let lastErr = '';
+      for (const url of candidates) {
+        try {
+          const res = await fetch(url, { cache: 'no-store' });
+          if (!res.ok) {
+            lastErr = `HTTP ${res.status}`;
+            continue;
+          }
+          const raw = await res.text();
+          const normalized = raw.replace(/\r\n/g, '\n').trim() + '\n';
+          if (
+            normalized.includes('function doGet') &&
+            normalized.includes('SHEET_NAMES') &&
+            !/^\s*<!doctype\s+html/i.test(normalized) &&
+            !/^\s*<html/i.test(normalized)
+          ) {
+            codeText = normalized;
+            break;
+          }
+          lastErr = 'ข้อมูลที่ได้รับไม่ใช่ไฟล์ Code.gs';
+        } catch (fetchErr: any) {
+          lastErr = String(fetchErr?.message || 'เชื่อมต่อไม่สำเร็จ');
+        }
       }
-      const codeText = await res.text();
+      if (!codeText) {
+        throw new Error(lastErr || 'ไม่พบไฟล์ Code.gs');
+      }
       try {
         await navigator.clipboard.writeText(codeText);
       } catch {
@@ -1689,7 +1713,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             <div className="bg-black/25 border border-white/10 rounded-lg p-2.5 text-[11px] text-emerald-100/85 space-y-1">
               <div className="font-bold text-cyan-200">วิธีตั้งค่า Google Sheet ให้ส่งออกข้อมูลได้ 100% (ไม่ต้อง Sign in):</div>
               <div>1. เปิดไฟล์ Google Sheets ของหน่วยงาน → เมนู <b>ส่วนขยาย (Extensions) → Apps Script</b></div>
-              <div>2. กดปุ่ม <b>&quot;คัดลอกโค้ด Code.gs ล่าสุด&quot;</b> ด้านบน แล้ววางทับโค้ดทั้งหมดใน Apps Script จากนั้นกด <b>บันทึก (Save)</b></div>
+              <div>2. กดปุ่ม <b>&quot;คัดลอกโค้ด Code.gs ล่าสุด&quot;</b> ด้านบน แล้วในหน้า Apps Script (<code>รหัส.gs</code>) กด <b>Ctrl+A</b> (หรือ Cmd+A) เลือกโค้ดเดิมทั้งหมดแล้วกด <b>Delete</b> ลบออกก่อนวาง (<b>Ctrl+V</b>) เพื่อป้องกันโค้ดเก่าค้างท้ายไฟล์ จากนั้นกด <b>บันทึก (Ctrl+S)</b></div>
               <div>3. กด <b>Deploy → New deployment → Web app</b> ตั้งค่า <b>Execute as: Me</b> และ <b>Who has access: Anyone (ทุกคน)</b> แล้วกด Deploy</div>
               <div>4. คัดลอก <b>Web App URL (ที่ลงท้ายด้วย /exec)</b> และลิงก์ชีทมาวางด้านบน แล้วกด <b>&quot;บันทึก &amp; ส่งออกข้อมูลขึ้นชีท&quot;</b></div>
             </div>
@@ -3706,11 +3730,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                     className="w-4 h-4 mt-0.5 rounded border-emerald-400 text-emerald-600 focus:ring-emerald-500 cursor-pointer shrink-0"
                   />
                   <span className="text-[11px] font-bold text-gray-800 leading-snug">
-                    ใน LINE กลุ่ม ตอบเฉพาะเมื่อถูกเรียกชื่อ (&quot;บูบี้&quot; / &quot;@บูบี้&quot;) หรือ Reply ข้อความ
+                    ใน LINE กลุ่ม ตอบเฉพาะเมื่อมีการเรียกใช้ (&quot;@บูบี้&quot; หรือ &quot;บูบี้&quot;) เท่านั้น
                   </span>
                 </label>
                 <span className="block text-[10px] text-gray-500 pl-6 mt-0.5">
-                  ป้องกันบอทแทรกบทสนทนาทั่วไปของทีม และไม่นำข้อมูลส่วนตัวมาแสดงในกลุ่ม
+                  ป้องกันบอทแทรกระหว่างการสนทนาหรือการกด Reply ของทีม และไม่นำข้อมูลส่วนตัวมาแสดงในกลุ่ม
                 </span>
               </div>
             </div>
