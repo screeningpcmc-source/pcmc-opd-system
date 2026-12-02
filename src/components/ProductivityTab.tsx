@@ -37,6 +37,10 @@ import {
   getWorkloadOffDutyStaff,
   formatOffDutyStaffSummaryText,
   deduplicateLeaves,
+  computeExpectedInTimeStaffing,
+  isStaffActiveOnDate,
+  normalizeWorkloadUnitName,
+  normalizeStaffNameKey,
 } from '../types';
 import { ThaiMonthInput } from './ThaiDateInput';
 import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso } from '../utils/thaiDate';
@@ -74,7 +78,9 @@ import {
   Users,
   PauseCircle,
   Eye,
-  Download
+  Download,
+  RefreshCw,
+  Link2
 } from 'lucide-react';
 
 interface ProductivityTabProps {
@@ -86,6 +92,8 @@ interface ProductivityTabProps {
   inTimeClinics?: string[];
   outTimeClinics?: string[];
   premiumSubClinics?: string[];
+  onRecalculateWorkloadsForDates?: (dates?: string[]) => Promise<void>;
+  isRecalculatingWorkloads?: boolean;
 }
 
 export const ProductivityTab: React.FC<ProductivityTabProps> = ({
@@ -97,6 +105,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   inTimeClinics = [...IN_TIME_CLINICS],
   outTimeClinics = [...OUT_TIME_CLINICS],
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
+  onRecalculateWorkloadsForDates,
+  isRecalculatingWorkloads = false,
 }) => {
   // Current month string YYYY-MM
   const currentMonthStr = getLocalCurrentMonthIso();
@@ -349,17 +359,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   }, [filteredWorkloads, settings, premiumSubClinics]);
 
   const normalizeClinicUnit = (clinicName?: string): string => {
-    const c = (clinicName || '').trim();
-    if (!c) return '';
-    if (
-      isPremiumGroupName(c) ||
-      isPremiumPoolClinicName(c) ||
-      /-Premium$/i.test(c) ||
-      premiumSubClinics.includes(c)
-    ) {
-      return PREMIUM_CLINIC_GROUP;
-    }
-    return c;
+    return normalizeWorkloadUnitName(clinicName, premiumSubClinics);
   };
 
   const isNursingRole = (pos?: string): boolean => {
@@ -367,18 +367,10 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     return norm === 'RN' || norm === 'PN' || norm === 'NA';
   };
 
-  const isStaffActiveOnDate = (s: StaffMember, dateStr: string): boolean => {
-    // นับเฉพาะเจ้าหน้าที่ที่มีสถานะ Active เท่านั้น (ไม่นับผู้ที่ลาออก/เกษียณ)
-    if (s.status !== 'Active') return false;
-    if (s.startDate && s.startDate > dateStr) return false;
-    if (s.endDate && s.endDate < dateStr) return false;
-    return true;
-  };
-
   const staffClinicByName = useMemo(() => {
     const map = new Map<string, string>();
     staffList.forEach((s) => {
-      const n = (s.name || '').trim();
+      const n = normalizeStaffNameKey(s.name);
       if (n) map.set(n, (s.homeClinic || '').trim());
     });
     return map;
@@ -387,7 +379,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   const staffPositionByName = useMemo(() => {
     const map = new Map<string, string>();
     staffList.forEach((s) => {
-      const n = (s.name || '').trim();
+      const n = normalizeStaffNameKey(s.name);
       if (n) map.set(n, (s.position || '').trim());
     });
     return map;
@@ -655,8 +647,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   ]);
 
   // Daily Staffing Headcount Verification (Master Staff - Leaves/Training/Outgoing + Incoming vs Recorded RN+PN+NA)
-  // NOTE: "ไปอบรม/ประชุม" counts as attendance (NOT leave), but does NOT count toward the unit's daily workload (deducted from unit headcount)
-  const staffingVerification = useMemo(() => {
+  // Includes dynamic cross-department link graph detection for current & future clinics.
+  const staffingVerificationData = useMemo(() => {
     const isOutTimeOnlyFilter =
       selectedShift === 'นอกเวลาเย็น 16:00-20:00' || selectedShift === 'นอกเวลาวันหยุด 08:00-12:00';
 
@@ -671,16 +663,44 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       absentList: { name: string; label: string; kind: 'leave' | 'training' | 'outgoing' | 'off_duty'; amount: number }[];
       incomingList: { name: string; label: string; amount: number }[];
       expectedCount: number;
+      expectedSummary: string;
       recordedNursing: number;
       recordedRN: number;
       recordedPN: number;
       recordedNA: number;
       diff: number;
+      hasPositionMismatch: boolean;
+      autoRepairReady: boolean;
+      linkedUnits: string[];
+      linkStatusLabel?: string;
+      conditionIssues: string[];
       status: 'match' | 'mismatch_over' | 'mismatch_under' | 'no_baseline';
       message: string;
     }
 
+    interface CrossDeptCluster {
+      key: string;
+      date: string;
+      units: string[];
+      edgesCount: number;
+      allUnitsHaveWorkload: boolean;
+      missingUnits: string[];
+      allMatched: boolean;
+      reconcilableCount: number;
+      issues: string[];
+      status: 'matched' | 'ready_to_adjust' | 'incomplete';
+    }
+
     const items: VerificationItem[] = [];
+    const formatNursingBreakdown = (rnVal: number, pnVal: number, naVal: number, clerkVal = 0, swVal = 0): string => {
+      const parts: string[] = [];
+      if (rnVal > 0) parts.push(`RN ${rnVal}`);
+      if (pnVal > 0) parts.push(`PN ${pnVal}`);
+      if (naVal > 0) parts.push(`NA ${naVal}`);
+      if (clerkVal > 0) parts.push(`Clerk ${clerkVal}`);
+      if (swVal > 0) parts.push(`บริการ ${swVal}`);
+      return parts.length > 0 ? parts.join(' / ') : '0';
+    };
 
     if (isOutTimeOnlyFilter) {
       // Group filteredWorkloads by date + unit and compare against OTAttendance for that shift
@@ -741,17 +761,16 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
       groupMap.forEach((g, key) => {
         const recorded = Number((g.rn + g.pn + g.na).toFixed(1));
-        const otMatched = otRecords.filter(
-          (o) => {
-            const effPos = staffPositionByName.get((o.staffName || '').trim()) || o.position;
-            return (
-              o.date === g.date &&
-              o.shift === selectedShift &&
-              normalizeClinicUnit(parseOtWorkClinic(o.workClinic).clinic) === g.unit &&
-              isNursingRole(effPos)
-            );
-          }
-        );
+        const otMatched = otRecords.filter((o) => {
+          const cleanName = normalizeStaffNameKey(o.staffName);
+          const effPos = staffPositionByName.get(cleanName) || o.position;
+          return (
+            o.date === g.date &&
+            o.shift === selectedShift &&
+            normalizeClinicUnit(parseOtWorkClinic(o.workClinic).clinic) === g.unit &&
+            isNursingRole(effPos)
+          );
+        });
         const incomingList = Array.from(
           new Map(
             otMatched.map((o) => {
@@ -773,16 +792,16 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         const incomingExpected = Number(incomingList.reduce((s, x) => s + x.amount, 0).toFixed(1));
         const incomingByName = new Map<string, number>();
         incomingList.forEach((inc) => {
-          const clean = (inc.name || '').trim();
+          const clean = normalizeStaffNameKey(inc.name);
           incomingByName.set(clean, Number(((incomingByName.get(clean) || 0) + inc.amount).toFixed(1)));
         });
 
         const outAbsentList: VerificationItem['absentList'] = [];
         let matchedOtDeduct = 0;
         g.offDutyStaffList.forEach((offItem) => {
-          const name = (offItem.staffName || '').trim();
+          const name = normalizeStaffNameKey(offItem.staffName);
           if (!name) return;
-          const staff = staffList.find((s) => (s.name || '').trim() === name);
+          const staff = staffList.find((s) => normalizeStaffNameKey(s.name) === name);
           const effPos = offItem.position || staff?.position || staffPositionByName.get(name) || '';
           if (effPos && !isNursingRole(effPos)) return;
           const amt = offItem.amount === 0.5 ? 0.5 : 1;
@@ -851,29 +870,207 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           absentList: outAbsentList,
           incomingList,
           expectedCount: expected,
+          expectedSummary: '',
           recordedNursing: recorded,
           recordedRN: g.rn,
           recordedPN: g.pn,
           recordedNA: g.na,
           diff,
+          hasPositionMismatch: false,
+          autoRepairReady: false,
+          linkedUnits: [],
+          conditionIssues: [],
           status,
           message,
         });
       });
 
-      return items.sort((a, b) => a.date.localeCompare(b.date) || a.unit.localeCompare(b.unit, 'th'));
+      return {
+        items: items.sort((a, b) => a.date.localeCompare(b.date) || a.unit.localeCompare(b.unit, 'th')),
+        clusters: [] as CrossDeptCluster[],
+      };
     }
 
-    // In-time verification: evaluate every (date, unit) pair that has In-Time workload
-    const inTimeWorkloads = filteredWorkloads.filter((w) => w.shift === 'ในเวลา 08:00-16:00');
+    // In-time verification: build full-month In-Time registry first so cross-department link checks
+    // work accurately even when user filters ProductivityTab to a single clinic.
+    const monthInTimeUnitsByDate = new Map<
+      string,
+      Map<
+        string,
+        {
+          hasActive: boolean;
+          hasOffDuty: boolean;
+          hn: number;
+          rn: number;
+          pn: number;
+          na: number;
+          clerk: number;
+          serviceWorker: number;
+          offDutyStaffList: OffDutyStaffEntry[];
+        }
+      >
+    >();
+
+    workloads.forEach((w) => {
+      const wDate = normalizeWorkloadDateStr(w.date);
+      if (!wDate || !wDate.startsWith(selectedMonth)) return;
+      if (normalizeWorkloadShiftStr(w.shift) !== 'ในเวลา 08:00-16:00') return;
+      if (w.recordType === 'PREMIUM_SUB') return;
+      const unit = normalizeClinicUnit(w.clinic);
+      if (!unit) return;
+      if (!monthInTimeUnitsByDate.has(wDate)) {
+        monthInTimeUnitsByDate.set(wDate, new Map());
+      }
+      const dateUnits = monthInTimeUnitsByDate.get(wDate)!;
+      if (!dateUnits.has(unit)) {
+        dateUnits.set(unit, {
+          hasActive: false,
+          hasOffDuty: false,
+          hn: 0,
+          rn: 0,
+          pn: 0,
+          na: 0,
+          clerk: 0,
+          serviceWorker: 0,
+          offDutyStaffList: [],
+        });
+      }
+      const uEntry = dateUnits.get(unit)!;
+      uEntry.hn += Number(w.hn || 0);
+      uEntry.rn += Number(w.rn || 0);
+      uEntry.pn += Number(w.pn || 0);
+      uEntry.na += Number(w.na !== undefined ? w.na : (w.pca || 0));
+      uEntry.clerk += Number(w.clerk || 0);
+      uEntry.serviceWorker += Number(w.serviceWorker || 0);
+      if (isOffDutyWorkload(w)) {
+        uEntry.hasOffDuty = true;
+      } else {
+        uEntry.hasActive = true;
+        getWorkloadOffDutyStaff(w).forEach((it) => {
+          if (
+            !uEntry.offDutyStaffList.some(
+              (x) => x.staffName === it.staffName && (x.periodLabel || '') === (it.periodLabel || '')
+            )
+          ) {
+            uEntry.offDutyStaffList.push(it);
+          }
+        });
+      }
+    });
+
+    const knownInternalUnits = new Set(
+      inTimeClinics.map((c) => normalizeClinicUnit(c)).filter(Boolean)
+    );
+
+    // Precompute cross-department link graph and leave-vs-OT conflicts per date (for ALL units)
+    const crossAdjByDate = new Map<string, Map<string, Set<string>>>();
+    const linkEdgesByDate = new Map<
+      string,
+      Array<{ fromUnit: string; toUnit: string; staffName: string; isExternal: boolean; amt: number }>
+    >();
+    const leaveOverlapByDateStaff = new Map<string, number>();
+
+    uniqueLeaves.forEach((l) => {
+      const cleanName = normalizeStaffNameKey(l.staffName);
+      if (!cleanName) return;
+      const start = normalizeWorkloadDateStr(l.startDate);
+      const end = normalizeWorkloadDateStr(l.endDate || l.startDate);
+      if (!start) return;
+      const amt = start === end && Number(l.days) === 0.5 ? 0.5 : 1;
+      monthInTimeUnitsByDate.forEach((_, dStr) => {
+        if (dStr >= start && dStr <= end) {
+          const k = `${dStr}||${cleanName}`;
+          leaveOverlapByDateStaff.set(k, Number(((leaveOverlapByDateStaff.get(k) || 0) + amt).toFixed(1)));
+        }
+      });
+    });
+
+    const personDayConflictsByDateUnit = new Map<string, Set<string>>();
+    const addUnitIssue = (dStr: string, unit: string, msg: string) => {
+      if (!unit) return;
+      const k = `${dStr}||${unit}`;
+      if (!personDayConflictsByDateUnit.has(k)) personDayConflictsByDateUnit.set(k, new Set());
+      personDayConflictsByDateUnit.get(k)!.add(msg);
+    };
+
+    otRecords.forEach((o) => {
+      const oDate = normalizeWorkloadDateStr(o.date);
+      if (!oDate || !oDate.startsWith(selectedMonth)) return;
+      const shiftNorm = normalizeWorkloadShiftStr(o.shift);
+      if (shiftNorm !== 'ในเวลา 08:00-16:00' && shiftNorm !== 'OT ในเวลาราชการ 08:00-16:00') return;
+      const cleanName = normalizeStaffNameKey(o.staffName);
+      if (!cleanName) return;
+      const parsedWork = parseOtWorkClinic(o.workClinic);
+      const wUnit = normalizeClinicUnit(parsedWork.clinic);
+      const rawHome = (o.homeClinic || '').trim();
+      const hUnit = normalizeClinicUnit(rawHome || staffClinicByName.get(cleanName) || '');
+      const effHours = Number(o.hours || parsedWork.hours || 0);
+      const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
+      const isExternal =
+        Boolean(o.isExternal) ||
+        /^ภายนอก/i.test(rawHome) ||
+        rawHome.toLowerCase().includes('external') ||
+        (!staffClinicByName.has(cleanName) && /ภายนอก|external/i.test(rawHome));
+
+      if (!wUnit) return;
+      const dateUnits = monthInTimeUnitsByDate.get(oDate);
+
+      if (hUnit && wUnit && hUnit !== wUnit && !isExternal) {
+        if (!crossAdjByDate.has(oDate)) crossAdjByDate.set(oDate, new Map());
+        const adj = crossAdjByDate.get(oDate)!;
+        if (!adj.has(hUnit)) adj.set(hUnit, new Set());
+        if (!adj.has(wUnit)) adj.set(wUnit, new Set());
+        adj.get(hUnit)!.add(wUnit);
+        adj.get(wUnit)!.add(hUnit);
+
+        if (!linkEdgesByDate.has(oDate)) linkEdgesByDate.set(oDate, []);
+        linkEdgesByDate.get(oDate)!.push({
+          fromUnit: hUnit,
+          toUnit: wUnit,
+          staffName: cleanName,
+          isExternal: false,
+          amt,
+        });
+
+        // Check leave + cross-cover conflict (> 1.0 full day on same staff)
+        const leaveAmt = leaveOverlapByDateStaff.get(`${oDate}||${cleanName}`) || 0;
+        if (leaveAmt + amt > 1.001) {
+          const conflictMsg = `พบข้อมูลซ้ำซ้อน: ${cleanName} มีทั้งวันลา/อบรม (${leaveAmt} แรง) และไปช่วย ${wUnit} (${amt} แรง) รวมเกิน 1 วัน`;
+          addUnitIssue(oDate, hUnit, conflictMsg);
+          addUnitIssue(oDate, wUnit, conflictMsg);
+        }
+
+        // Check partner workload availability & Off-duty blocks
+        const targetStatus = dateUnits?.get(wUnit);
+        const homeStatus = dateUnits?.get(hUnit);
+        if (targetStatus && !targetStatus.hasActive && targetStatus.hasOffDuty) {
+          addUnitIssue(oDate, hUnit, `หน่วยงานปลายทาง ${wUnit} แจ้ง Off เวรทั้งกะ`);
+        } else if (!targetStatus && knownInternalUnits.has(wUnit)) {
+          addUnitIssue(oDate, hUnit, `รอหน่วยงานปลายทาง (${wUnit}) บันทึกภาระงานวันนี้`);
+        }
+        if (homeStatus && !homeStatus.hasActive && homeStatus.hasOffDuty) {
+          addUnitIssue(oDate, wUnit, `หน่วยงานต้นทาง ${hUnit} แจ้ง Off เวรทั้งกะ`);
+        } else if (!homeStatus && knownInternalUnits.has(hUnit)) {
+          addUnitIssue(oDate, wUnit, `รอหน่วยงานต้นทาง (${hUnit}) บันทึกภาระงานวันนี้`);
+        }
+      }
+    });
+
+    // In-time verification: evaluate every (date, unit) pair in filteredWorkloads
+    const inTimeWorkloads = filteredWorkloads.filter(
+      (w) => normalizeWorkloadShiftStr(w.shift) === 'ในเวลา 08:00-16:00'
+    );
     const inTimeMap = new Map<
       string,
       {
         date: string;
         unit: string;
+        hn: number;
         rn: number;
         pn: number;
         na: number;
+        clerk: number;
+        serviceWorker: number;
         hasActive: boolean;
         hasOffDuty: boolean;
         offReasons: string[];
@@ -882,15 +1079,19 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     >();
 
     inTimeWorkloads.forEach((w) => {
+      const wDate = normalizeWorkloadDateStr(w.date) || w.date;
       const unit = normalizeClinicUnit(w.clinic);
-      const key = `${w.date}||${unit}`;
+      const key = `${wDate}||${unit}`;
       if (!inTimeMap.has(key)) {
         inTimeMap.set(key, {
-          date: w.date,
+          date: wDate,
           unit,
+          hn: 0,
           rn: 0,
           pn: 0,
           na: 0,
+          clerk: 0,
+          serviceWorker: 0,
           hasActive: false,
           hasOffDuty: false,
           offReasons: [],
@@ -898,9 +1099,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         });
       }
       const g = inTimeMap.get(key)!;
-      g.rn += w.rn || 0;
-      g.pn += w.pn || 0;
-      g.na += w.na !== undefined ? w.na : (w.pca || 0);
+      g.hn += Number(w.hn || 0);
+      g.rn += Number(w.rn || 0);
+      g.pn += Number(w.pn || 0);
+      g.na += Number(w.na !== undefined ? w.na : (w.pca || 0));
+      g.clerk += Number(w.clerk || 0);
+      g.serviceWorker += Number(w.serviceWorker || 0);
       if (isOffDutyWorkload(w)) {
         g.hasOffDuty = true;
         const r = getWorkloadOffDutyReason(w);
@@ -924,12 +1128,16 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
     inTimeMap.forEach((g, key) => {
       const recorded = Number((g.rn + g.pn + g.na).toFixed(1));
-      const baseStaff = staffList.filter(
+      const baseStaffAll = staffList.filter(
         (s) =>
-          isNursingRole(s.position) &&
           isStaffActiveOnDate(s, g.date) &&
-          normalizeClinicUnit(s.homeClinic) === g.unit
+          normalizeClinicUnit(s.homeClinic) === g.unit &&
+          getWorkloadRolePosition(s.position) !== 'HN'
       );
+      const activeOnDateNames = new Set(
+        baseStaffAll.map((s) => normalizeStaffNameKey(s.name)).filter(Boolean)
+      );
+      const baseStaff = baseStaffAll.filter((s) => isNursingRole(s.position));
       const baseRN = baseStaff.filter((s) => getWorkloadRolePosition(s.position) === 'RN').length;
       const basePN = baseStaff.filter((s) => getWorkloadRolePosition(s.position) === 'PN').length;
       const baseNA = baseStaff.filter((s) => getWorkloadRolePosition(s.position) === 'NA').length;
@@ -939,6 +1147,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       if (basePN > 0) baselineParts.push(`PN ${basePN}`);
       if (baseNA > 0) baselineParts.push(`NA ${baseNA}`);
       const baselineSummary = baselineParts.length > 0 ? baselineParts.join(', ') : 'ไม่มีรายชื่อในเมนู 5';
+
+      const linkedUnits = Array.from(crossAdjByDate.get(g.date)?.get(g.unit) || []);
+      const rawUnitIssues = Array.from(personDayConflictsByDateUnit.get(`${g.date}||${g.unit}`) || []);
+      const hardBlockIssues = rawUnitIssues.filter(
+        (msg) => msg.includes('ซ้ำซ้อน') || msg.includes('Off เวรทั้งกะ')
+      );
 
       const isPureOffDuty = !g.hasActive && g.hasOffDuty;
       if (isPureOffDuty) {
@@ -962,11 +1176,16 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           ],
           incomingList: [],
           expectedCount,
+          expectedSummary: '0',
           recordedNursing: recorded,
           recordedRN: g.rn,
           recordedPN: g.pn,
           recordedNA: g.na,
           diff,
+          hasPositionMismatch: false,
+          autoRepairReady: false,
+          linkedUnits,
+          conditionIssues: rawUnitIssues,
           status: Math.abs(diff) < 0.01 ? 'match' : 'mismatch_over',
           message:
             Math.abs(diff) < 0.01
@@ -976,22 +1195,34 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         return;
       }
 
-      // Absent from unit on date: Leaves + Training + Staff Off เวร + Outgoing Cross-Cover
+      // Compute authoritative expected breakdown using shared computeExpectedInTimeStaffing
+      const expected = computeExpectedInTimeStaffing({
+        date: g.date,
+        clinic: g.unit,
+        staffList,
+        leaves: uniqueLeaves,
+        otRecords,
+        offDutyStaff: g.offDutyStaffList,
+        premiumSubClinics,
+      });
+
+      // Collect human-readable Absent & Incoming tags matching expected calculation
       const absentMap = new Map<
         string,
         { name: string; label: string; kind: 'leave' | 'training' | 'outgoing' | 'off_duty'; amount: number }
       >();
 
       uniqueLeaves.forEach((l) => {
-        const effPos = staffPositionByName.get((l.staffName || '').trim()) || l.position;
-        const start = (l.startDate || '').trim();
-        const end = (l.endDate || l.startDate || '').trim();
-        if (!start || g.date < start || g.date > end) return;
-        const unit = normalizeClinicUnit(l.clinic || staffClinicByName.get((l.staffName || '').trim()) || '');
-        if (unit !== g.unit) return;
-        if (!isNursingRole(effPos)) return;
-        const name = (l.staffName || '').trim();
+        const name = normalizeStaffNameKey(l.staffName);
         if (!name) return;
+        const effPos = staffPositionByName.get(name) || l.position;
+        const start = normalizeWorkloadDateStr(l.startDate);
+        const end = normalizeWorkloadDateStr(l.endDate || l.startDate);
+        if (!start || g.date < start || g.date > end) return;
+        const unit = normalizeClinicUnit(staffClinicByName.get(name) || l.clinic || '');
+        if (unit !== g.unit) return;
+        if (staffList.length > 0 && staffPositionByName.has(name) && !activeOnDateNames.has(name)) return;
+        if (!isNursingRole(effPos)) return;
         const isTraining = isTrainingLeaveType(l.leaveType);
         const isHalf = start === end && Number(l.days) === 0.5;
         const pLabel = isHalf ? parseLeavePeriodFromNote(l.note) : '';
@@ -1010,9 +1241,10 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       });
 
       g.offDutyStaffList.forEach((offItem) => {
-        const name = (offItem.staffName || '').trim();
+        const name = normalizeStaffNameKey(offItem.staffName);
         if (!name) return;
-        const staff = staffList.find((s) => (s.name || '').trim() === name);
+        if (staffList.length > 0 && staffPositionByName.has(name) && !activeOnDateNames.has(name)) return;
+        const staff = staffList.find((s) => normalizeStaffNameKey(s.name) === name);
         const effPos = offItem.position || staff?.position || staffPositionByName.get(name) || '';
         if (effPos && !isNursingRole(effPos)) return;
         const amt = offItem.amount === 0.5 ? 0.5 : 1;
@@ -1027,95 +1259,112 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         });
       });
 
+      const incomingMap = new Map<string, { name: string; label: string; amount: number }>();
       otRecords.forEach((o) => {
-        const effPos = staffPositionByName.get((o.staffName || '').trim()) || o.position;
-        if ((o.date || '').trim() !== g.date) return;
-        if (o.shift !== 'ในเวลา 08:00-16:00' && o.shift !== 'OT ในเวลาราชการ 08:00-16:00') return;
+        const oDate = normalizeWorkloadDateStr(o.date);
+        if (oDate !== g.date) return;
+        const shiftNorm = normalizeWorkloadShiftStr(o.shift);
+        if (shiftNorm !== 'ในเวลา 08:00-16:00' && shiftNorm !== 'OT ในเวลาราชการ 08:00-16:00') return;
+        const name = normalizeStaffNameKey(o.staffName);
+        if (!name) return;
+        const effPos = staffPositionByName.get(name) || o.position;
         if (!isNursingRole(effPos)) return;
         const parsedWork = parseOtWorkClinic(o.workClinic);
-        const homeUnit = normalizeClinicUnit(o.homeClinic || staffClinicByName.get((o.staffName || '').trim()) || '');
+        const homeUnit = normalizeClinicUnit(o.homeClinic || staffClinicByName.get(name) || '');
         const workUnit = normalizeClinicUnit(parsedWork.clinic);
+        const effHours = Number(o.hours || parsedWork.hours || 0);
+        const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
+        const periodKey = parsedWork.periodLabel || (amt === 0.5 ? 'HALF' : 'FULL');
+        const pSuffix = amt === 0.5 ? ` 0.5 ${parsedWork.periodLabel || 'ครึ่งวัน'}` : '';
+
         if (homeUnit === g.unit && workUnit !== g.unit && workUnit) {
-          const name = (o.staffName || '').trim();
-          const keyId = `OUT|${name}|${workUnit}|${parsedWork.periodLabel || 'FULL'}`;
-          if (name && !absentMap.has(keyId)) {
-            const pSuffix =
-              parsedWork.amount === 0.5 && parsedWork.periodLabel ? ` 0.5 ${parsedWork.periodLabel}` : '';
+          if (staffList.length > 0 && staffPositionByName.has(name) && !activeOnDateNames.has(name)) return;
+          const keyId = `OUT|${name}|${workUnit}|${periodKey}`;
+          if (!absentMap.has(keyId)) {
             absentMap.set(keyId, {
               name,
               label: `${name} (ไปช่วย ${parsedWork.clinic}${pSuffix})`,
               kind: 'outgoing',
-              amount: parsedWork.amount,
+              amount: amt,
             });
           }
         }
-      });
 
-      // Incoming substitutes / cross-cover
-      const incomingMap = new Map<string, { name: string; label: string; amount: number }>();
-      otRecords.forEach((o) => {
-        const effPos = staffPositionByName.get((o.staffName || '').trim()) || o.position;
-        if ((o.date || '').trim() !== g.date) return;
-        if (o.shift !== 'ในเวลา 08:00-16:00' && o.shift !== 'OT ในเวลาราชการ 08:00-16:00') return;
-        if (!isNursingRole(effPos)) return;
-        const parsedWork = parseOtWorkClinic(o.workClinic);
-        const homeUnit = normalizeClinicUnit(o.homeClinic || staffClinicByName.get((o.staffName || '').trim()) || '');
-        const workUnit = normalizeClinicUnit(parsedWork.clinic);
         const isIncoming =
           workUnit === g.unit &&
-          (homeUnit !== g.unit || Boolean(o.isExternal) || o.shift === 'OT ในเวลาราชการ 08:00-16:00');
-        if (!isIncoming) return;
-        const name = (o.staffName || '').trim();
-        const keyId = `IN|${name}|${parsedWork.periodLabel || 'FULL'}`;
-        if (!name || incomingMap.has(keyId)) return;
-        const src = o.affiliation || (homeUnit && homeUnit !== g.unit ? o.homeClinic : '');
-        const isSub = o.shift === 'OT ในเวลาราชการ 08:00-16:00' || Boolean(o.isExternal);
-        const pSuffix =
-          parsedWork.amount === 0.5 && parsedWork.periodLabel ? ` 0.5 ${parsedWork.periodLabel}` : '';
-        incomingMap.set(keyId, {
-          name,
-          label: `${name} (${isSub ? 'ขึ้นแทน' : 'มาช่วย'}${src ? ` จาก ${src}` : ''}${pSuffix})`,
-          amount: parsedWork.amount,
-        });
+          (homeUnit !== g.unit || Boolean(o.isExternal) || shiftNorm === 'OT ในเวลาราชการ 08:00-16:00');
+        if (isIncoming) {
+          const keyId = `IN|${name}|${periodKey}`;
+          if (!incomingMap.has(keyId)) {
+            const src = o.affiliation || (homeUnit && homeUnit !== g.unit ? o.homeClinic : '');
+            const isSub = shiftNorm === 'OT ในเวลาราชการ 08:00-16:00' || Boolean(o.isExternal);
+            incomingMap.set(keyId, {
+              name,
+              label: `${name} (${isSub ? 'ขึ้นแทน' : 'มาช่วย'}${src ? ` จาก ${src}` : ''}${pSuffix})`,
+              amount: amt,
+            });
+          }
+        }
       });
 
       const absentList = Array.from(absentMap.values());
       const incomingList = Array.from(incomingMap.values());
       const absentAmount = Number(absentList.reduce((s, a) => s + a.amount, 0).toFixed(1));
       const incomingAmount = Number(incomingList.reduce((s, i) => s + i.amount, 0).toFixed(1));
-      const expectedCount = Math.max(0, Number((baselineCount - absentAmount + incomingAmount).toFixed(1)));
+      const expectedCount = Number((expected.rn + expected.pn + expected.na).toFixed(1));
+      const expectedSummary = formatNursingBreakdown(expected.rn, expected.pn, expected.na);
       const diff = Number((recorded - expectedCount).toFixed(1));
+      const hasPositionMismatch =
+        Math.abs(g.hn - expected.hn) > 0.001 ||
+        Math.abs(g.rn - expected.rn) > 0.001 ||
+        Math.abs(g.pn - expected.pn) > 0.001 ||
+        Math.abs(g.na - expected.na) > 0.001 ||
+        Math.abs(g.clerk - expected.clerk) > 0.001 ||
+        Math.abs(g.serviceWorker - expected.serviceWorker) > 0.001;
+
+      const hasAllLinkedPartnersRecorded = rawUnitIssues.every((m) => !m.includes('รอหน่วยงาน'));
+      const autoRepairReady =
+        expected.hasManagedBaseline &&
+        (Math.abs(diff) >= 0.01 || hasPositionMismatch) &&
+        hardBlockIssues.length === 0;
 
       let status: VerificationItem['status'];
       let message: string;
-      if (baselineCount === 0) {
+      let linkStatusLabel: string | undefined;
+
+      if (!expected.hasManagedBaseline) {
         status = 'no_baseline';
         message =
           absentAmount > 0 || incomingAmount > 0
             ? 'ยังไม่มีรายชื่อบุคลากรประจำหน่วยงานในเมนู 5 (พบข้อมูลลา/Off เวร/ช่วยงานตามรายการ)'
             : 'ยังไม่มีรายชื่อบุคลากรประจำหน่วยงานในเมนู 5';
-      } else if (Math.abs(diff) < 0.01) {
+      } else if (Math.abs(diff) < 0.01 && !hasPositionMismatch) {
         status = 'match';
+        if (linkedUnits.length > 0 && hasAllLinkedPartnersRecorded && hardBlockIssues.length === 0) {
+          linkStatusLabel = `เชื่อมโยง ${linkedUnits.join(', ')} ครบถ้วน`;
+        }
         message =
           absentAmount > 0 || incomingAmount > 0
             ? 'ตรงกัน (หักยอดลา/Off เวร/ช่วยงานแล้วสอดคล้องกับยอดปฏิบัติงาน)'
             : 'ตรงกันตามอัตรากำลังประจำ';
-      } else if (diff > 0) {
-        status = 'mismatch_over';
-        if (absentAmount > 0 && Math.abs(diff - 0.5) < 0.01) {
-          message =
-            'ต่าง +0.5 แรง (คาดว่ามีผู้มาขึ้นแทน/ช่วยครึ่งวัน 0.5 แรง — สามารถบันทึกในเมนู 1 หรือ 2)';
-        } else if (absentAmount > 0) {
-          message = `บันทึกสูงกว่าคาดการณ์ +${diff} แรง (หักลา/Off เวร/ไปช่วย ${absentAmount} แรง กรุณาตรวจสอบยอดคนหรือผู้มาช่วย)`;
-        } else {
-          message = `บันทึกสูงกว่ากำลังคนประจำ +${diff} แรง (ตรวจสอบว่ามีผู้มาช่วยงาน 0.5/1 แรงหรือไม่)`;
-        }
       } else {
-        status = 'mismatch_under';
-        message =
-          absentAmount === 0
-            ? `บันทึกต่ำกว่ากำลังคนประจำ ${diff} แรง (ยังไม่มีรายชื่อลา / Off เวร / ไปช่วยห้องอื่นในวันนี้)`
-            : `บันทึกต่ำกว่าคาดการณ์ ${diff} แรง (กรุณาตรวจสอบรายชื่อลา/Off เวร/ช่วยงานซ้ำ)`;
+        status = diff < 0 ? 'mismatch_under' : 'mismatch_over';
+        if (hardBlockIssues.length > 0) {
+          linkStatusLabel = 'พบเงื่อนไขขัดแย้ง';
+          message = `${hardBlockIssues[0]} — กรุณาตรวจสอบก่อนปรับยอด`;
+        } else if (linkedUnits.length > 0 && hasAllLinkedPartnersRecorded) {
+          linkStatusLabel = `เชื่อมโยง ${linkedUnits.join(', ')} ครบเงื่อนไข`;
+          message = `ข้อมูลเชื่อมโยงข้ามหน่วยงานครบเงื่อนไขแล้ว — พร้อมปรับยอดให้ตรงเป็น ${expectedSummary} (${expectedCount} แรง)`;
+        } else if (autoRepairReady) {
+          if (linkedUnits.length > 0) {
+            linkStatusLabel = `เชื่อมโยงกับ ${linkedUnits.join(', ')}`;
+          }
+          message = `คำนวณตามรายชื่อประจำ/ลา/อบรม/ช่วยงานได้ ${expectedSummary} (${expectedCount} แรง) — พร้อมปรับยอดให้ตรง`;
+        } else if (diff > 0) {
+          message = `บันทึกสูงกว่าคาดการณ์ +${diff} แรง (ควรเป็น ${expectedSummary})`;
+        } else {
+          message = `บันทึกต่ำกว่าคาดการณ์ ${diff} แรง (ควรเป็น ${expectedSummary})`;
+        }
       }
 
       items.push({
@@ -1129,20 +1378,144 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         absentList,
         incomingList,
         expectedCount,
+        expectedSummary,
         recordedNursing: recorded,
         recordedRN: g.rn,
         recordedPN: g.pn,
         recordedNA: g.na,
         diff,
+        hasPositionMismatch,
+        autoRepairReady,
+        linkedUnits,
+        linkStatusLabel,
+        conditionIssues: rawUnitIssues,
         status,
         message,
       });
     });
 
-    return items.sort((a, b) => a.date.localeCompare(b.date) || a.unit.localeCompare(b.unit, 'th'));
+    // Build cross-department linked clusters across ALL units for selectedMonth (future-proof for any departments)
+    const clusters: CrossDeptCluster[] = [];
+    const selectedUnitFilter =
+      selectedClinic !== 'ALL' ? normalizeClinicUnit(selectedClinic) : '';
+
+    Array.from(crossAdjByDate.entries())
+      .sort(([dA], [dB]) => dA.localeCompare(dB))
+      .forEach(([dStr, adj]) => {
+        const visited = new Set<string>();
+        const dateUnitsMap = monthInTimeUnitsByDate.get(dStr) || new Map();
+        const edges = linkEdgesByDate.get(dStr) || [];
+
+        Array.from(adj.keys())
+          .sort((a, b) => a.localeCompare(b, 'th'))
+          .forEach((startUnit) => {
+            if (visited.has(startUnit)) return;
+            const queue = [startUnit];
+            const compUnits: string[] = [];
+            visited.add(startUnit);
+            while (queue.length > 0) {
+              const cur = queue.shift()!;
+              compUnits.push(cur);
+              (adj.get(cur) || new Set()).forEach((nb) => {
+                if (!visited.has(nb)) {
+                  visited.add(nb);
+                  queue.push(nb);
+                }
+              });
+            }
+            compUnits.sort((a, b) => a.localeCompare(b, 'th'));
+            if (compUnits.length < 2) return;
+            if (selectedUnitFilter && !compUnits.includes(selectedUnitFilter)) return;
+
+            const compSet = new Set(compUnits);
+            const compEdges = edges.filter((e) => compSet.has(e.fromUnit) && compSet.has(e.toUnit));
+            const missingUnits: string[] = [];
+            const clusterIssues = new Set<string>();
+            let reconcilableCount = 0;
+            let allMatched = true;
+
+            compUnits.forEach((u) => {
+              const rec = dateUnitsMap.get(u);
+              (personDayConflictsByDateUnit.get(`${dStr}||${u}`) || new Set()).forEach((iss) =>
+                clusterIssues.add(iss)
+              );
+              if (!rec) {
+                missingUnits.push(u);
+                allMatched = false;
+                return;
+              }
+              if (!rec.hasActive && rec.hasOffDuty) {
+                allMatched = false;
+                clusterIssues.add(`${u} แจ้ง Off เวรทั้งกะ`);
+                return;
+              }
+              const exp = computeExpectedInTimeStaffing({
+                date: dStr,
+                clinic: u,
+                staffList,
+                leaves: uniqueLeaves,
+                otRecords,
+                offDutyStaff: rec.offDutyStaffList,
+                premiumSubClinics,
+              });
+              if (!exp.hasManagedBaseline) {
+                allMatched = false;
+                clusterIssues.add(`${u} ยังไม่มีรายชื่อประจำในเมนู 5`);
+                return;
+              }
+              const differs =
+                Math.abs(rec.hn - exp.hn) > 0.001 ||
+                Math.abs(rec.rn - exp.rn) > 0.001 ||
+                Math.abs(rec.pn - exp.pn) > 0.001 ||
+                Math.abs(rec.na - exp.na) > 0.001 ||
+                Math.abs(rec.clerk - exp.clerk) > 0.001 ||
+                Math.abs(rec.serviceWorker - exp.serviceWorker) > 0.001;
+              if (differs) {
+                allMatched = false;
+                const unitHardIssue = Array.from(personDayConflictsByDateUnit.get(`${dStr}||${u}`) || []).some(
+                  (msg) => msg.includes('ซ้ำซ้อน') || msg.includes('Off เวรทั้งกะ')
+                );
+                if (!unitHardIssue) {
+                  reconcilableCount += 1;
+                }
+              }
+            });
+
+            const allUnitsHaveWorkload = missingUnits.length === 0;
+            const status: CrossDeptCluster['status'] = allMatched
+              ? 'matched'
+              : reconcilableCount > 0 && allUnitsHaveWorkload && clusterIssues.size === 0
+              ? 'ready_to_adjust'
+              : reconcilableCount > 0 && clusterIssues.size === 0
+              ? 'ready_to_adjust'
+              : 'incomplete';
+
+            clusters.push({
+              key: `${dStr}||${compUnits.join('|')}`,
+              date: dStr,
+              units: compUnits,
+              edgesCount: compEdges.length,
+              allUnitsHaveWorkload,
+              missingUnits,
+              allMatched,
+              reconcilableCount,
+              issues: Array.from(clusterIssues),
+              status,
+            });
+          });
+      });
+
+    return {
+      items: items.sort((a, b) => a.date.localeCompare(b.date) || a.unit.localeCompare(b.unit, 'th')),
+      clusters,
+    };
   }, [
+    workloads,
     filteredWorkloads,
+    selectedMonth,
     selectedShift,
+    selectedClinic,
+    inTimeClinics,
     staffList,
     uniqueLeaves,
     otRecords,
@@ -1151,11 +1524,16 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     premiumSubClinics,
   ]);
 
+  const staffingVerification = staffingVerificationData.items;
+  const crossDeptClusters = staffingVerificationData.clusters;
+
   const verificationStats = useMemo(() => {
     const matched = staffingVerification.filter((v) => v.status === 'match').length;
     const mismatch = staffingVerification.filter(
       (v) => v.status === 'mismatch_over' || v.status === 'mismatch_under'
     ).length;
+    const repairableItems = staffingVerification.filter((v) => v.autoRepairReady);
+    const repairableDates = Array.from(new Set(repairableItems.map((v) => v.date))).sort();
     const withEvents = staffingVerification.filter(
       (v) => v.absentList.length > 0 || v.incomingList.length > 0
     ).length;
@@ -1172,6 +1550,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       total: staffingVerification.length,
       matched,
       mismatch,
+      repairableCount: repairableItems.length,
+      repairableDates,
       withEvents,
       visibleItems,
     };
@@ -2475,7 +2855,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                 ตรวจสอบความสอดคล้องจำนวนบุคลากร vs รายชื่อลา / ไปอบรม / ไปช่วยงานอื่น
               </h3>
               <p className="text-[11px] text-gray-500 mt-0.5">
-                เทียบกำลังคนประจำในเมนู 5 หักผู้ลา/อบรม/ไปช่วยห้องอื่น บวกผู้มาขึ้นแทน เทียบกับยอดกำลังคน (RN+PN+NA) ที่บันทึกจริง
+                เทียบกำลังคนประจำในเมนู 5 หักผู้ลา/อบรม/ไปช่วยห้องอื่น บวกผู้มาขึ้นแทน เทียบกับยอดกำลังคน (RN+PN+NA) ที่บันทึกจริง และตรวจจับการเชื่อมโยงข้ามหน่วยงานอัตโนมัติ
               </p>
             </div>
           </div>
@@ -2492,6 +2872,21 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
             <span className="px-2.5 py-1 rounded-lg bg-slate-50 text-slate-700 border border-slate-200 font-medium">
               วันที่มีลา/อบรม/ช่วยงาน: {verificationStats.withEvents} รายการ
             </span>
+            {verificationStats.repairableCount > 0 && onRecalculateWorkloadsForDates && (
+              <button
+                type="button"
+                disabled={isRecalculatingWorkloads}
+                onClick={() => void onRecalculateWorkloadsForDates(verificationStats.repairableDates)}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold shadow-2xs cursor-pointer transition-colors"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${isRecalculatingWorkloads ? 'animate-spin' : ''}`} />
+                <span>
+                  {isRecalculatingWorkloads
+                    ? 'กำลังปรับแก้ภาระงาน...'
+                    : `ปรับแก้ภาระงานให้ตรงตามเงื่อนไข (${verificationStats.repairableCount} รายการ)`}
+                </span>
+              </button>
+            )}
             {staffingVerification.length > 0 && (
               <button
                 type="button"
@@ -2505,6 +2900,76 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
             )}
           </div>
         </div>
+
+        {/* Cross-Department Linked Cluster Detector (automatically tracks all linked clinics present & future) */}
+        {crossDeptClusters.length > 0 && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                <Link2 className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>สรุปการตรวจจับความเชื่อมโยงข้ามหน่วยงาน ({crossDeptClusters.length} กลุ่ม)</span>
+              </div>
+              <span className="text-[11px] text-indigo-800">
+                ตรวจจับทุกแผนกที่ส่ง/รับอัตรากำลังข้ามกันในเดือนที่เลือกอัตโนมัติ
+              </span>
+            </div>
+            <div className="space-y-1.5">
+              {crossDeptClusters.map((c) => (
+                <div
+                  key={c.key}
+                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                    c.status === 'matched'
+                      ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                      : c.status === 'ready_to_adjust'
+                      ? 'bg-blue-50/90 border-blue-200 text-blue-950'
+                      : 'bg-amber-50/90 border-amber-200 text-amber-950'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-bold whitespace-nowrap">{formatThaiShortDate(c.date)}:</span>
+                    <span className="font-semibold">{c.units.join(' ↔ ')}</span>
+                    <span className="text-gray-500">({c.edgesCount} รายการช่วยงาน)</span>
+                    {c.issues.length > 0 && (
+                      <span className="text-amber-800 font-medium">• {c.issues.join(' • ')}</span>
+                    )}
+                    {c.missingUnits.length > 0 && c.issues.length === 0 && (
+                      <span className="text-amber-800 font-medium">
+                        • รอภาระงานของ {c.missingUnits.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                        c.status === 'matched'
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : c.status === 'ready_to_adjust'
+                          ? 'bg-blue-100 text-blue-800'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {c.status === 'matched'
+                        ? 'เชื่อมโยงและยอดภาระงานตรงกันครบ'
+                        : c.status === 'ready_to_adjust'
+                        ? `ครบเงื่อนไข • พร้อมปรับ ${c.reconcilableCount} แผนก`
+                        : 'เงื่อนไขยังไม่ครบ'}
+                    </span>
+                    {c.reconcilableCount > 0 && onRecalculateWorkloadsForDates && (
+                      <button
+                        type="button"
+                        disabled={isRecalculatingWorkloads}
+                        onClick={() => void onRecalculateWorkloadsForDates([c.date])}
+                        className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-[10px] cursor-pointer transition-colors"
+                      >
+                        ปรับยอดวันนี้
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
 
         {staffingVerification.length === 0 ? (
           <div className="py-5 text-center text-xs text-gray-400">
@@ -2547,7 +3012,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                       </td>
                       {selectedClinic === 'ALL' && (
                         <td className="py-2 px-2.5 font-semibold text-gray-800 whitespace-nowrap">
-                          {v.unit}
+                          <div>{v.unit}</div>
+                          {v.linkStatusLabel && (
+                            <div className="text-[10px] font-medium text-indigo-700 mt-0.5">
+                              {v.linkStatusLabel}
+                            </div>
+                          )}
                         </td>
                       )}
                       <td className="py-2 px-2.5 text-center whitespace-nowrap">
@@ -2610,8 +3080,17 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                           </div>
                         )}
                       </td>
-                      <td className="py-2 px-2 text-center font-bold text-slate-800 whitespace-nowrap">
-                        {v.baselineCount > 0 || v.mode === 'OUT_TIME' ? `${v.expectedCount} แรง` : '-'}
+                      <td className="py-2 px-2 text-center whitespace-nowrap">
+                        {v.baselineCount > 0 || v.mode === 'OUT_TIME' ? (
+                          <div>
+                            <div className="font-bold text-slate-800">{v.expectedCount} แรง</div>
+                            {v.expectedSummary && (
+                              <div className="text-[10px] text-slate-500">{v.expectedSummary}</div>
+                            )}
+                          </div>
+                        ) : (
+                          '-'
+                        )}
                       </td>
                       <td className="py-2 px-2 text-center whitespace-nowrap">
                         <div className="font-extrabold text-blue-900">{v.recordedNursing} แรง</div>
@@ -2622,25 +3101,39 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                         </div>
                       </td>
                       <td className="py-2 px-2.5">
-                        <div className="flex items-start gap-1.5">
-                          <span
-                            className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
-                              v.status === 'match'
-                                ? 'bg-emerald-100 text-emerald-800'
+                        <div className="flex flex-wrap items-start justify-between gap-1.5">
+                          <div className="flex items-start gap-1.5">
+                            <span
+                              className={`inline-block px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                                v.status === 'match'
+                                  ? 'bg-emerald-100 text-emerald-800'
+                                  : v.status === 'no_baseline'
+                                  ? 'bg-gray-100 text-gray-700'
+                                  : 'bg-amber-200 text-amber-950'
+                              }`}
+                            >
+                              {v.status === 'match'
+                                ? 'ตรงกัน'
                                 : v.status === 'no_baseline'
-                                ? 'bg-gray-100 text-gray-700'
-                                : 'bg-amber-200 text-amber-950'
-                            }`}
-                          >
-                            {v.status === 'match'
-                              ? 'ตรงกัน'
-                              : v.status === 'no_baseline'
-                              ? 'ไม่มีฐานเมนู 5'
-                              : v.diff > 0
-                              ? `เกิน ${v.diff}`
-                              : `ขาด ${Math.abs(v.diff)}`}
-                          </span>
-                          <span className="text-[11px] text-gray-700 leading-snug">{v.message}</span>
+                                ? 'ไม่มีฐานเมนู 5'
+                                : Math.abs(v.diff) < 0.01 && v.hasPositionMismatch
+                                ? 'ตำแหน่งต่าง'
+                                : v.diff > 0
+                                ? `เกิน ${v.diff}`
+                                : `ขาด ${Math.abs(v.diff)}`}
+                            </span>
+                            <span className="text-[11px] text-gray-700 leading-snug">{v.message}</span>
+                          </div>
+                          {v.autoRepairReady && onRecalculateWorkloadsForDates && (
+                            <button
+                              type="button"
+                              disabled={isRecalculatingWorkloads}
+                              onClick={() => void onRecalculateWorkloadsForDates([v.date])}
+                              className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-[10px] font-bold whitespace-nowrap cursor-pointer transition-colors"
+                            >
+                              ปรับยอดให้ตรง
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

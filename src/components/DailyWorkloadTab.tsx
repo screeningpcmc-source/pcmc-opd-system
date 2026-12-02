@@ -895,8 +895,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         const parsedWork = parseOtWorkClinic(o.workClinic);
         const hUnit = normalizeUnit(o.homeClinic || staffUnitMap.get(cleanOtName) || '');
         const wUnit = normalizeUnit(parsedWork.clinic);
-        const amt = parsedWork.amount;
-        const pSuffix = amt === 0.5 && parsedWork.periodLabel ? ` 0.5 ${parsedWork.periodLabel}` : '';
+        const effOtHours = Number(o.hours || parsedWork.hours || 0);
+        const amt = parsedWork.amount === 0.5 || (effOtHours > 0 && effOtHours <= 4) ? 0.5 : 1;
+        const pSuffix = amt === 0.5 ? ` 0.5 ${parsedWork.periodLabel || 'ครึ่งวัน'}` : '';
 
         if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
           const tKey = `OUT|${o.staffName}|${wUnit}|${parsedWork.periodLabel || 'FULL'}`;

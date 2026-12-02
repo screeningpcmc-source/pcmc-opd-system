@@ -1135,34 +1135,49 @@ export function parseOtWorkClinic(raw?: string): {
   periodLabel: HalfDayPeriod;
   hours?: number;
 } {
-  let txt = (raw || '').trim();
+  let txt = (raw || '').replace(/\s+/g, ' ').trim();
   if (!txt) return { clinic: '', amount: 1, periodLabel: '' };
 
   let parsedHours: number | undefined;
-  const hrMatch = txt.match(/^(.*?)\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/);
-  if (hrMatch) {
-    const h = Number(hrMatch[2]);
-    if (Number.isFinite(h) && h > 0) {
-      parsedHours = h;
+  let explicitHalf = false;
+  let periodLabel: HalfDayPeriod = '';
+
+  for (let pass = 0; pass < 3; pass++) {
+    const hrMatch = txt.match(/^(.*?)\s*\((\d+(?:\.\d+)?)\s*ชม\.?\)\s*$/);
+    if (hrMatch) {
+      const h = Number(hrMatch[2]);
+      if (Number.isFinite(h) && h > 0) {
+        parsedHours = h;
+      }
       txt = hrMatch[1].trim();
+      continue;
     }
+
+    const halfPeriodMatch = txt.match(
+      /^(.*?)\s*\(\s*(?:0\.5\s*(?:แรง|วัน)?\s*)?(ครึ่งวันเช้า|ครึ่งวันบ่าย|ครึ่งวัน|เช้า|บ่าย)\s*(?:0\.5\s*(?:แรง|วัน)?)?\s*\)\s*$/
+    );
+    if (halfPeriodMatch) {
+      explicitHalf = true;
+      const rawPeriod = halfPeriodMatch[2] || '';
+      if (rawPeriod.includes('บ่าย')) periodLabel = 'ครึ่งวันบ่าย';
+      else if (rawPeriod.includes('เช้า')) periodLabel = 'ครึ่งวันเช้า';
+      txt = halfPeriodMatch[1].trim();
+      continue;
+    }
+
+    const numHalfMatch = txt.match(/^(.*?)\s*\(\s*0\.5(?:\s*(?:แรง|วัน))?\s*\)\s*$/);
+    if (numHalfMatch) {
+      explicitHalf = true;
+      txt = numHalfMatch[1].trim();
+      continue;
+    }
+    break;
   }
 
-  const m = txt.match(/^(.*?)\s*\(0\.5\s*(ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/);
-  if (m) {
-    const clinic = m[1].trim();
-    const p: HalfDayPeriod = m[2].includes('บ่าย') ? 'ครึ่งวันบ่าย' : 'ครึ่งวันเช้า';
-    return {
-      clinic,
-      amount: 0.5,
-      periodLabel: p,
-      ...(parsedHours !== undefined ? { hours: parsedHours } : {}),
-    };
-  }
   return {
     clinic: txt,
-    amount: 1,
-    periodLabel: '',
+    amount: explicitHalf ? 0.5 : 1,
+    periodLabel: explicitHalf ? periodLabel : '',
     ...(parsedHours !== undefined ? { hours: parsedHours } : {}),
   };
 }
@@ -1700,11 +1715,13 @@ function computeExpectedInTimeStaffingInternal(params: {
       premiumSubClinics
     );
     const wUnit = normalizeWorkloadUnitName(parsedWork.clinic, premiumSubClinics);
-    const amt = parsedWork.amount === 0.5 ? 0.5 : 1;
+    const effHours = Number(o.hours || parsedWork.hours || 0);
+    const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
+    const periodKey = parsedWork.periodLabel || (amt === 0.5 ? 'HALF' : 'FULL');
 
     if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
       if (!(staffList.length > 0 && staffPosMap.has(cleanOtName) && !activeOnDateNameSet.has(cleanOtName))) {
-        const outKey = `OUT|${cleanOtName}|${wUnit}|${parsedWork.periodLabel || 'FULL'}`;
+        const outKey = `OUT|${cleanOtName}|${wUnit}|${periodKey}`;
         if (!absentTrackKeys.has(outKey)) {
           absentTrackKeys.add(outKey);
           absentCounts[bucket] += amt;
@@ -1718,7 +1735,7 @@ function computeExpectedInTimeStaffingInternal(params: {
         Boolean(o.isExternal) ||
         shiftNorm === 'OT ในเวลาราชการ 08:00-16:00')
     ) {
-      const inKey = `IN|${cleanOtName}|${parsedWork.periodLabel || 'FULL'}`;
+      const inKey = `IN|${cleanOtName}|${periodKey}`;
       if (!incomingTrackKeys.has(inKey)) {
         incomingTrackKeys.add(inKey);
         incomingCounts[bucket] += amt;

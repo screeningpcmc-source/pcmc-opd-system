@@ -3041,20 +3041,39 @@ function getWorkloadRolePositionGas_(rawPos) {
 
 function parseOtWorkClinicGas_(raw) {
   var trimmed = normGasKeyText_(raw);
-  if (!trimmed) return { clinic: '', period: '', isHalfDay: false };
+  if (!trimmed) return { clinic: '', period: '', hours: null, isHalfDay: false };
   var hoursVal = null;
-  var hourMatch = trimmed.match(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/);
-  if (hourMatch) {
-    hoursVal = Number(hourMatch[1]);
-    trimmed = trimmed.replace(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/, '').trim();
-  }
   var period = '';
-  var pMatch = trimmed.match(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/);
-  if (pMatch) {
-    period = pMatch[1];
-    trimmed = trimmed.replace(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/, '').trim();
+  var explicitHalf = false;
+
+  for (var pass = 0; pass < 3; pass++) {
+    var hourMatch = trimmed.match(/\s*\((\d+(?:\.\d+)?)\s*ชม\.?\)\s*$/);
+    if (hourMatch) {
+      hoursVal = Number(hourMatch[1]);
+      trimmed = trimmed.replace(/\s*\((\d+(?:\.\d+)?)\s*ชม\.?\)\s*$/, '').trim();
+      continue;
+    }
+    var pMatch = trimmed.match(/\s*\(\s*(?:0\.5\s*(?:แรง|วัน)?\s*)?(ครึ่งวันเช้า|ครึ่งวันบ่าย|ครึ่งวัน|เช้า|บ่าย)\s*(?:0\.5\s*(?:แรง|วัน)?)?\s*\)\s*$/);
+    if (pMatch) {
+      explicitHalf = true;
+      var rawPeriod = pMatch[1] || '';
+      if (rawPeriod.indexOf('บ่าย') !== -1) period = 'ครึ่งวันบ่าย';
+      else if (rawPeriod.indexOf('เช้า') !== -1) period = 'ครึ่งวันเช้า';
+      else period = 'ครึ่งวัน';
+      trimmed = trimmed.replace(/\s*\(\s*(?:0\.5\s*(?:แรง|วัน)?\s*)?(ครึ่งวันเช้า|ครึ่งวันบ่าย|ครึ่งวัน|เช้า|บ่าย)\s*(?:0\.5\s*(?:แรง|วัน)?)?\s*\)\s*$/, '').trim();
+      continue;
+    }
+    var numHalfMatch = trimmed.match(/\s*\(\s*0\.5(?:\s*(?:แรง|วัน))?\s*\)\s*$/);
+    if (numHalfMatch) {
+      explicitHalf = true;
+      if (!period) period = '0.5';
+      trimmed = trimmed.replace(/\s*\(\s*0\.5(?:\s*(?:แรง|วัน))?\s*\)\s*$/, '').trim();
+      continue;
+    }
+    break;
   }
-  var isHalf = Boolean(period) || (hoursVal !== null && hoursVal > 0 && hoursVal <= 4);
+
+  var isHalf = explicitHalf || (hoursVal !== null && hoursVal > 0 && hoursVal <= 4);
   return { clinic: trimmed, period: period, hours: hoursVal, isHalfDay: isHalf };
 }
 
@@ -3249,11 +3268,14 @@ function computeExpectedInTimeStaffingGas_(params) {
       /^ภายนอก/i.test(rawHome) ||
       rawHome.toLowerCase().indexOf('external') !== -1 ||
       (!staffUnitMap[name] && /ภายนอก|external/i.test(rawHome));
-    var amt = parsedWork.isHalfDay ? 0.5 : 1;
+    var effHours = Number(o.hours || parsedWork.hours || 0);
+    var isHalfDay = parsedWork.isHalfDay || (effHours > 0 && effHours <= 4);
+    var amt = isHalfDay ? 0.5 : 1;
+    var periodKey = parsedWork.period || (isHalfDay ? 'HALF' : 'FULL');
 
     if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
       if (staffList.length > 0 && staffPosMap[name] && !activeOnDateNameSet[name]) return;
-      var outKey = 'OUT|' + name + '|' + wUnit + '|' + (parsedWork.period || 'FULL');
+      var outKey = 'OUT|' + name + '|' + wUnit + '|' + periodKey;
       if (absentTrackKeys[outKey]) return;
       absentTrackKeys[outKey] = true;
       absents.push({ name: name, pos: resolvedPos, amount: amt });
@@ -3261,7 +3283,7 @@ function computeExpectedInTimeStaffingGas_(params) {
       wUnit === targetUnit &&
       (hUnit !== targetUnit || isExternal || oShift === 'OT ในเวลาราชการ 08:00-16:00')
     ) {
-      var inKey = 'IN|' + name + '|' + oShift + '|' + (parsedWork.period || 'FULL');
+      var inKey = 'IN|' + name + '|' + oShift + '|' + periodKey;
       if (incomingTrackKeys[inKey]) return;
       incomingTrackKeys[inKey] = true;
       incomings.push({ name: name, pos: resolvedPos, amount: amt });

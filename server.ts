@@ -1074,23 +1074,46 @@ async function createAppServer(): Promise<void> {
     return 'NA';
   }
 
-  function parseOtWorkClinicServer(raw: any): { clinic: string; period: string; isHalfDay: boolean } {
+  function parseOtWorkClinicServer(raw: any): { clinic: string; period: string; hours: number | null; isHalfDay: boolean } {
     let trimmed = String(raw || '').replace(/\s+/g, ' ').trim();
-    if (!trimmed) return { clinic: '', period: '', isHalfDay: false };
-    let hoursVal: number | undefined;
-    const hourMatch = trimmed.match(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/);
-    if (hourMatch) {
-      hoursVal = Number(hourMatch[1]);
-      trimmed = trimmed.replace(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/, '').trim();
-    }
+    if (!trimmed) return { clinic: '', period: '', hours: null, isHalfDay: false };
+    let hoursVal: number | null = null;
     let period = '';
-    const pMatch = trimmed.match(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/);
-    if (pMatch) {
-      period = pMatch[1];
-      trimmed = trimmed.replace(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/, '').trim();
+    let explicitHalf = false;
+
+    for (let pass = 0; pass < 3; pass++) {
+      const hourMatch = trimmed.match(/\s*\((\d+(?:\.\d+)?)\s*ชม\.?\)\s*$/);
+      if (hourMatch) {
+        hoursVal = Number(hourMatch[1]);
+        trimmed = trimmed.replace(/\s*\((\d+(?:\.\d+)?)\s*ชม\.?\)\s*$/, '').trim();
+        continue;
+      }
+      const pMatch = trimmed.match(
+        /\s*\(\s*(?:0\.5\s*(?:แรง|วัน)?\s*)?(ครึ่งวันเช้า|ครึ่งวันบ่าย|ครึ่งวัน|เช้า|บ่าย)\s*(?:0\.5\s*(?:แรง|วัน)?)?\s*\)\s*$/
+      );
+      if (pMatch) {
+        explicitHalf = true;
+        const rawPeriod = pMatch[1] || '';
+        if (rawPeriod.includes('บ่าย')) period = 'ครึ่งวันบ่าย';
+        else if (rawPeriod.includes('เช้า')) period = 'ครึ่งวันเช้า';
+        else period = 'ครึ่งวัน';
+        trimmed = trimmed
+          .replace(/\s*\(\s*(?:0\.5\s*(?:แรง|วัน)?\s*)?(ครึ่งวันเช้า|ครึ่งวันบ่าย|ครึ่งวัน|เช้า|บ่าย)\s*(?:0\.5\s*(?:แรง|วัน)?)?\s*\)\s*$/, '')
+          .trim();
+        continue;
+      }
+      const numHalfMatch = trimmed.match(/\s*\(\s*0\.5(?:\s*(?:แรง|วัน))?\s*\)\s*$/);
+      if (numHalfMatch) {
+        explicitHalf = true;
+        if (!period) period = '0.5';
+        trimmed = trimmed.replace(/\s*\(\s*0\.5(?:\s*(?:แรง|วัน))?\s*\)\s*$/, '').trim();
+        continue;
+      }
+      break;
     }
-    const isHalfDay = Boolean(period) || (hoursVal !== undefined && hoursVal > 0 && hoursVal <= 4);
-    return { clinic: trimmed, period, isHalfDay };
+
+    const isHalfDay = explicitHalf || (hoursVal !== null && hoursVal > 0 && hoursVal <= 4);
+    return { clinic: trimmed, period, hours: hoursVal, isHalfDay };
   }
 
   function parseOffDutyStaffServer(entry: any): any[] {
@@ -1220,11 +1243,14 @@ async function createAppServer(): Promise<void> {
         /^ภายนอก/i.test(rawHome) ||
         rawHome.toLowerCase().includes('external') ||
         (!staffUnitMap.has(name) && /ภายนอก|external/i.test(rawHome));
-      const amt = parsedWork.isHalfDay ? 0.5 : 1;
+      const effHours = Number(o.hours || parsedWork.hours || 0);
+      const isHalfDay = parsedWork.isHalfDay || (effHours > 0 && effHours <= 4);
+      const amt = isHalfDay ? 0.5 : 1;
+      const periodKey = parsedWork.period || (isHalfDay ? 'HALF' : 'FULL');
 
       if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
         if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) continue;
-        const k = `OUT|${name}|${wUnit}|${parsedWork.period || 'FULL'}`;
+        const k = `OUT|${name}|${wUnit}|${periodKey}`;
         if (absentTrackKeys.has(k)) continue;
         absentTrackKeys.add(k);
         absents.push({ pos, amount: amt });
@@ -1232,7 +1258,7 @@ async function createAppServer(): Promise<void> {
         wUnit === targetUnit &&
         (hUnit !== targetUnit || isExternal || oShift === 'OT ในเวลาราชการ 08:00-16:00')
       ) {
-        const k = `IN|${name}|${oShift}|${parsedWork.period || 'FULL'}`;
+        const k = `IN|${name}|${oShift}|${periodKey}`;
         if (incomingTrackKeys.has(k)) continue;
         incomingTrackKeys.add(k);
         incomings.push({ pos, amount: amt });

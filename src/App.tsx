@@ -215,7 +215,7 @@ export default function App() {
   const sheetOpQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastSyncEpochRef = useRef<number>(0);
   const lastSyncedKeyRef = useRef<string>('');
-  const autoReconciledSyncKeyRef = useRef<string>('');
+  const autoReconciledSigRef = useRef<string>('');
   const pendingUrlLinkNoticeRef = useRef<{ sheetId: string; gasUrl: string } | null>(null);
   const mutationSeqRef = useRef<number>(0);
   const tabInstanceIdRef = useRef<string>(`tab-${Math.random().toString(36).slice(2)}-${Date.now()}`);
@@ -876,20 +876,33 @@ export default function App() {
   );
 
   // Count historical workload rows whose in-time staffing differs from current staff/leaves/OT
-  const staleWorkloadCount = useMemo(() => {
-    if (db.workloads.length === 0 || db.staff.length === 0) return 0;
+  const staleWorkloadInfo = useMemo(() => {
+    if (db.workloads.length === 0 || db.staff.length === 0) {
+      return { changedCount: 0, signature: '' };
+    }
     const pSubs =
       db.settings.premiumSubClinics && db.settings.premiumSubClinics.length > 0
         ? db.settings.premiumSubClinics
         : [...DEFAULT_PREMIUM_SUB_CLINICS];
-    return recalculateWorkloadsForRoster({
+    const res = recalculateWorkloadsForRoster({
       workloads: db.workloads,
       staffList: db.staff,
       leaves: db.leaves,
       otRecords: db.ot,
       premiumSubClinics: pSubs,
-    }).changedCount;
+    });
+    if (res.changedCount === 0) return { changedCount: 0, signature: '' };
+    const signature = res.updatedWorkloads
+      .map(
+        (w) =>
+          `${w.id}|${w.date}|${w.clinic}|${w.hn}|${w.rn}|${w.pn}|${w.na ?? w.pca ?? 0}|${w.clerk ?? 0}|${w.serviceWorker ?? 0}`
+      )
+      .sort()
+      .join(';');
+    return { changedCount: res.changedCount, signature };
   }, [db.workloads, db.staff, db.leaves, db.ot, db.settings.premiumSubClinics]);
+  const staleWorkloadCount = staleWorkloadInfo.changedCount;
+  const staleWorkloadSignature = staleWorkloadInfo.signature;
 
   // Broadcast authoritative Sheet-synced snapshot to Node server (/ws) so all users see latest data immediately
   const broadcastSyncedSnapshot = useCallback(
@@ -1403,41 +1416,90 @@ export default function App() {
     }
   };
 
-  // Automatic one-time background upgrade of historical workloads whenever stale rows are detected after initial sync
+  // Automatic background upgrade of historical / linked workloads whenever stale rows are detected after sync
   useEffect(() => {
-    if (staleWorkloadCount <= 0 || db.staff.length === 0) return;
+    if (staleWorkloadCount <= 0 || !staleWorkloadSignature || db.staff.length === 0) return;
     if (isSyncingSheet || isExportingToSheet || isRecalculatingWorkloads) return;
     const sheetId = (db.settings.spreadsheetId || '').trim();
     const gasUrl = (db.settings.gasUrl || '').trim();
     const syncKey = `${sheetId}|${gasUrl}`;
     if ((sheetId || gasUrl) && lastSyncedKeyRef.current !== syncKey) return;
-    if (autoReconciledSyncKeyRef.current === syncKey) return;
-    autoReconciledSyncKeyRef.current = syncKey;
+    const attemptKey = `${syncKey}::${staleWorkloadSignature}`;
+    if (autoReconciledSigRef.current === attemptKey) return;
+    autoReconciledSigRef.current = attemptKey;
 
     const timer = window.setTimeout(() => {
       void enqueueSheetOperation(async () => {
         const latestDb = dbRef.current;
         const curGasUrl = (latestDb.settings.gasUrl || '').trim();
         const curSheetId = (latestDb.settings.spreadsheetId || '').trim();
+        const pin = unlockedAdminPinRef.current;
         const recalc = applyLocalRecalculationToDb(latestDb);
         if (recalc.changedCount === 0) return;
 
         if (curGasUrl) {
           const gasRes = await recalculateWorkloadsViaAppsScript({
             gasUrl: curGasUrl,
+            dates: recalc.affectedDates,
             db: recalc.db,
           });
           if (gasRes.ok && gasRes.syncedDb) {
-            dbRef.current = gasRes.syncedDb;
-            setDb(gasRes.syncedDb);
+            const finalized = applyLocalRecalculationToDb(gasRes.syncedDb);
+            if (finalized.changedCount > 0) {
+              if (isAdmin && pin) {
+                const dirtyVer = markWorkloadsDirty();
+                const tableRes = await pushAdminTableViaAppsScript({
+                  gasUrl: curGasUrl,
+                  adminPin: pin,
+                  table: 'workloads',
+                  db: finalized.db,
+                  expectedDirtyVersion: dirtyVer,
+                });
+                if (!tableRes.ok) clearWorkloadsDirty(dirtyVer);
+              } else if (curSheetId) {
+                const token = await getPassiveGoogleToken();
+                if (token) {
+                  await updateSpecificWorkloadsViaOAuth({
+                    accessToken: token,
+                    spreadsheetId: curSheetId,
+                    workloads: finalized.updatedWorkloads,
+                  });
+                }
+              }
+            }
+            dbRef.current = finalized.db;
+            setDb(finalized.db);
             lastSyncEpochRef.current = Date.now();
             setLastSyncedAt(formatSyncTime());
-            await broadcastSyncedSnapshot(gasRes.syncedDb, 'gas');
+            await broadcastSyncedSnapshot(finalized.db, 'gas');
             if (isServerBackendAvailable()) {
               void propagateServerMutation('recalculateWorkloads', {});
             }
+            return;
           }
-          return;
+
+          if (isAdmin && pin && (gasRes.unsupportedAction || recalc.changedCount > 0)) {
+            const dirtyVer = markWorkloadsDirty();
+            const tableRes = await pushAdminTableViaAppsScript({
+              gasUrl: curGasUrl,
+              adminPin: pin,
+              table: 'workloads',
+              db: recalc.db,
+              expectedDirtyVersion: dirtyVer,
+            });
+            if (tableRes.ok) {
+              dbRef.current = recalc.db;
+              setDb(recalc.db);
+              lastSyncEpochRef.current = Date.now();
+              setLastSyncedAt(formatSyncTime());
+              await broadcastSyncedSnapshot(recalc.db, 'gas');
+              if (isServerBackendAvailable()) {
+                void propagateServerMutation('recalculateWorkloads', {});
+              }
+              return;
+            }
+            clearWorkloadsDirty(dirtyVer);
+          }
         }
 
         if (curSheetId) {
@@ -1455,9 +1517,9 @@ export default function App() {
               if (isServerBackendAvailable()) {
                 void propagateServerMutation('recalculateWorkloads', {});
               }
+              return;
             }
           }
-          return;
         }
 
         dbRef.current = recalc.db;
@@ -1471,9 +1533,11 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [
     staleWorkloadCount,
+    staleWorkloadSignature,
     db.staff.length,
     db.settings.spreadsheetId,
     db.settings.gasUrl,
+    isAdmin,
     isSyncingSheet,
     isExportingToSheet,
     isRecalculatingWorkloads,
@@ -1483,8 +1547,8 @@ export default function App() {
     propagateServerMutation,
   ]);
 
-  // Manual Admin / Maintenance action: Recalculate and upgrade all historical workload staffing counts
-  const handleRecalculateAllWorkloads = async () => {
+  // Recalculate and upgrade workload staffing counts (all dates or targeted dates from Menu 4 verification)
+  const handleRecalculateWorkloadsForDates = async (targetDates?: string[]) => {
     setIsRecalculatingWorkloads(true);
     try {
       await enqueueSheetOperation(async () => {
@@ -1492,31 +1556,73 @@ export default function App() {
         const targetGasUrl = (currentDb.settings.gasUrl || '').trim();
         const targetSheetId = (currentDb.settings.spreadsheetId || '').trim();
         const pin = unlockedAdminPinRef.current;
+        const cleanDates =
+          Array.isArray(targetDates) && targetDates.length > 0
+            ? Array.from(new Set(targetDates.map((d) => normalizeWorkloadDateStr(d)).filter(Boolean)))
+            : undefined;
 
-        const recalc = applyLocalRecalculationToDb(currentDb);
+        const recalc = applyLocalRecalculationToDb(currentDb, cleanDates);
 
         if (targetGasUrl) {
           const gasRes = await recalculateWorkloadsViaAppsScript({
             gasUrl: targetGasUrl,
+            dates: cleanDates,
             db: recalc.db,
           });
           if (gasRes.ok && gasRes.syncedDb) {
-            const finalized = applyLocalRecalculationToDb(gasRes.syncedDb);
+            const finalized = applyLocalRecalculationToDb(gasRes.syncedDb, cleanDates);
+            let syncedToSheet = finalized.changedCount === 0;
+            if (!syncedToSheet) {
+              if (isAdmin && pin) {
+                const dirtyVer = markWorkloadsDirty();
+                const tableRes = await pushAdminTableViaAppsScript({
+                  gasUrl: targetGasUrl,
+                  adminPin: pin,
+                  table: 'workloads',
+                  db: finalized.db,
+                  expectedDirtyVersion: dirtyVer,
+                });
+                if (tableRes.ok) {
+                  syncedToSheet = true;
+                } else {
+                  clearWorkloadsDirty(dirtyVer);
+                }
+              } else if (targetSheetId) {
+                const token = await getPassiveGoogleToken();
+                if (token) {
+                  const oauthRes = await updateSpecificWorkloadsViaOAuth({
+                    accessToken: token,
+                    spreadsheetId: targetSheetId,
+                    workloads: finalized.updatedWorkloads,
+                  });
+                  if (oauthRes.ok) syncedToSheet = true;
+                }
+              }
+            }
             dbRef.current = finalized.db;
             setDb(finalized.db);
             lastSyncEpochRef.current = Date.now();
             setLastSyncedAt(formatSyncTime());
             await broadcastSyncedSnapshot(finalized.db, 'gas');
             if (isServerBackendAvailable()) {
-              void propagateServerMutation('recalculateWorkloads', {});
+              void propagateServerMutation('recalculateWorkloads', {
+                ...(cleanDates ? { dates: cleanDates } : {}),
+              });
             }
             const count = Math.max(gasRes.recalculatedCount, recalc.changedCount);
-            showToast(
-              count > 0
-                ? `ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเดิมเรียบร้อย ${count} รายการ (${gasRes.recalculatedDates.length || recalc.affectedDates.length} วัน)`
-                : 'ยอดเจ้าหน้าที่ในภาระงานทั้งหมดตรงกับข้อมูลการลา/อบรม/OT และทะเบียนบุคลากรล่าสุดแล้ว',
-              'success'
-            );
+            if (!syncedToSheet) {
+              showToast(
+                `ปรับปรุงยอดในหน้าเว็บเรียบร้อย ${count} รายการ (หมายเหตุ: กรุณาอัปเดต Code.gs เวอร์ชันล่าสุดและกด Deploy New version เพื่อให้ Google Sheets คำนวณ 0.5 ตรงกัน)`,
+                'info'
+              );
+            } else {
+              showToast(
+                count > 0
+                  ? `ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเรียบร้อย ${count} รายการ (${gasRes.recalculatedDates.length || recalc.affectedDates.length} วัน)`
+                  : 'ยอดเจ้าหน้าที่ในภาระงานทั้งหมดตรงกับข้อมูลการลา/อบรม/OT และทะเบียนบุคลากรล่าสุดแล้ว',
+                'success'
+              );
+            }
             return;
           }
 
@@ -1536,7 +1642,9 @@ export default function App() {
               setLastSyncedAt(formatSyncTime());
               await broadcastSyncedSnapshot(recalc.db, 'gas');
               if (isServerBackendAvailable()) {
-                void propagateServerMutation('recalculateWorkloads', {});
+                void propagateServerMutation('recalculateWorkloads', {
+                  ...(cleanDates ? { dates: cleanDates } : {}),
+                });
               }
               showToast(
                 `ปรับปรุงและอัปเดตยอดเจ้าหน้าที่ใน Google Sheets เรียบร้อย ${recalc.changedCount} รายการ`,
@@ -1562,7 +1670,9 @@ export default function App() {
                 setLastSyncedAt(formatSyncTime());
                 await broadcastSyncedSnapshot(recalc.db, 'oauth');
                 if (isServerBackendAvailable()) {
-                  void propagateServerMutation('recalculateWorkloads', {});
+                  void propagateServerMutation('recalculateWorkloads', {
+                    ...(cleanDates ? { dates: cleanDates } : {}),
+                  });
                 }
                 showToast(
                   `ปรับปรุงยอดเจ้าหน้าที่ใน Google Sheets (ผ่าน OAuth) เรียบร้อย ${Math.max(oauthRes.updatedCount, recalc.changedCount)} รายการ`,
@@ -1573,6 +1683,15 @@ export default function App() {
             }
           }
 
+          if (recalc.changedCount > 0) {
+            dbRef.current = recalc.db;
+            setDb(recalc.db);
+            if (isServerBackendAvailable()) {
+              void propagateServerMutation('recalculateWorkloads', {
+                ...(cleanDates ? { dates: cleanDates } : {}),
+              });
+            }
+          }
           showToast(
             gasRes.error ||
               'ปรับปรุงยอดเจ้าหน้าที่บน Google Sheets ไม่สำเร็จ (กรุณาอัปเดต Code.gs เวอร์ชันล่าสุดแล้ว Deploy New version)',
@@ -1608,11 +1727,13 @@ export default function App() {
           setDb(recalc.db);
           await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
           if (isServerBackendAvailable()) {
-            void propagateServerMutation('recalculateWorkloads', {});
+            void propagateServerMutation('recalculateWorkloads', {
+              ...(cleanDates ? { dates: cleanDates } : {}),
+            });
           }
           showToast(
             recalc.changedCount > 0
-              ? `ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเดิมเรียบร้อย ${recalc.changedCount} รายการ`
+              ? `ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเรียบร้อย ${recalc.changedCount} รายการ`
               : 'ยอดเจ้าหน้าที่ในภาระงานทั้งหมดตรงกับข้อมูลล่าสุดแล้ว',
             'success'
           );
@@ -1624,11 +1745,13 @@ export default function App() {
           setDb(recalc.db);
         }
         if (isServerBackendAvailable()) {
-          void propagateServerMutation('recalculateWorkloads', {});
+          void propagateServerMutation('recalculateWorkloads', {
+            ...(cleanDates ? { dates: cleanDates } : {}),
+          });
         }
         showToast(
           recalc.changedCount > 0
-            ? `ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเดิมเรียบร้อย ${recalc.changedCount} รายการ`
+            ? `ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเรียบร้อย ${recalc.changedCount} รายการ`
             : 'ยอดเจ้าหน้าที่ในภาระงานทั้งหมดตรงกับข้อมูลล่าสุดแล้ว',
           'success'
         );
@@ -1636,6 +1759,11 @@ export default function App() {
     } finally {
       setIsRecalculatingWorkloads(false);
     }
+  };
+
+  // Manual Admin / Maintenance action: Recalculate and upgrade all historical workload staffing counts
+  const handleRecalculateAllWorkloads = async () => {
+    await handleRecalculateWorkloadsForDates(undefined);
   };
 
   // Test live Google Sheet & Apps Script Web App reachability
@@ -2797,9 +2925,9 @@ export default function App() {
         db: postCheck.db,
       });
       if (fixRes.ok && fixRes.syncedDb && (opSeq === undefined || mutationSeqRef.current === opSeq)) {
-        return fixRes.syncedDb;
+        return applyLocalRecalculationToDb(fixRes.syncedDb, dates).db;
       }
-      return syncedDb;
+      return postCheck.db;
     };
 
     void enqueueSheetOperation(async () => {
@@ -5935,6 +6063,8 @@ export default function App() {
                 inTimeClinics={inTimeClinics}
                 outTimeClinics={outTimeClinics}
                 premiumSubClinics={premiumSubClinics}
+                onRecalculateWorkloadsForDates={handleRecalculateWorkloadsForDates}
+                isRecalculatingWorkloads={isRecalculatingWorkloads}
               />
             )}
 
