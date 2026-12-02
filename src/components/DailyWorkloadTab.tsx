@@ -55,6 +55,8 @@ import {
   normalizeStaffNameKey,
   isLeaveReasonRequired,
   hasValidLeaveReason,
+  normalizeWorkloadUnitName,
+  isStaffActiveOnDate,
 } from '../types';
 import {
   formatThaiShortDate,
@@ -619,26 +621,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
   // IMPORTANT BUSINESS RULE: "ไปอบรม/ประชุม" counts as attendance in Menu 2 (NOT leave),
   // but does NOT count toward the unit's daily workload (deducted from expected unit working headcount).
   const dayStaffingCheck = useMemo(() => {
-    const normalizeUnit = (c?: string) => {
-      const trimmed = (c || '').trim();
-      if (!trimmed) return '';
-      if (
-        isPremiumGroupName(trimmed) ||
-        isPremiumPoolClinicName(trimmed) ||
-        /-Premium$/i.test(trimmed) ||
-        premiumSubClinics.includes(trimmed)
-      ) {
-        return PREMIUM_CLINIC_GROUP;
-      }
-      return trimmed;
-    };
+    const normalizeUnit = (c?: string) => normalizeWorkloadUnitName(c, premiumSubClinics);
     const normalizePos = (pos?: string): StaffPosition => getWorkloadRolePosition(pos);
-    const isActiveOnDate = (s: StaffMember) => {
-      if (s.status !== 'Active') return false;
-      if (s.startDate && s.startDate > date) return false;
-      if (s.endDate && s.endDate < date) return false;
-      return true;
-    };
+    const isActiveOnDate = (s: StaffMember) => isStaffActiveOnDate(s, date);
 
     const targetUnit = normalizeUnit(clinic);
     const staffUnitMap = new Map<string, string>();

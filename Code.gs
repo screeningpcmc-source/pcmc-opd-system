@@ -102,6 +102,7 @@ function onOpen() {
       .addItem('🔑 อัปเดต LINE Token ใหม่ (แก้ Error 401)', 'updateLineTokenUi')
       .addItem('📨 ทดสอบส่งรายงานผู้ป่วยประจำวันเข้า LINE ทันที', 'manualSendDailyCensusToLineUi')
       .addSeparator()
+      .addItem('🔄 คำนวณยอดเจ้าหน้าที่ภาระงานเดิมทั้งหมดใหม่', 'recalculateAllWorkloadsUi')
       .addItem('📋 ตรวจสอบ/สร้างหัวตารางทั้ง 6 ชีท', 'setupOpdDatabase')
       .addToUi();
   } catch (e) {
@@ -343,6 +344,9 @@ function doPost(e) {
     if (action === 'appendBundle') {
       return jsonResponse_(appendBundleFromApi_(payload || {}));
     }
+    if (action === 'recalculateWorkloads') {
+      return jsonResponse_(recalculateWorkloadsFromApi_(payload || {}));
+    }
     if (action === 'adjustWorkloadPatients') {
       return jsonResponse_(adjustWorkloadPatientsFromApi_(payload || {}));
     }
@@ -410,10 +414,12 @@ function doPost(e) {
       }
       if (action === 'syncStaff') {
         writeStaffRowsToSheet_(Array.isArray(payload) ? payload : (payload && payload.staff) || []);
+        recalculateWorkloadsForDatesGas_(null);
         return jsonResponse_(buildPublicReadAllPayload_());
       }
       if (action === 'syncSettings') {
         writeSettingsToSheet_((payload && payload.settings) || payload || {});
+        recalculateWorkloadsForDatesGas_(null);
         return jsonResponse_(buildPublicReadAllPayload_());
       }
       if (action === 'appendAudit') {
@@ -698,7 +704,7 @@ function getWorkloadTypeGroupGas_(recordType) {
   return 'STANDARD';
 }
 
-function appendWorkloadFromApi_(payload, includeReadAll) {
+function appendWorkloadFromApi_(payload, includeReadAll, skipRecalc) {
   var list = Array.isArray(payload) ? payload : [payload];
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.WORKLOAD, WORKLOAD_BASE_HEADERS);
   ensureWorkloadColumns_(sheet);
@@ -747,6 +753,7 @@ function appendWorkloadFromApi_(payload, includeReadAll) {
   var validInputCount = 0;
   var skippedDuplicates = 0;
   var duplicateSlots = [];
+  var appendedDatesMap = {};
 
   list.forEach(function(entry) {
     if (!entry || !entry.date || !entry.clinic) return;
@@ -808,6 +815,7 @@ function appendWorkloadFromApi_(payload, includeReadAll) {
       rowsToAppend.push(baseRow);
     }
     if (normDate && normClinic) {
+      appendedDatesMap[normDate] = true;
       existingSlots[slotKey] = {
         slotKey: slotKey,
         date: normDate,
@@ -827,11 +835,17 @@ function appendWorkloadFromApi_(payload, includeReadAll) {
     sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
     SpreadsheetApp.flush();
   }
+  var appendedDates = Object.keys(appendedDatesMap);
+  var recalcRes = (!skipRecalc && appendedDates.length > 0)
+    ? recalculateWorkloadsForDatesGas_(appendedDates)
+    : { updatedCount: 0, affectedDates: [] };
   var res = {
     success: true,
     appended: rowsToAppend.length,
     skippedDuplicates: skippedDuplicates,
-    duplicateSlots: duplicateSlots
+    duplicateSlots: duplicateSlots,
+    recalculatedCount: recalcRes.updatedCount,
+    recalculatedDates: recalcRes.affectedDates
   };
   if (includeReadAll) {
     var snap = buildPublicReadAllPayload_();
@@ -1010,13 +1024,14 @@ function deduplicateLeaveSheetRows_() {
   var removed = Math.max(0, objs.length - deduped.length);
   if (removed > 0) {
     writeLeaveRowsToSheet_(deduped);
+    recalculateWorkloadsForDatesGas_(null);
   }
   var res = buildPublicReadAllPayload_();
   res.removedDuplicates = removed;
   return res;
 }
 
-function appendLeaveFromApi_(payload, includeReadAll) {
+function appendLeaveFromApi_(payload, includeReadAll, skipRecalc) {
   var list = Array.isArray(payload) ? payload : [payload];
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.LEAVE, [
     'Start_Date', 'End_Date', 'Staff_Name', 'Position', 'Clinic', 'Leave_Type', 'Days', 'Note'
@@ -1055,6 +1070,7 @@ function appendLeaveFromApi_(payload, includeReadAll) {
   var validInputCount = 0;
   var skippedDuplicates = 0;
   var duplicateNames = [];
+  var appendedRanges = [];
 
   list.forEach(function(leave) {
     if (!leave || !leave.startDate || !leave.staffName) return;
@@ -1101,6 +1117,7 @@ function appendLeaveFromApi_(payload, includeReadAll) {
     } else {
       rowsToAppend.push(baseRow);
     }
+    appendedRanges.push({ startDate: range.start, endDate: range.end });
     existingItems.push(candidate);
   });
 
@@ -1111,11 +1128,16 @@ function appendLeaveFromApi_(payload, includeReadAll) {
     sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
     SpreadsheetApp.flush();
   }
+  var recalcRes = (!skipRecalc && appendedRanges.length > 0)
+    ? recalculateWorkloadsForDateRangesGas_(appendedRanges)
+    : { updatedCount: 0, affectedDates: [] };
   var res = {
     success: true,
     appended: rowsToAppend.length,
     skippedDuplicates: skippedDuplicates,
-    duplicateNames: duplicateNames
+    duplicateNames: duplicateNames,
+    recalculatedCount: recalcRes.updatedCount,
+    recalculatedDates: recalcRes.affectedDates
   };
   if (includeReadAll) {
     var snap = buildPublicReadAllPayload_();
@@ -1126,7 +1148,7 @@ function appendLeaveFromApi_(payload, includeReadAll) {
   return res;
 }
 
-function appendOTFromApi_(payload, includeReadAll) {
+function appendOTFromApi_(payload, includeReadAll, skipRecalc) {
   var list = Array.isArray(payload) ? payload : [payload];
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.OT, [
     'Date', 'Shift', 'Staff_Name', 'Position', 'Home_Clinic', 'Work_Clinic', 'Hours', 'Employee_Code'
@@ -1161,6 +1183,7 @@ function appendOTFromApi_(payload, includeReadAll) {
   var validInputCount = 0;
   var skippedDuplicates = 0;
   var duplicateNames = [];
+  var appendedOtDatesMap = {};
 
   list.forEach(function(ot) {
     if (!ot || !ot.date || !ot.staffName) return;
@@ -1168,9 +1191,10 @@ function appendOTFromApi_(payload, includeReadAll) {
     var rawOtId = String(ot.id || '').trim();
     var cleanOtName = normalizeStaffNameGas_(ot.staffName);
     var normOtDate = normalizeSheetDateGas_(ot.date);
+    var normOtShift = normGasKeyText_(ot.shift);
     var oKey = [
       normOtDate,
-      normGasKeyText_(ot.shift),
+      normOtShift,
       cleanOtName
     ].join('|');
     if ((rawOtId && existingIds[rawOtId]) || existingKeys[oKey]) {
@@ -1181,7 +1205,7 @@ function appendOTFromApi_(payload, includeReadAll) {
 
     var baseRow = [
       normOtDate || String(ot.date || ''),
-      normGasKeyText_(ot.shift) || String(ot.shift || ''),
+      normOtShift || String(ot.shift || ''),
       cleanOtName,
       String(ot.position || 'RN'),
       String(ot.homeClinic || ''),
@@ -1196,6 +1220,9 @@ function appendOTFromApi_(payload, includeReadAll) {
     } else {
       rowsToAppend.push(baseRow);
     }
+    if (normOtDate && isDaytimeOtShiftGas_(normOtShift)) {
+      appendedOtDatesMap[normOtDate] = true;
+    }
     existingKeys[oKey] = true;
   });
 
@@ -1206,11 +1233,17 @@ function appendOTFromApi_(payload, includeReadAll) {
     sheet.getRange(sheet.getLastRow() + 1, 1, rowsToAppend.length, rowsToAppend[0].length).setValues(rowsToAppend);
     SpreadsheetApp.flush();
   }
+  var appendedOtDates = Object.keys(appendedOtDatesMap);
+  var recalcRes = (!skipRecalc && appendedOtDates.length > 0)
+    ? recalculateWorkloadsForDatesGas_(appendedOtDates)
+    : { updatedCount: 0, affectedDates: [] };
   var res = {
     success: true,
     appended: rowsToAppend.length,
     skippedDuplicates: skippedDuplicates,
-    duplicateNames: duplicateNames
+    duplicateNames: duplicateNames,
+    recalculatedCount: recalcRes.updatedCount,
+    recalculatedDates: recalcRes.affectedDates
   };
   if (includeReadAll) {
     var snap = buildPublicReadAllPayload_();
@@ -1229,18 +1262,49 @@ function appendBundleFromApi_(payload) {
     return { success: false, error: 'ไม่มีข้อมูลสำหรับบันทึกแบบรวม' };
   }
 
-  var wRes = workloads.length > 0 ? appendWorkloadFromApi_(workloads, false) : { success: true, appended: 0, skippedDuplicates: 0, duplicateSlots: [] };
+  var wRes = workloads.length > 0 ? appendWorkloadFromApi_(workloads, false, true) : { success: true, appended: 0, skippedDuplicates: 0, duplicateSlots: [] };
   if (wRes && wRes.success === false) {
     return { success: false, stage: 'workloads', error: wRes.error || 'บันทึกภาระงานไม่สำเร็จ' };
   }
-  var lRes = leaves.length > 0 ? appendLeaveFromApi_(leaves, false) : { success: true, appended: 0, skippedDuplicates: 0, duplicateNames: [] };
+  var lRes = leaves.length > 0 ? appendLeaveFromApi_(leaves, false, true) : { success: true, appended: 0, skippedDuplicates: 0, duplicateNames: [] };
   if (lRes && lRes.success === false) {
     return { success: false, stage: 'leaves', error: lRes.error || 'บันทึกวันลาไม่สำเร็จ', workloadsResult: wRes };
   }
-  var oRes = ot.length > 0 ? appendOTFromApi_(ot, false) : { success: true, appended: 0, skippedDuplicates: 0, duplicateNames: [] };
+  var oRes = ot.length > 0 ? appendOTFromApi_(ot, false, true) : { success: true, appended: 0, skippedDuplicates: 0, duplicateNames: [] };
   if (oRes && oRes.success === false) {
     return { success: false, stage: 'ot', error: oRes.error || 'บันทึกเวร OT ไม่สำเร็จ', workloadsResult: wRes, leavesResult: lRes };
   }
+
+  var touchedDatesMap = {};
+  if (Number(wRes.appended || 0) > 0) {
+    workloads.forEach(function(w) {
+      var d = normalizeSheetDateGas_(w && w.date);
+      if (d) touchedDatesMap[d] = true;
+    });
+  }
+  if (Number(oRes.appended || 0) > 0) {
+    ot.forEach(function(o) {
+      var d = normalizeSheetDateGas_(o && o.date);
+      if (d && isDaytimeOtShiftGas_(normGasKeyText_(o && o.shift))) touchedDatesMap[d] = true;
+    });
+  }
+  if (Number(lRes.appended || 0) > 0) {
+    var leaveRanges = leaves.map(function(l) {
+      return {
+        startDate: normalizeSheetDateGas_(l && l.startDate),
+        endDate: normalizeSheetDateGas_((l && (l.endDate || l.startDate)))
+      };
+    }).filter(function(r) { return Boolean(r.startDate); });
+    if (leaveRanges.length > 0) {
+      collectWorkloadDatesForRangesGas_(leaveRanges).forEach(function(d) {
+        touchedDatesMap[d] = true;
+      });
+    }
+  }
+  var touchedDates = Object.keys(touchedDatesMap);
+  var recalcRes = touchedDates.length > 0
+    ? recalculateWorkloadsForDatesGas_(touchedDates)
+    : { updatedCount: 0, affectedDates: [] };
 
   var response = {
     success: true,
@@ -1253,7 +1317,9 @@ function appendBundleFromApi_(payload) {
     leavesDuplicates: lRes.duplicateNames || [],
     otAppended: Number(oRes.appended || 0),
     otSkippedDuplicates: Number(oRes.skippedDuplicates || 0),
-    otDuplicates: oRes.duplicateNames || []
+    otDuplicates: oRes.duplicateNames || [],
+    recalculatedCount: recalcRes.updatedCount,
+    recalculatedDates: recalcRes.affectedDates
   };
   if (payload.includeReadAll) {
     var snap = buildPublicReadAllPayload_();
@@ -1890,6 +1956,7 @@ function updateWorkloadRowFromApi_(payload) {
       var newRowValues = workloadObjToRowArray_(updated, hasId, updated.id || '');
       sheet.getRange(sheet.getLastRow() + 1, 1, 1, newRowValues.length).setValues([newRowValues]);
       SpreadsheetApp.flush();
+      recalculateWorkloadsForDatesGas_([normalizeSheetDateGas_(updated.date)]);
       if (auditEntry) {
         appendAuditRowsToSheet_([auditEntry]);
       }
@@ -1913,6 +1980,11 @@ function updateWorkloadRowFromApi_(payload) {
 
   // Enforce 1 record per (date, shift, clinic, recordType) slot: remove any accidental duplicate rows for this slot
   removeDuplicateSlotRowsExcept_(sheet, rowIdx, updated.date, updated.shift, updated.clinic, updated.recordType);
+
+  var recalcDates = [];
+  if (target && target.date) recalcDates.push(normalizeSheetDateGas_(target.date));
+  if (updated && updated.date) recalcDates.push(normalizeSheetDateGas_(updated.date));
+  recalculateWorkloadsForDatesGas_(recalcDates);
 
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -2167,10 +2239,31 @@ function updateLeaveRowFromApi_(payload) {
     return notFoundRes;
   }
 
+  var leaveRanges = [];
+  var offLeave = hasId ? 1 : 0;
+  var prevLeaveVals = sheet.getRange(rowIdx, 1, 1, offLeave + 2).getValues()[0];
+  var prevS = normalizeSheetDateGas_(prevLeaveVals[offLeave]);
+  var prevE = normalizeSheetDateGas_(prevLeaveVals[offLeave + 1] || prevLeaveVals[offLeave]) || prevS;
+  if (prevS) leaveRanges.push({ startDate: prevS, endDate: prevE });
+  if (target && target.startDate) {
+    leaveRanges.push({
+      startDate: normalizeSheetDateGas_(target.startDate),
+      endDate: normalizeSheetDateGas_(target.endDate || target.startDate)
+    });
+  }
+  if (updated && updated.startDate) {
+    leaveRanges.push({
+      startDate: normalizeSheetDateGas_(updated.startDate),
+      endDate: normalizeSheetDateGas_(updated.endDate || updated.startDate)
+    });
+  }
+
   var existingId = hasId ? String(sheet.getRange(rowIdx, 1).getValue() || '').trim() : '';
   var rowValues = hasId ? [String(existingId || updated.id || ('LV-' + Date.now()))].concat(baseRow) : baseRow;
   sheet.getRange(rowIdx, 1, 1, rowValues.length).setValues([rowValues]);
   SpreadsheetApp.flush();
+
+  recalculateWorkloadsForDateRangesGas_(leaveRanges);
 
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -2186,9 +2279,23 @@ function deleteLeaveRowFromApi_(payload) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.LEAVE, [
     'Start_Date', 'End_Date', 'Staff_Name', 'Position', 'Clinic', 'Leave_Type', 'Days', 'Note'
   ]);
+  var hasId = String(sheet.getRange(1, 1).getValue() || '').trim() === 'Leave_ID';
+  var offLeave = hasId ? 1 : 0;
   var rowIdx = findLeaveSheetRowIndex_(sheet, target);
+  var deletedRanges = [];
+  if (target && target.startDate) {
+    deletedRanges.push({
+      startDate: normalizeSheetDateGas_(target.startDate),
+      endDate: normalizeSheetDateGas_(target.endDate || target.startDate)
+    });
+  }
   if (rowIdx !== -1) {
+    var curLeaveVals = sheet.getRange(rowIdx, 1, 1, offLeave + 2).getValues()[0];
+    var curS = normalizeSheetDateGas_(curLeaveVals[offLeave]);
+    var curE = normalizeSheetDateGas_(curLeaveVals[offLeave + 1] || curLeaveVals[offLeave]) || curS;
+    if (curS) deletedRanges.push({ startDate: curS, endDate: curE });
     deleteSheetBodyRowAt_(sheet, rowIdx);
+    recalculateWorkloadsForDateRangesGas_(deletedRanges);
   }
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -2265,6 +2372,7 @@ function updateOtRowFromApi_(payload) {
   ]);
   ensureOtColumns_(sheet);
   var hasId = String(sheet.getRange(1, 1).getValue() || '').trim() === 'OT_ID';
+  var offOt = hasId ? 1 : 0;
   var rowIdx = findOtSheetRowIndex_(sheet, target || updated);
 
   var baseRow = [
@@ -2283,6 +2391,9 @@ function updateOtRowFromApi_(payload) {
       var newRowValues = hasId ? [String(updated.id || ('OT-' + Date.now()))].concat(baseRow) : baseRow;
       sheet.getRange(sheet.getLastRow() + 1, 1, 1, newRowValues.length).setValues([newRowValues]);
       SpreadsheetApp.flush();
+      if (updated.date && isDaytimeOtShiftGas_(normGasKeyText_(updated.shift))) {
+        recalculateWorkloadsForDatesGas_([normalizeSheetDateGas_(updated.date)]);
+      }
       if (auditEntry) {
         appendAuditRowsToSheet_([auditEntry]);
       }
@@ -2299,12 +2410,28 @@ function updateOtRowFromApi_(payload) {
     return notFoundRes;
   }
 
+  var affectedOtDates = [];
+  var prevOtVals = sheet.getRange(rowIdx, 1, 1, offOt + 2).getValues()[0];
+  var prevOtDate = normalizeSheetDateGas_(prevOtVals[offOt]);
+  var prevOtShift = normGasKeyText_(prevOtVals[offOt + 1]);
+  if (prevOtDate && isDaytimeOtShiftGas_(prevOtShift)) affectedOtDates.push(prevOtDate);
+  if (target && target.date && isDaytimeOtShiftGas_(normGasKeyText_(target.shift))) {
+    affectedOtDates.push(normalizeSheetDateGas_(target.date));
+  }
+  if (updated && updated.date && isDaytimeOtShiftGas_(normGasKeyText_(updated.shift))) {
+    affectedOtDates.push(normalizeSheetDateGas_(updated.date));
+  }
+
   var existingId = hasId ? String(sheet.getRange(rowIdx, 1).getValue() || '').trim() : '';
   var rowValues = hasId
     ? [String(existingId || updated.id || ('OT-' + Date.now()))].concat(baseRow)
     : baseRow;
   sheet.getRange(rowIdx, 1, 1, rowValues.length).setValues([rowValues]);
   SpreadsheetApp.flush();
+
+  if (affectedOtDates.length > 0) {
+    recalculateWorkloadsForDatesGas_(affectedOtDates);
+  }
 
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -2320,9 +2447,24 @@ function deleteOtRowFromApi_(payload) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.OT, [
     'Date', 'Shift', 'Staff_Name', 'Position', 'Home_Clinic', 'Work_Clinic', 'Hours', 'Employee_Code'
   ]);
+  var hasId = String(sheet.getRange(1, 1).getValue() || '').trim() === 'OT_ID';
+  var offOt = hasId ? 1 : 0;
   var rowIdx = findOtSheetRowIndex_(sheet, target);
+  var affectedOtDates = [];
+  if (target && target.date && isDaytimeOtShiftGas_(normGasKeyText_(target.shift))) {
+    affectedOtDates.push(normalizeSheetDateGas_(target.date));
+  }
   if (rowIdx !== -1) {
+    var curOtVals = sheet.getRange(rowIdx, 1, 1, offOt + 2).getValues()[0];
+    var curOtDate = normalizeSheetDateGas_(curOtVals[offOt]);
+    var curOtShift = normGasKeyText_(curOtVals[offOt + 1]);
+    if (curOtDate && isDaytimeOtShiftGas_(curOtShift)) {
+      affectedOtDates.push(curOtDate);
+    }
     deleteSheetBodyRowAt_(sheet, rowIdx);
+    if (affectedOtDates.length > 0) {
+      recalculateWorkloadsForDatesGas_(affectedOtDates);
+    }
   }
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -2442,6 +2584,7 @@ function addStaffFromApi_(payload) {
     var ids = resolveStaffCodeAndIdGas_(updated);
     propagateStaffIdentityToOtRows_(updated.name, updated.name, ids.employeeCode, payload.previousStaffId || updated.staffId);
   }
+  recalculateWorkloadsForDatesGas_(null);
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
   }
@@ -2473,6 +2616,7 @@ function updateStaffRowFromApi_(payload) {
         var insIds = resolveStaffCodeAndIdGas_(updated);
         propagateStaffIdentityToOtRows_((target && target.name) || updated.name, updated.name, insIds.employeeCode, payload.previousStaffId || (target && target.staffId));
       }
+      recalculateWorkloadsForDatesGas_(null);
       if (auditEntry) {
         appendAuditRowsToSheet_([auditEntry]);
       }
@@ -2501,6 +2645,7 @@ function updateStaffRowFromApi_(payload) {
       payload.previousStaffId || (target && target.staffId)
     );
   }
+  recalculateWorkloadsForDatesGas_(null);
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
   }
@@ -2518,6 +2663,7 @@ function deleteStaffRowFromApi_(payload) {
   var rowIdx = findStaffSheetRowIndex_(sheet, target, payload.previousStaffId);
   if (rowIdx !== -1) {
     deleteSheetBodyRowAt_(sheet, rowIdx);
+    recalculateWorkloadsForDatesGas_(null);
   }
   if (auditEntry) {
     appendAuditRowsToSheet_([auditEntry]);
@@ -2827,7 +2973,465 @@ function syncAdminAllFromApi_(payload) {
   if (Array.isArray(payload.auditLogs) && payload.auditLogs.length > 0) {
     appendAuditRowsToSheet_(payload.auditLogs);
   }
+  if (dirty.staff || dirty.workloads || dirty.leaves || dirty.ot || dirty.settings) {
+    recalculateWorkloadsForDatesGas_(null);
+  }
   return buildPublicReadAllPayload_();
+}
+
+/**
+ * ==============================================================================
+ * Authoritative In-Time Staffing Recalculation Engine (Google Sheets)
+ * Synchronizes Daily_Workload HN/RN/PN/NA/Clerk/Service_Worker with Staff_Master,
+ * Leave_Records (including Training), OT_Attendance (Cross-Cover / Daytime OT),
+ * and per-person Daily Wage off-duty tags. Preserves patient counts & metadata.
+ * ==============================================================================
+ */
+
+function isDaytimeOtShiftGas_(shift) {
+  var s = normGasKeyText_(shift);
+  return s === 'ในเวลา 08:00-16:00' || s === 'OT ในเวลาราชการ 08:00-16:00';
+}
+
+function readPremiumSubClinicsFromSettingsGas_() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(SHEET_NAMES.SETTINGS);
+  if (sheet && sheet.getLastRow() > 1) {
+    var vals = sheet.getRange(2, 1, sheet.getLastRow() - 1, 2).getValues();
+    for (var i = 0; i < vals.length; i++) {
+      if (String(vals[i][0] || '').trim() === 'Premium_Sub_Clinics') {
+        var raw = String(vals[i][1] || '').trim();
+        if (raw) {
+          var parsed = raw.split(',').map(function(x) { return String(x || '').trim(); }).filter(Boolean);
+          if (parsed.length > 0) return parsed;
+        }
+      }
+    }
+  }
+  return DEFAULT_PREMIUM_SUB_CLINICS.slice();
+}
+
+function normalizeUnitGas_(clinic, premiumSubClinics) {
+  var trimmed = String(clinic || '').trim();
+  if (!trimmed) return '';
+  var subs = Array.isArray(premiumSubClinics) && premiumSubClinics.length > 0 ? premiumSubClinics : DEFAULT_PREMIUM_SUB_CLINICS;
+  if (
+    trimmed === 'ศูนย์ปัญญาภิรมย์' ||
+    trimmed === 'คลินิกพิเศษ PREMIUM' ||
+    trimmed === 'คลินิกพิเศษ/ศูนย์ปัญญาภิรมย์' ||
+    trimmed === 'ศูนย์ปัญญาภิรมย์ (กำลังคนรวมทั้งศูนย์)' ||
+    trimmed === 'คลินิกพิเศษ/ศูนย์ปัญญาภิรมย์ (กำลังคนรวมทั้งศูนย์)' ||
+    trimmed.indexOf('ศูนย์ปัญญาภิรมย์') === 0 ||
+    /-Premium$/i.test(trimmed) ||
+    subs.indexOf(trimmed) !== -1
+  ) {
+    return 'ศูนย์ปัญญาภิรมย์';
+  }
+  return trimmed;
+}
+
+function getWorkloadRolePositionGas_(rawPos) {
+  var pos = String(rawPos || '').replace(/\s*\(Daily Wage\)\s*$/i, '').trim();
+  if (pos === 'Clerk (Referral)' || pos === 'PCA') return 'NA';
+  if (pos === 'HN' || pos === 'RN' || pos === 'PN' || pos === 'NA' || pos === 'Clerk' || pos === 'Service Worker') {
+    return pos;
+  }
+  return 'NA';
+}
+
+function parseOtWorkClinicGas_(raw) {
+  var trimmed = normGasKeyText_(raw);
+  if (!trimmed) return { clinic: '', period: '', isHalfDay: false };
+  var hoursVal = null;
+  var hourMatch = trimmed.match(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/);
+  if (hourMatch) {
+    hoursVal = Number(hourMatch[1]);
+    trimmed = trimmed.replace(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/, '').trim();
+  }
+  var period = '';
+  var pMatch = trimmed.match(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/);
+  if (pMatch) {
+    period = pMatch[1];
+    trimmed = trimmed.replace(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/, '').trim();
+  }
+  var isHalf = Boolean(period) || (hoursVal !== null && hoursVal > 0 && hoursVal <= 4);
+  return { clinic: trimmed, period: period, hours: hoursVal, isHalfDay: isHalf };
+}
+
+function parseOffDutyStaffGas_(rawNote) {
+  var text = String(rawNote || '');
+  var m = text.match(/\[\[OFF_STAFF_JSON:([\s\S]*?)\]\]/);
+  if (!m) return [];
+  try {
+    var arr = JSON.parse(m[1]);
+    if (!Array.isArray(arr)) return [];
+    return arr.map(function(item) {
+      if (!item || !item.name) return null;
+      var p = String(item.period || '').trim();
+      if (p !== 'ครึ่งวันเช้า' && p !== 'ครึ่งวันบ่าย') p = 'ทั้งวัน';
+      var amt = item.amount !== undefined ? Number(item.amount) : (p === 'ทั้งวัน' ? 1 : 0.5);
+      if (!(amt > 0)) amt = p === 'ทั้งวัน' ? 1 : 0.5;
+      return {
+        staffId: String(item.staffId || ''),
+        name: normalizeStaffNameGas_(item.name),
+        position: String(item.position || 'RN'),
+        period: p,
+        amount: amt === 0.5 ? 0.5 : 1,
+        reason: String(item.reason || '')
+      };
+    }).filter(Boolean);
+  } catch (e) {
+    return [];
+  }
+}
+
+function isStaffActiveOnDateGas_(staff, dateYmd) {
+  if (!staff) return false;
+  var normDate = normalizeSheetDateGas_(dateYmd) || String(dateYmd || '').trim();
+  var start = normalizeSheetDateGas_(staff.startDate) || '';
+  var end = normalizeSheetDateGas_(staff.endDate) || '';
+  if (start && normDate && start > normDate) return false;
+  if (staff.status === 'Active') {
+    if (end && normDate && end < normDate) return false;
+    return true;
+  }
+  if (staff.status === 'Resigned' || staff.status === 'Retired') {
+    if (end && normDate && normDate < end) return true;
+    return false;
+  }
+  return false;
+}
+
+function readCurrentStaffAsObjectsGas_() {
+  var sheetData = getSheetRowsNormalized_(SHEET_NAMES.STAFF, 8);
+  var out = [];
+  sheetData.rows.forEach(function(r, idx) {
+    var name = normalizeStaffNameGas_(r[1]);
+    if (!name) return;
+    var code = isValidEmployeeCodeGas_(r[7]) ? String(r[7]).trim() : '';
+    var staffId = String(r[0] || '').trim() || code || ('STF-GS-' + idx);
+    out.push({
+      id: 'stf-' + idx,
+      staffId: staffId,
+      name: name,
+      position: String(r[2] || 'RN').trim(),
+      homeClinic: String(r[3] || '').trim(),
+      status: String(r[4] || 'Active').trim() || 'Active',
+      startDate: normalizeSheetDateGas_(r[5]) || String(r[5] || '').trim(),
+      endDate: normalizeSheetDateGas_(r[6]) || String(r[6] || '').trim(),
+      employeeCode: code || (isValidEmployeeCodeGas_(staffId) ? staffId : '')
+    });
+  });
+  return out;
+}
+
+function readCurrentLeavesAsObjectsGas_() {
+  var sheetData = getSheetRowsNormalized_(SHEET_NAMES.LEAVE, 9);
+  var hasId = sheetData.headers[0] === 'Leave_ID';
+  var off = hasId ? 1 : 0;
+  var raw = [];
+  sheetData.rows.forEach(function(r, idx) {
+    var range = normalizeLeaveRangeGas_(r[off], r[off + 1] || r[off]);
+    var name = normalizeStaffNameGas_(r[off + 2]);
+    if (!range.start || !name) return;
+    raw.push({
+      id: hasId ? String(r[0] || ('LV-GS-' + idx)).trim() : ('LV-GS-' + idx),
+      startDate: range.start,
+      endDate: range.end,
+      staffName: name,
+      position: String(r[off + 3] || 'RN').trim(),
+      clinic: String(r[off + 4] || '').trim(),
+      leaveType: String(r[off + 5] || 'ลาป่วย').trim(),
+      days: Number(r[off + 6] || 1),
+      note: String(r[off + 7] || '').trim()
+    });
+  });
+  return deduplicateLeaveObjectsGas_(raw);
+}
+
+function collectWorkloadDatesForRangesGas_(ranges) {
+  if (!Array.isArray(ranges) || ranges.length === 0) return [];
+  var workloads = readCurrentWorkloadsAsObjectsGas_();
+  var datesMap = {};
+  workloads.forEach(function(w) {
+    var d = normalizeSheetDateGas_(w && w.date);
+    if (!d) return;
+    for (var i = 0; i < ranges.length; i++) {
+      var r = normalizeLeaveRangeGas_(ranges[i] && ranges[i].startDate, ranges[i] && (ranges[i].endDate || ranges[i].startDate));
+      if (r.start && d >= r.start && d <= r.end) {
+        datesMap[d] = true;
+        break;
+      }
+    }
+  });
+  return Object.keys(datesMap);
+}
+
+function computeExpectedInTimeStaffingGas_(params) {
+  var date = normalizeSheetDateGas_(params.date) || String(params.date || '').trim();
+  var targetUnit = normalizeUnitGas_(params.clinic, params.premiumSubClinics);
+  var staffList = params.staffList || [];
+  var leaves = params.leaves || [];
+  var otRecords = params.otRecords || [];
+  var offDutyStaff = params.offDutyStaff || [];
+  var premiumSubClinics = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS;
+
+  var staffUnitMap = {};
+  var staffPosMap = {};
+  staffList.forEach(function(s) {
+    var cleanName = normalizeStaffNameGas_(s && s.name);
+    if (!cleanName) return;
+    staffUnitMap[cleanName] = normalizeUnitGas_(s.homeClinic, premiumSubClinics);
+    staffPosMap[cleanName] = getWorkloadRolePositionGas_(s.position);
+  });
+
+  var baselineStaff = staffList.filter(function(s) {
+    return isStaffActiveOnDateGas_(s, date) &&
+      normalizeUnitGas_(s.homeClinic, premiumSubClinics) === targetUnit &&
+      getWorkloadRolePositionGas_(s.position) !== 'HN';
+  });
+
+  var activeOnDateNameSet = {};
+  baselineStaff.forEach(function(s) {
+    var n = normalizeStaffNameGas_(s.name);
+    if (n) activeOnDateNameSet[n] = true;
+  });
+
+  var savedLeaveAmtByName = {};
+  var savedTrainingAmtByName = {};
+  var absentTrackKeys = {};
+  var absents = [];
+  var incomings = [];
+  var incomingTrackKeys = {};
+
+  leaves.forEach(function(l) {
+    var name = normalizeStaffNameGas_(l && l.staffName);
+    if (!name) return;
+    var resolvedPos = staffPosMap[name] || getWorkloadRolePositionGas_(l.position);
+    var range = normalizeLeaveRangeGas_(l.startDate, l.endDate || l.startDate);
+    if (!range.start || date < range.start || date > range.end) return;
+    var unit = staffUnitMap[name] || normalizeUnitGas_(l.clinic, premiumSubClinics);
+    if (unit !== targetUnit) return;
+    if (staffList.length > 0 && staffPosMap[name] && !activeOnDateNameSet[name]) return;
+
+    var isSingleDayHalf = range.start === range.end && Number(l.days) === 0.5;
+    var amt = isSingleDayHalf ? 0.5 : 1;
+    var pLabel = isSingleDayHalf ? parseLeavePeriodGas_(l.note) : '';
+
+    if (isTrainingLeaveGas_(l.leaveType)) {
+      var tKey = 'TRN|' + name + '|' + (pLabel || 'FULL');
+      if (absentTrackKeys[tKey]) return;
+      absentTrackKeys[tKey] = true;
+      savedTrainingAmtByName[name] = Math.min(1, (savedTrainingAmtByName[name] || 0) + amt);
+      absents.push({ name: name, pos: resolvedPos, amount: amt });
+    } else {
+      var lKey = 'LV|' + name + '|' + (pLabel || 'FULL');
+      if (absentTrackKeys[lKey]) return;
+      absentTrackKeys[lKey] = true;
+      savedLeaveAmtByName[name] = Math.min(1, (savedLeaveAmtByName[name] || 0) + amt);
+      absents.push({ name: name, pos: resolvedPos, amount: amt });
+    }
+  });
+
+  otRecords.forEach(function(o) {
+    var oDate = normalizeSheetDateGas_(o && o.date);
+    if (oDate !== date) return;
+    var oShift = normGasKeyText_(o.shift);
+    if (!isDaytimeOtShiftGas_(oShift)) return;
+    var name = normalizeStaffNameGas_(o.staffName);
+    if (!name) return;
+    var resolvedPos = staffPosMap[name] || getWorkloadRolePositionGas_(o.position);
+    var parsedWork = parseOtWorkClinicGas_(o.workClinic);
+    var wUnit = normalizeUnitGas_(parsedWork.clinic, premiumSubClinics);
+    var rawHome = normGasKeyText_(o.homeClinic);
+    var hUnit = normalizeUnitGas_(rawHome, premiumSubClinics) || (staffUnitMap[name] || '');
+    var isExternal = Boolean(o.isExternal) ||
+      /^ภายนอก/i.test(rawHome) ||
+      rawHome.toLowerCase().indexOf('external') !== -1 ||
+      (!staffUnitMap[name] && /ภายนอก|external/i.test(rawHome));
+    var amt = parsedWork.isHalfDay ? 0.5 : 1;
+
+    if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
+      if (staffList.length > 0 && staffPosMap[name] && !activeOnDateNameSet[name]) return;
+      var outKey = 'OUT|' + name + '|' + wUnit + '|' + (parsedWork.period || 'FULL');
+      if (absentTrackKeys[outKey]) return;
+      absentTrackKeys[outKey] = true;
+      absents.push({ name: name, pos: resolvedPos, amount: amt });
+    } else if (
+      wUnit === targetUnit &&
+      (hUnit !== targetUnit || isExternal || oShift === 'OT ในเวลาราชการ 08:00-16:00')
+    ) {
+      var inKey = 'IN|' + name + '|' + oShift + '|' + (parsedWork.period || 'FULL');
+      if (incomingTrackKeys[inKey]) return;
+      incomingTrackKeys[inKey] = true;
+      incomings.push({ name: name, pos: resolvedPos, amount: amt });
+    }
+  });
+
+  offDutyStaff.forEach(function(entry) {
+    var name = normalizeStaffNameGas_(entry && entry.name);
+    if (!name) return;
+    if (staffList.length > 0 && staffPosMap[name] && !activeOnDateNameSet[name]) return;
+    var resolvedPos = staffPosMap[name] || getWorkloadRolePositionGas_(entry.position);
+    var amt = Number(entry.amount) === 0.5 || String(entry.period || '').indexOf('ครึ่งวัน') !== -1 ? 0.5 : 1;
+    var oKey = 'OFF_DUTY|' + name + '|' + (entry.period || 'FULL');
+    if (absentTrackKeys[oKey]) return;
+    absentTrackKeys[oKey] = true;
+    absents.push({ name: name, pos: resolvedPos, amount: amt });
+  });
+
+  var buckets = ['RN', 'PN', 'NA', 'Clerk', 'Service Worker'];
+  var expected = { RN: 0, PN: 0, NA: 0, Clerk: 0, 'Service Worker': 0 };
+  buckets.forEach(function(pos) {
+    var full = baselineStaff.filter(function(s) { return getWorkloadRolePositionGas_(s.position) === pos; }).length;
+    var absentSum = absents.filter(function(a) { return a.pos === pos; }).reduce(function(acc, a) { return acc + a.amount; }, 0);
+    var incomingSum = incomings.filter(function(i) { return i.pos === pos; }).reduce(function(acc, i) { return acc + i.amount; }, 0);
+    expected[pos] = Math.max(0, Number((full - absentSum + incomingSum).toFixed(1)));
+  });
+
+  return {
+    hasManagedBaseline: baselineStaff.length > 0 || incomings.length > 0,
+    hn: 0,
+    rn: expected.RN,
+    pn: expected.PN,
+    na: expected.NA,
+    clerk: expected.Clerk,
+    serviceWorker: expected['Service Worker']
+  };
+}
+
+function recalculateWorkloadsForDateRangesGas_(ranges) {
+  var dates = collectWorkloadDatesForRangesGas_(ranges);
+  if (!dates || dates.length === 0) {
+    return { updatedCount: 0, affectedDates: [] };
+  }
+  return recalculateWorkloadsForDatesGas_(dates);
+}
+
+function recalculateWorkloadsForDatesGas_(targetDatesOrNull) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName(SHEET_NAMES.WORKLOAD);
+  if (!sheet || sheet.getLastRow() <= 1) {
+    return { updatedCount: 0, affectedDates: [] };
+  }
+  ensureWorkloadColumns_(sheet);
+
+  var lastRow = sheet.getLastRow();
+  var lastCol = Math.max(19, sheet.getLastColumn());
+  var allValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  var firstHeader = String(allValues[0][0] || '').trim();
+  var hasId = (firstHeader === 'Record_ID');
+  var off = hasId ? 1 : 0;
+
+  var filterDateMap = null;
+  if (Array.isArray(targetDatesOrNull)) {
+    filterDateMap = {};
+    targetDatesOrNull.forEach(function(d) {
+      var nd = normalizeSheetDateGas_(d);
+      if (nd) filterDateMap[nd] = true;
+    });
+    if (Object.keys(filterDateMap).length === 0) {
+      return { updatedCount: 0, affectedDates: [] };
+    }
+  }
+
+  var staffList = readCurrentStaffAsObjectsGas_();
+  var leaves = readCurrentLeavesAsObjectsGas_();
+  var otRecords = readCurrentOtAsObjectsGas_();
+  var premiumSubClinics = readPremiumSubClinicsFromSettingsGas_();
+
+  var updatedCount = 0;
+  var affectedDateMap = {};
+
+  for (var i = 1; i < allValues.length; i++) {
+    var norm = allValues[i].map(formatCellValue_);
+    var wDate = normalizeSheetDateGas_(norm[off]);
+    var wShift = normGasKeyText_(norm[off + 1]);
+    var wClinic = normGasKeyText_(norm[off + 2]);
+    if (!wDate || !wClinic) continue;
+    if (filterDateMap && !filterDateMap[wDate]) continue;
+    if (wShift !== 'ในเวลา 08:00-16:00') continue;
+
+    var recType = String(norm[off + 17] || 'STANDARD').trim() || 'STANDARD';
+    if (recType === 'PREMIUM_SUB') continue;
+    var noteStr = String(norm[off + 13] || '').trim();
+    if (noteStr.indexOf('[[OFF_DUTY_JSON:') !== -1) continue;
+
+    var offDutyStaff = parseOffDutyStaffGas_(noteStr);
+    var expected = computeExpectedInTimeStaffingGas_({
+      date: wDate,
+      clinic: wClinic,
+      staffList: staffList,
+      leaves: leaves,
+      otRecords: otRecords,
+      offDutyStaff: offDutyStaff,
+      premiumSubClinics: premiumSubClinics
+    });
+
+    if (!expected.hasManagedBaseline) continue;
+
+    var curHn = Number(norm[off + 7] || 0);
+    var curRn = Number(norm[off + 8] || 0);
+    var curPn = Number(norm[off + 9] || 0);
+    var curNa = Number(norm[off + 10] || 0);
+    var curClerk = Number(norm[off + 11] || 0);
+    var curSw = Number(norm[off + 12] || 0);
+
+    var changed =
+      Math.abs(curHn - expected.hn) > 0.001 ||
+      Math.abs(curRn - expected.rn) > 0.001 ||
+      Math.abs(curPn - expected.pn) > 0.001 ||
+      Math.abs(curNa - expected.na) > 0.001 ||
+      Math.abs(curClerk - expected.clerk) > 0.001 ||
+      Math.abs(curSw - expected.serviceWorker) > 0.001;
+
+    if (changed) {
+      sheet.getRange(i + 1, off + 8, 1, 6).setValues([[
+        expected.hn,
+        expected.rn,
+        expected.pn,
+        expected.na,
+        expected.clerk,
+        expected.serviceWorker
+      ]]);
+      updatedCount += 1;
+      affectedDateMap[wDate] = true;
+    }
+  }
+
+  if (updatedCount > 0) {
+    SpreadsheetApp.flush();
+  }
+  return {
+    updatedCount: updatedCount,
+    affectedDates: Object.keys(affectedDateMap).sort()
+  };
+}
+
+function recalculateWorkloadsFromApi_(payload) {
+  var targetDates = (payload && Array.isArray(payload.dates) && payload.dates.length > 0)
+    ? payload.dates
+    : null;
+  var recalcRes = recalculateWorkloadsForDatesGas_(targetDates);
+  var res = buildPublicReadAllPayload_();
+  res.targeted = true;
+  res.recalculatedCount = recalcRes.updatedCount;
+  res.recalculatedDates = recalcRes.affectedDates;
+  return res;
+}
+
+function recalculateAllWorkloadsUi() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    var result = recalculateWorkloadsForDatesGas_(null);
+    var msg = result.updatedCount > 0
+      ? ('ปรับปรุงยอดเจ้าหน้าที่ในภาระงานเดิมเรียบร้อย ' + result.updatedCount + ' รายการ (' + result.affectedDates.length + ' วัน)')
+      : 'ยอดเจ้าหน้าที่ในภาระงานทั้งหมดตรงกับข้อมูลการลา/อบรม/OT และทะเบียนบุคลากรล่าสุดแล้ว';
+    SpreadsheetApp.getUi().alert(msg);
+  } finally {
+    try { lock.releaseLock(); } catch (e) {}
+  }
 }
 
 /**

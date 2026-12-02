@@ -5701,6 +5701,129 @@ export const pushTargetedSettingsKeysViaAppsScript = async (params: {
   }
 };
 
+/**
+ * Triggers automatic staffing recalculation for Daily_Workload rows in Google Sheets
+ * (all dates or specific YYYY-MM-DD dates) via Apps Script Web App URL.
+ */
+export const recalculateWorkloadsViaAppsScript = async (params: {
+  gasUrl: string;
+  dates?: string[];
+  db: AppDatabase;
+}): Promise<{
+  ok: boolean;
+  unsupportedAction?: boolean;
+  recalculatedCount: number;
+  recalculatedDates: string[];
+  syncedDb?: AppDatabase;
+  error?: string;
+}> => {
+  const { gasUrl, dates, db } = params;
+  const cleanGasUrl = (gasUrl || '').trim();
+  if (!cleanGasUrl) {
+    return {
+      ok: false,
+      recalculatedCount: 0,
+      recalculatedDates: [],
+      error: 'ไม่มี Web App URL (/exec)',
+    };
+  }
+
+  try {
+    const cleanDates = Array.isArray(dates)
+      ? Array.from(
+          new Set(
+            dates
+              .map((d) => normalizeWorkloadDateStr(d))
+              .filter(Boolean)
+          )
+        )
+      : [];
+
+    const gasRes = await requestGasEndpoint(cleanGasUrl, {
+      method: 'POST',
+      body: {
+        action: 'recalculateWorkloads',
+        payload: cleanDates.length > 0 ? { dates: cleanDates } : {},
+      },
+    });
+
+    if (!gasRes.ok && !gasRes.data) {
+      return {
+        ok: false,
+        recalculatedCount: 0,
+        recalculatedDates: [],
+        error: String(gasRes.error || `HTTP ${gasRes.httpStatus}`),
+      };
+    }
+
+    const data = gasRes.data;
+    if (data && data.targeted === true && data.success !== false) {
+      const merged = mergeRemoteDataRows(
+        {
+          staffRows: Array.isArray(data.staffRows) ? data.staffRows : [],
+          workloadRows: Array.isArray(data.workloadRows) ? data.workloadRows : [],
+          leaveRows: Array.isArray(data.leaveRows) ? data.leaveRows : [],
+          otRows: Array.isArray(data.otRows) ? data.otRows : [],
+          settingsRows: Array.isArray(data.settingsRows) ? data.settingsRows : [],
+          auditRows: Array.isArray(data.auditRows) ? data.auditRows : [],
+        },
+        db
+      );
+      const resolvedSheetId =
+        merged.settings.spreadsheetId || String(data.spreadsheetId || '').trim();
+      return {
+        ok: true,
+        recalculatedCount: Number(data.recalculatedCount || 0),
+        recalculatedDates: Array.isArray(data.recalculatedDates)
+          ? data.recalculatedDates
+          : [],
+        syncedDb: {
+          ...merged,
+          settings: {
+            ...merged.settings,
+            spreadsheetId: resolvedSheetId || undefined,
+            spreadsheetUrl:
+              merged.settings.spreadsheetUrl ||
+              (resolvedSheetId
+                ? `https://docs.google.com/spreadsheets/d/${resolvedSheetId}/edit`
+                : undefined),
+            gasUrl: merged.settings.gasUrl || String(data.gasUrl || cleanGasUrl).trim(),
+          },
+        },
+      };
+    }
+
+    const errText = String(data?.error || '');
+    const unsupportedAction =
+      Boolean(data && data.success === false) &&
+      (errText.includes('สงวนสิทธิ์') || errText.includes('Unknown action'));
+    if (unsupportedAction) {
+      return {
+        ok: false,
+        unsupportedAction: true,
+        recalculatedCount: 0,
+        recalculatedDates: [],
+        error:
+          'Apps Script เวอร์ชันที่ใช้งานยังไม่รองรับการคำนวณยอดเจ้าหน้าที่อัตโนมัติ (กรุณาอัปเดต Code.gs และ Deploy New version)',
+      };
+    }
+
+    return {
+      ok: false,
+      recalculatedCount: 0,
+      recalculatedDates: [],
+      error: errText || 'Apps Script ปฏิเสธการคำนวณยอดเจ้าหน้าที่ใหม่',
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      recalculatedCount: 0,
+      recalculatedDates: [],
+      error: String(err?.message || err || 'Network error'),
+    };
+  }
+};
+
 async function getOAuthSheetNumericId(
   accessToken: string,
   spreadsheetId: string,
@@ -6247,6 +6370,118 @@ export const pushTargetedSettingsKeysViaOAuth = async (params: {
     return { ok: true };
   } catch (err: any) {
     return { ok: false, error: String(err?.message || err || 'OAuth settings error') };
+  }
+};
+
+/**
+ * Targeted batch update of ONLY the 6 staffing columns (HN, RN, PN, NA, Clerk, Service_Worker)
+ * for existing Daily_Workload rows via OAuth, preserving patient counts and metadata.
+ */
+export const updateSpecificWorkloadsViaOAuth = async (params: {
+  accessToken: string;
+  spreadsheetId: string;
+  workloads: DailyWorkload[];
+}): Promise<{ ok: boolean; updatedCount: number; error?: string }> => {
+  const { accessToken, spreadsheetId, workloads } = params;
+  if (!workloads || workloads.length === 0) {
+    return { ok: true, updatedCount: 0 };
+  }
+  try {
+    await ensureSpreadsheetTabs(accessToken, spreadsheetId);
+    const readRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent('Daily_Workload!A1:S')}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (!readRes.ok) {
+      throw parseSheetsApiError(await readRes.text(), 'อ่านข้อมูล Daily_Workload ไม่สำเร็จ');
+    }
+    const readJson = await readRes.json();
+    const values: any[][] = Array.isArray(readJson.values) ? readJson.values : [];
+    const hasId = String(values[0]?.[0] || '').trim() === 'Record_ID';
+    const offset = hasId ? 1 : 0;
+
+    const rowById = new Map<string, number>();
+    const rowBySlot = new Map<string, number>();
+    values.forEach((r, idx) => {
+      if (idx === 0) return;
+      const rowNum = idx + 1;
+      if (hasId) {
+        const rid = String(r[0] || '').trim();
+        if (rid && !rowById.has(rid)) rowById.set(rid, rowNum);
+      }
+      const sliced = hasId ? r.slice(1, 19) : r.slice(0, 18);
+      const parsed = parseRemoteWorkloadsOnly([sliced])[0];
+      if (parsed) {
+        const slot = getWorkloadSlotKey(parsed);
+        if (slot && !rowBySlot.has(slot)) rowBySlot.set(slot, rowNum);
+      }
+    });
+
+    const startCol = hasId ? 'I' : 'H';
+    const endCol = hasId ? 'N' : 'M';
+    const batchData: Array<{ range: string; values: number[][] }> = [];
+    const seenRows = new Set<number>();
+
+    workloads.forEach((w) => {
+      const rowNum =
+        (hasId && w.id ? rowById.get(w.id) : undefined) ??
+        rowBySlot.get(getWorkloadSlotKey(w));
+      if (!rowNum || seenRows.has(rowNum)) return;
+      const rawRow = values[rowNum - 1] || [];
+      const nextStaffing = [
+        Number(w.hn || 0),
+        Number(w.rn || 0),
+        Number(w.pn || 0),
+        Number(w.na ?? w.pca ?? 0),
+        Number(w.clerk || 0),
+        Number(w.serviceWorker || 0),
+      ];
+      const existingStaffing = [
+        Number(rawRow[offset + 7] || 0),
+        Number(rawRow[offset + 8] || 0),
+        Number(rawRow[offset + 9] || 0),
+        Number(rawRow[offset + 10] || 0),
+        Number(rawRow[offset + 11] || 0),
+        Number(rawRow[offset + 12] || 0),
+      ];
+      const differs = nextStaffing.some(
+        (val, i) => Math.abs(val - existingStaffing[i]) > 0.001
+      );
+      if (!differs) return;
+      seenRows.add(rowNum);
+      batchData.push({
+        range: `Daily_Workload!${startCol}${rowNum}:${endCol}${rowNum}`,
+        values: [nextStaffing],
+      });
+    });
+
+    if (batchData.length > 0) {
+      const batchRes = await fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            valueInputOption: 'USER_ENTERED',
+            data: batchData,
+          }),
+        }
+      );
+      if (!batchRes.ok) {
+        throw parseSheetsApiError(await batchRes.text(), 'อัปเดตยอดเจ้าหน้าที่ใน Daily_Workload ไม่สำเร็จ');
+      }
+    }
+
+    return { ok: true, updatedCount: batchData.length };
+  } catch (err: any) {
+    return {
+      ok: false,
+      updatedCount: 0,
+      error: String(err?.message || err || 'OAuth workload staffing update error'),
+    };
   }
 };
 

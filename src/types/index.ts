@@ -1504,5 +1504,405 @@ export function hasValidLeaveReason(leaveType?: string | null, note?: string | n
   return extractCleanLeaveReason(note).length > 0;
 }
 
+export function normalizeWorkloadUnitName(
+  clinic?: string | null,
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): string {
+  const trimmed = String(clinic || '').trim();
+  if (!trimmed) return '';
+  if (
+    isPremiumGroupName(trimmed) ||
+    isPremiumPoolClinicName(trimmed) ||
+    /-Premium$/i.test(trimmed) ||
+    premiumSubClinics.includes(trimmed)
+  ) {
+    return PREMIUM_CLINIC_GROUP;
+  }
+  return trimmed;
+}
+
+export function isStaffActiveOnDate(
+  staff: Pick<StaffMember, 'status' | 'startDate' | 'endDate'>,
+  dateYmd: string
+): boolean {
+  const normDate = normalizeWorkloadDateStr(dateYmd) || String(dateYmd || '').trim();
+  if (!normDate) return staff.status === 'Active';
+  const start = staff.startDate ? normalizeWorkloadDateStr(staff.startDate) : '';
+  const end = staff.endDate ? normalizeWorkloadDateStr(staff.endDate) : '';
+  if (start && normDate < start) return false;
+  if (staff.status !== 'Active') {
+    // Allow historical dates strictly before the recorded resignation/retirement endDate
+    if (!end || normDate >= end) return false;
+    return true;
+  }
+  if (end && normDate > end) return false;
+  return true;
+}
+
+export function collectAffectedDatesForLeaveRanges(
+  workloads: ReadonlyArray<Pick<DailyWorkload, 'date'>>,
+  ranges: ReadonlyArray<{ startDate?: string | null; endDate?: string | null }>
+): string[] {
+  const normRanges = ranges
+    .map((r) => normalizeLeaveRange(r.startDate, r.endDate))
+    .filter((r) => Boolean(r.start));
+  if (normRanges.length === 0) return [];
+
+  const matched = new Set<string>();
+  for (const w of workloads) {
+    const wd = normalizeWorkloadDateStr(w.date);
+    if (!wd || matched.has(wd)) continue;
+    for (const r of normRanges) {
+      if (wd >= r.start && wd <= r.end) {
+        matched.add(wd);
+        break;
+      }
+    }
+  }
+  return Array.from(matched);
+}
+
+export interface ExpectedInTimeStaffingResult {
+  hasManagedBaseline: boolean;
+  baselineCount: number;
+  incomingCount: number;
+  hn: number;
+  rn: number;
+  pn: number;
+  na: number;
+  clerk: number;
+  serviceWorker: number;
+}
+
+type TrackedBucketPos = 'RN' | 'PN' | 'NA' | 'Clerk' | 'Service Worker';
+
+function createEmptyBucketCounts(): Record<TrackedBucketPos, number> {
+  return { RN: 0, PN: 0, NA: 0, Clerk: 0, 'Service Worker': 0 };
+}
+
+function toTrackedBucketPos(pos?: string | null): TrackedBucketPos | null {
+  const role = getWorkloadRolePosition(pos ?? undefined);
+  if (
+    role === 'RN' ||
+    role === 'PN' ||
+    role === 'NA' ||
+    role === 'Clerk' ||
+    role === 'Service Worker'
+  ) {
+    return role;
+  }
+  return null;
+}
+
+function computeExpectedInTimeStaffingInternal(params: {
+  normDate: string;
+  targetUnit: string;
+  staffList: ReadonlyArray<StaffMember>;
+  staffUnitMap: Map<string, string>;
+  staffPosMap: Map<string, StaffPosition>;
+  uniqueLeaves: ReadonlyArray<LeaveRecord>;
+  dayOtRecords: ReadonlyArray<OTAttendance>;
+  offDutyStaff: ReadonlyArray<OffDutyStaffEntry>;
+  premiumSubClinics: readonly string[];
+}): ExpectedInTimeStaffingResult {
+  const {
+    normDate,
+    targetUnit,
+    staffList,
+    staffUnitMap,
+    staffPosMap,
+    uniqueLeaves,
+    dayOtRecords,
+    offDutyStaff,
+    premiumSubClinics,
+  } = params;
+
+  const fullCounts = createEmptyBucketCounts();
+  const absentCounts = createEmptyBucketCounts();
+  const incomingCounts = createEmptyBucketCounts();
+  const activeOnDateNameSet = new Set<string>();
+  let baselineCount = 0;
+
+  for (const s of staffList) {
+    if (!s.name) continue;
+    if (!isStaffActiveOnDate(s, normDate)) continue;
+    if (normalizeWorkloadUnitName(s.homeClinic, premiumSubClinics) !== targetUnit) continue;
+    const role = getWorkloadRolePosition(s.position);
+    if (role === 'HN') continue;
+    const bucket = toTrackedBucketPos(role);
+    if (!bucket) continue;
+    baselineCount += 1;
+    fullCounts[bucket] += 1;
+    const cleanName = normalizeStaffNameKey(s.name);
+    if (cleanName) activeOnDateNameSet.add(cleanName);
+  }
+
+  const absentTrackKeys = new Set<string>();
+  const incomingTrackKeys = new Set<string>();
+  let incomingCount = 0;
+
+  // 1. Leaves & Trainings overlapping normDate for this unit
+  for (const l of uniqueLeaves) {
+    const name = normalizeStaffNameKey(l.staffName);
+    if (!name) continue;
+    const { start: sDate, end: eDate } = normalizeLeaveRange(l.startDate, l.endDate);
+    if (!sDate || normDate < sDate || normDate > eDate) continue;
+    const unit =
+      staffUnitMap.get(name) ||
+      normalizeWorkloadUnitName(l.clinic, premiumSubClinics);
+    if (unit !== targetUnit) continue;
+    if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) continue;
+
+    const resolvedRole = staffPosMap.get(name) || getWorkloadRolePosition(l.position);
+    const bucket = toTrackedBucketPos(resolvedRole);
+    if (!bucket) continue;
+
+    const isSingleDayHalf = sDate === eDate && Number(l.days) === 0.5;
+    const amt = isSingleDayHalf ? 0.5 : 1;
+    const pLabel = isSingleDayHalf ? parseLeavePeriodFromNote(l.note) : '';
+    const tKey = `${isTrainingLeaveType(l.leaveType) ? 'TRN' : 'LV'}|${name}|${pLabel || 'FULL'}`;
+    if (absentTrackKeys.has(tKey)) continue;
+    absentTrackKeys.add(tKey);
+    absentCounts[bucket] += amt;
+  }
+
+  // 2. Per-person Daily Wage Off-Duty stored inside this DailyWorkload
+  for (const entry of offDutyStaff) {
+    const name = normalizeStaffNameKey(entry?.staffName);
+    if (!name) continue;
+    if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) continue;
+    const resolvedRole = staffPosMap.get(name) || getWorkloadRolePosition(entry.position);
+    const bucket = toTrackedBucketPos(resolvedRole);
+    if (!bucket) continue;
+    const amt = entry.amount === 0.5 ? 0.5 : 1;
+    const pLabel = amt === 0.5 ? (entry.periodLabel || 'ครึ่งวันเช้า') : '';
+    const tKey = `OFFS|${name}|${pLabel || 'FULL'}`;
+    if (absentTrackKeys.has(tKey)) continue;
+    absentTrackKeys.add(tKey);
+    absentCounts[bucket] += amt;
+  }
+
+  // 3. Daytime Cross-Cover & OT in work hours on normDate
+  for (const o of dayOtRecords) {
+    const cleanOtName = normalizeStaffNameKey(o.staffName);
+    if (!cleanOtName) continue;
+    const shiftNorm = normalizeWorkloadShiftStr(o.shift);
+    if (shiftNorm !== 'ในเวลา 08:00-16:00' && shiftNorm !== 'OT ในเวลาราชการ 08:00-16:00') {
+      continue;
+    }
+    const resolvedRole = staffPosMap.get(cleanOtName) || getWorkloadRolePosition(o.position);
+    const bucket = toTrackedBucketPos(resolvedRole);
+    if (!bucket) continue;
+
+    const parsedWork = parseOtWorkClinic(o.workClinic);
+    const hUnit = normalizeWorkloadUnitName(
+      o.homeClinic || staffUnitMap.get(cleanOtName) || '',
+      premiumSubClinics
+    );
+    const wUnit = normalizeWorkloadUnitName(parsedWork.clinic, premiumSubClinics);
+    const amt = parsedWork.amount === 0.5 ? 0.5 : 1;
+
+    if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
+      if (!(staffList.length > 0 && staffPosMap.has(cleanOtName) && !activeOnDateNameSet.has(cleanOtName))) {
+        const outKey = `OUT|${cleanOtName}|${wUnit}|${parsedWork.periodLabel || 'FULL'}`;
+        if (!absentTrackKeys.has(outKey)) {
+          absentTrackKeys.add(outKey);
+          absentCounts[bucket] += amt;
+        }
+      }
+    }
+
+    if (
+      wUnit === targetUnit &&
+      (hUnit !== targetUnit ||
+        Boolean(o.isExternal) ||
+        shiftNorm === 'OT ในเวลาราชการ 08:00-16:00')
+    ) {
+      const inKey = `IN|${cleanOtName}|${parsedWork.periodLabel || 'FULL'}`;
+      if (!incomingTrackKeys.has(inKey)) {
+        incomingTrackKeys.add(inKey);
+        incomingCounts[bucket] += amt;
+        incomingCount += 1;
+      }
+    }
+  }
+
+  const calcExpected = (bucket: TrackedBucketPos): number =>
+    Math.max(0, Number((fullCounts[bucket] - absentCounts[bucket] + incomingCounts[bucket]).toFixed(1)));
+
+  return {
+    hasManagedBaseline: baselineCount > 0 || incomingCount > 0,
+    baselineCount,
+    incomingCount,
+    hn: 0,
+    rn: calcExpected('RN'),
+    pn: calcExpected('PN'),
+    na: calcExpected('NA'),
+    clerk: calcExpected('Clerk'),
+    serviceWorker: calcExpected('Service Worker'),
+  };
+}
+
+export function computeExpectedInTimeStaffing(params: {
+  date: string;
+  clinic: string;
+  staffList: ReadonlyArray<StaffMember>;
+  leaves: ReadonlyArray<LeaveRecord>;
+  otRecords: ReadonlyArray<OTAttendance>;
+  offDutyStaff?: ReadonlyArray<OffDutyStaffEntry>;
+  premiumSubClinics?: readonly string[];
+}): ExpectedInTimeStaffingResult {
+  const premiumSubClinics = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS;
+  const normDate = normalizeWorkloadDateStr(params.date) || String(params.date || '').trim();
+  const targetUnit = normalizeWorkloadUnitName(params.clinic, premiumSubClinics);
+  const staffUnitMap = new Map<string, string>();
+  const staffPosMap = new Map<string, StaffPosition>();
+  for (const s of params.staffList) {
+    if (!s.name) continue;
+    const cleanName = normalizeStaffNameKey(s.name);
+    if (!cleanName) continue;
+    staffUnitMap.set(cleanName, normalizeWorkloadUnitName(s.homeClinic, premiumSubClinics));
+    staffPosMap.set(cleanName, getWorkloadRolePosition(s.position));
+  }
+  const uniqueLeaves = deduplicateLeaves([...params.leaves]);
+  const dayOtRecords = params.otRecords.filter(
+    (o) => normalizeWorkloadDateStr(o.date) === normDate
+  );
+
+  return computeExpectedInTimeStaffingInternal({
+    normDate,
+    targetUnit,
+    staffList: params.staffList,
+    staffUnitMap,
+    staffPosMap,
+    uniqueLeaves,
+    dayOtRecords,
+    offDutyStaff: params.offDutyStaff || [],
+    premiumSubClinics,
+  });
+}
+
+export function recalculateWorkloadsForRoster(params: {
+  workloads: ReadonlyArray<DailyWorkload>;
+  staffList: ReadonlyArray<StaffMember>;
+  leaves: ReadonlyArray<LeaveRecord>;
+  otRecords: ReadonlyArray<OTAttendance>;
+  premiumSubClinics?: readonly string[];
+  targetDates?: ReadonlySet<string> | ReadonlyArray<string>;
+}): {
+  workloads: DailyWorkload[];
+  updatedWorkloads: DailyWorkload[];
+  changedCount: number;
+  affectedDates: string[];
+} {
+  const premiumSubClinics = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS;
+  let filterDateSet: Set<string> | null = null;
+  if (params.targetDates) {
+    filterDateSet = new Set<string>();
+    params.targetDates.forEach((d) => {
+      const norm = normalizeWorkloadDateStr(d);
+      if (norm) filterDateSet!.add(norm);
+    });
+    if (filterDateSet.size === 0) {
+      return {
+        workloads: [...params.workloads],
+        updatedWorkloads: [],
+        changedCount: 0,
+        affectedDates: [],
+      };
+    }
+  }
+
+  const staffUnitMap = new Map<string, string>();
+  const staffPosMap = new Map<string, StaffPosition>();
+  for (const s of params.staffList) {
+    if (!s.name) continue;
+    const cleanName = normalizeStaffNameKey(s.name);
+    if (!cleanName) continue;
+    staffUnitMap.set(cleanName, normalizeWorkloadUnitName(s.homeClinic, premiumSubClinics));
+    staffPosMap.set(cleanName, getWorkloadRolePosition(s.position));
+  }
+
+  const uniqueLeaves = deduplicateLeaves([...params.leaves]);
+  const otByDate = new Map<string, OTAttendance[]>();
+  for (const o of params.otRecords) {
+    const od = normalizeWorkloadDateStr(o.date);
+    if (!od) continue;
+    const shiftNorm = normalizeWorkloadShiftStr(o.shift);
+    if (shiftNorm !== 'ในเวลา 08:00-16:00' && shiftNorm !== 'OT ในเวลาราชการ 08:00-16:00') {
+      continue;
+    }
+    const bucket = otByDate.get(od);
+    if (bucket) bucket.push(o);
+    else otByDate.set(od, [o]);
+  }
+
+  const updatedWorkloads: DailyWorkload[] = [];
+  const affectedDateSet = new Set<string>();
+  const resultWorkloads: DailyWorkload[] = params.workloads.map((w) => {
+    const wDate = normalizeWorkloadDateStr(w.date);
+    if (!wDate) return w;
+    if (filterDateSet && !filterDateSet.has(wDate)) return w;
+    if (normalizeWorkloadShiftStr(w.shift) !== 'ในเวลา 08:00-16:00') return w;
+    if (w.recordType === 'PREMIUM_SUB' || isOffDutyWorkload(w)) return w;
+
+    const targetUnit = normalizeWorkloadUnitName(w.clinic, premiumSubClinics);
+    if (!targetUnit) return w;
+
+    const expected = computeExpectedInTimeStaffingInternal({
+      normDate: wDate,
+      targetUnit,
+      staffList: params.staffList,
+      staffUnitMap,
+      staffPosMap,
+      uniqueLeaves,
+      dayOtRecords: otByDate.get(wDate) || [],
+      offDutyStaff: getWorkloadOffDutyStaff(w),
+      premiumSubClinics,
+    });
+
+    if (!expected.hasManagedBaseline) return w;
+
+    const curHn = Number(w.hn || 0);
+    const curRn = Number(w.rn || 0);
+    const curPn = Number(w.pn || 0);
+    const curNa = Number(w.na ?? w.pca ?? 0);
+    const curClerk = Number(w.clerk || 0);
+    const curSw = Number(w.serviceWorker || 0);
+
+    const changed =
+      Math.abs(curHn - expected.hn) > 0.001 ||
+      Math.abs(curRn - expected.rn) > 0.001 ||
+      Math.abs(curPn - expected.pn) > 0.001 ||
+      Math.abs(curNa - expected.na) > 0.001 ||
+      Math.abs(curClerk - expected.clerk) > 0.001 ||
+      Math.abs(curSw - expected.serviceWorker) > 0.001;
+
+    if (!changed) return w;
+
+    const nextW: DailyWorkload = {
+      ...w,
+      hn: expected.hn,
+      rn: expected.rn,
+      pn: expected.pn,
+      na: expected.na,
+      pca: expected.na,
+      clerk: expected.clerk,
+      serviceWorker: expected.serviceWorker,
+    };
+    updatedWorkloads.push(nextW);
+    affectedDateSet.add(wDate);
+    return nextW;
+  });
+
+  return {
+    workloads: resultWorkloads,
+    updatedWorkloads,
+    changedCount: updatedWorkloads.length,
+    affectedDates: Array.from(affectedDateSet),
+  };
+}
+
+
 
 

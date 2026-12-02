@@ -1023,6 +1023,334 @@ async function createAppServer(): Promise<void> {
     return result;
   }
 
+  const DEFAULT_PREMIUM_SUB_CLINICS_SERVER = [
+    'อายุรกรรม-Premium',
+    'ศัลยกรรม-Premium',
+    'จักษุวิทยา-Premium',
+    'โสต ศอ นาสิก-Premium',
+    'ศัลยกรรม-กระดูก-Premium',
+    'เวชศาสตร์ฟื้นฟู-Premium',
+    'กุมารเวชกรรม-Premium',
+    'สูติ-นรีเวชกรรม-Premium',
+    'คลินิกหัวใจฯ-Premium',
+    'คลินิกภูมิแพ้ฯ-Premium',
+    'จิตเวช-Premium',
+    'เวชศาสตร์ครอบครัว-Premium',
+  ];
+
+  function isDaytimeOtShiftServer(shift: any): boolean {
+    const s = normalizeShiftStrServer(shift);
+    return s === 'ในเวลา 08:00-16:00' || s === 'OT ในเวลาราชการ 08:00-16:00';
+  }
+
+  function normalizeUnitServer(clinic?: string, premiumSubClinics?: string[]): string {
+    const trimmed = String(clinic || '').trim();
+    if (!trimmed) return '';
+    const subs =
+      Array.isArray(premiumSubClinics) && premiumSubClinics.length > 0
+        ? premiumSubClinics
+        : DEFAULT_PREMIUM_SUB_CLINICS_SERVER;
+    if (
+      trimmed === 'ศูนย์ปัญญาภิรมย์' ||
+      trimmed === 'คลินิกพิเศษ PREMIUM' ||
+      trimmed === 'คลินิกพิเศษ/ศูนย์ปัญญาภิรมย์' ||
+      trimmed === 'ศูนย์ปัญญาภิรมย์ (กำลังคนรวมทั้งศูนย์)' ||
+      trimmed === 'คลินิกพิเศษ/ศูนย์ปัญญาภิรมย์ (กำลังคนรวมทั้งศูนย์)' ||
+      trimmed.startsWith('ศูนย์ปัญญาภิรมย์') ||
+      /-Premium$/i.test(trimmed) ||
+      subs.includes(trimmed)
+    ) {
+      return 'ศูนย์ปัญญาภิรมย์';
+    }
+    return trimmed;
+  }
+
+  function getWorkloadRolePositionServer(rawPos: any): string {
+    const pos = String(rawPos || '')
+      .replace(/\s*\(Daily Wage\)\s*$/i, '')
+      .trim();
+    if (pos === 'Clerk (Referral)' || pos === 'PCA') return 'NA';
+    if (['HN', 'RN', 'PN', 'NA', 'Clerk', 'Service Worker'].includes(pos)) return pos;
+    return 'NA';
+  }
+
+  function parseOtWorkClinicServer(raw: any): { clinic: string; period: string; isHalfDay: boolean } {
+    let trimmed = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!trimmed) return { clinic: '', period: '', isHalfDay: false };
+    let hoursVal: number | undefined;
+    const hourMatch = trimmed.match(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/);
+    if (hourMatch) {
+      hoursVal = Number(hourMatch[1]);
+      trimmed = trimmed.replace(/\s*\((\d+(?:\.\d+)?)\s*ชม\.\)\s*$/, '').trim();
+    }
+    let period = '';
+    const pMatch = trimmed.match(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/);
+    if (pMatch) {
+      period = pMatch[1];
+      trimmed = trimmed.replace(/\s*\((0\.5|ครึ่งวันเช้า|ครึ่งวันบ่าย|เช้า|บ่าย)\)\s*$/, '').trim();
+    }
+    const isHalfDay = Boolean(period) || (hoursVal !== undefined && hoursVal > 0 && hoursVal <= 4);
+    return { clinic: trimmed, period, isHalfDay };
+  }
+
+  function parseOffDutyStaffServer(entry: any): any[] {
+    if (Array.isArray(entry?.offDutyStaff) && entry.offDutyStaff.length > 0) {
+      return entry.offDutyStaff;
+    }
+    const noteText = String(entry?.note || '');
+    const m = noteText.match(/\[\[OFF_STAFF_JSON:([\s\S]*?)\]\]/);
+    if (!m) return [];
+    try {
+      const parsed = JSON.parse(m[1]);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function isStaffActiveOnDateServer(staff: any, dateYmd: string): boolean {
+    if (!staff) return false;
+    const normDate = normalizeDateYmdServer(dateYmd) || String(dateYmd || '').trim();
+    const start = normalizeDateYmdServer(staff.startDate);
+    const end = normalizeDateYmdServer(staff.endDate);
+    if (start && normDate && start > normDate) return false;
+    if (staff.status === 'Active') {
+      if (end && normDate && end < normDate) return false;
+      return true;
+    }
+    if (staff.status === 'Resigned' || staff.status === 'Retired') {
+      if (end && normDate && normDate < end) return true;
+      return false;
+    }
+    return false;
+  }
+
+  function collectAffectedDatesForLeaveRangesServer(
+    workloads: any[],
+    ranges: Array<{ startDate?: string; endDate?: string }>
+  ): string[] {
+    if (!Array.isArray(workloads) || !Array.isArray(ranges) || ranges.length === 0) return [];
+    const normRanges = ranges
+      .map((r) => normalizeLeaveRangeServer(r?.startDate, r?.endDate || r?.startDate))
+      .filter((r) => Boolean(r.start));
+    if (normRanges.length === 0) return [];
+    const out = new Set<string>();
+    for (const w of workloads) {
+      const d = normalizeDateYmdServer(w?.date);
+      if (!d) continue;
+      if (normRanges.some((r) => d >= r.start && d <= r.end)) out.add(d);
+    }
+    return Array.from(out);
+  }
+
+  function computeExpectedInTimeStaffingServer(params: {
+    date: string;
+    clinic: string;
+    staffList: any[];
+    leaves: any[];
+    otRecords: any[];
+    offDutyStaff?: any[];
+    premiumSubClinics?: string[];
+  }): { hasManagedBaseline: boolean; hn: number; rn: number; pn: number; na: number; clerk: number; serviceWorker: number } {
+    const date = normalizeDateYmdServer(params.date) || String(params.date || '').trim();
+    const subs = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS_SERVER;
+    const targetUnit = normalizeUnitServer(params.clinic, subs);
+    const staffList = Array.isArray(params.staffList) ? params.staffList : [];
+    const leaves = deduplicateServerLeaves(Array.isArray(params.leaves) ? params.leaves : []);
+    const otRecords = deduplicateServerOt(Array.isArray(params.otRecords) ? params.otRecords : []);
+    const offDutyStaff = Array.isArray(params.offDutyStaff) ? params.offDutyStaff : [];
+
+    const staffUnitMap = new Map<string, string>();
+    const staffPosMap = new Map<string, string>();
+    for (const s of staffList) {
+      const cleanName = normalizeStaffNameServer(s?.name);
+      if (!cleanName) continue;
+      staffUnitMap.set(cleanName, normalizeUnitServer(s.homeClinic, subs));
+      staffPosMap.set(cleanName, getWorkloadRolePositionServer(s.position));
+    }
+
+    const baselineStaff = staffList.filter(
+      (s) =>
+        isStaffActiveOnDateServer(s, date) &&
+        normalizeUnitServer(s.homeClinic, subs) === targetUnit &&
+        getWorkloadRolePositionServer(s.position) !== 'HN'
+    );
+    const activeOnDateNameSet = new Set(
+      baselineStaff.map((s) => normalizeStaffNameServer(s.name)).filter(Boolean)
+    );
+
+    const absentTrackKeys = new Set<string>();
+    const incomingTrackKeys = new Set<string>();
+    const absents: Array<{ pos: string; amount: number }> = [];
+    const incomings: Array<{ pos: string; amount: number }> = [];
+
+    for (const l of leaves) {
+      const name = normalizeStaffNameServer(l?.staffName);
+      if (!name) continue;
+      const pos = staffPosMap.get(name) || getWorkloadRolePositionServer(l.position);
+      const range = normalizeLeaveRangeServer(l.startDate, l.endDate || l.startDate);
+      if (!range.start || date < range.start || date > range.end) continue;
+      const unit = staffUnitMap.get(name) || normalizeUnitServer(l.clinic, subs);
+      if (unit !== targetUnit) continue;
+      if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) continue;
+
+      const isHalf = range.start === range.end && Number(l.days) === 0.5;
+      const amt = isHalf ? 0.5 : 1;
+      const pLabel = isHalf ? parseLeavePeriodServer(l.note) : '';
+      const prefix = isTrainingLeaveServer(l.leaveType) ? 'TRN' : 'LV';
+      const k = `${prefix}|${name}|${pLabel || 'FULL'}`;
+      if (absentTrackKeys.has(k)) continue;
+      absentTrackKeys.add(k);
+      absents.push({ pos, amount: amt });
+    }
+
+    for (const o of otRecords) {
+      if (normalizeDateYmdServer(o?.date) !== date) continue;
+      const oShift = normalizeShiftStrServer(o?.shift);
+      if (!isDaytimeOtShiftServer(oShift)) continue;
+      const name = normalizeStaffNameServer(o?.staffName);
+      if (!name) continue;
+      const pos = staffPosMap.get(name) || getWorkloadRolePositionServer(o.position);
+      const parsedWork = parseOtWorkClinicServer(o.workClinic);
+      const wUnit = normalizeUnitServer(parsedWork.clinic, subs);
+      const rawHome = String(o.homeClinic || '').replace(/\s+/g, ' ').trim();
+      const hUnit = normalizeUnitServer(rawHome, subs) || staffUnitMap.get(name) || '';
+      const isExternal =
+        Boolean(o.isExternal) ||
+        /^ภายนอก/i.test(rawHome) ||
+        rawHome.toLowerCase().includes('external') ||
+        (!staffUnitMap.has(name) && /ภายนอก|external/i.test(rawHome));
+      const amt = parsedWork.isHalfDay ? 0.5 : 1;
+
+      if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
+        if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) continue;
+        const k = `OUT|${name}|${wUnit}|${parsedWork.period || 'FULL'}`;
+        if (absentTrackKeys.has(k)) continue;
+        absentTrackKeys.add(k);
+        absents.push({ pos, amount: amt });
+      } else if (
+        wUnit === targetUnit &&
+        (hUnit !== targetUnit || isExternal || oShift === 'OT ในเวลาราชการ 08:00-16:00')
+      ) {
+        const k = `IN|${name}|${oShift}|${parsedWork.period || 'FULL'}`;
+        if (incomingTrackKeys.has(k)) continue;
+        incomingTrackKeys.add(k);
+        incomings.push({ pos, amount: amt });
+      }
+    }
+
+    for (const entry of offDutyStaff) {
+      const name = normalizeStaffNameServer(entry?.name);
+      if (!name) continue;
+      if (staffList.length > 0 && staffPosMap.has(name) && !activeOnDateNameSet.has(name)) continue;
+      const pos = staffPosMap.get(name) || getWorkloadRolePositionServer(entry?.position);
+      const amt = Number(entry?.amount) === 0.5 || String(entry?.period || '').includes('ครึ่งวัน') ? 0.5 : 1;
+      const k = `OFF_DUTY|${name}|${entry?.period || 'FULL'}`;
+      if (absentTrackKeys.has(k)) continue;
+      absentTrackKeys.add(k);
+      absents.push({ pos, amount: amt });
+    }
+
+    const expected: Record<string, number> = {};
+    for (const pos of ['RN', 'PN', 'NA', 'Clerk', 'Service Worker']) {
+      const full = baselineStaff.filter((s) => getWorkloadRolePositionServer(s.position) === pos).length;
+      const abs = absents.filter((a) => a.pos === pos).reduce((acc, a) => acc + a.amount, 0);
+      const inc = incomings.filter((i) => i.pos === pos).reduce((acc, i) => acc + i.amount, 0);
+      expected[pos] = Math.max(0, Number((full - abs + inc).toFixed(1)));
+    }
+
+    return {
+      hasManagedBaseline: baselineStaff.length > 0 || incomings.length > 0,
+      hn: 0,
+      rn: expected.RN || 0,
+      pn: expected.PN || 0,
+      na: expected.NA || 0,
+      clerk: expected.Clerk || 0,
+      serviceWorker: expected['Service Worker'] || 0,
+    };
+  }
+
+  function recalculateServerWorkloads(params: {
+    workloads: any[];
+    staffList: any[];
+    leaves: any[];
+    otRecords: any[];
+    premiumSubClinics?: string[];
+    targetDates?: string[] | null;
+  }): { workloads: any[]; updatedWorkloads: any[]; updatedCount: number; affectedDates: string[] } {
+    const workloads = Array.isArray(params.workloads) ? params.workloads : [];
+    const targetSet =
+      Array.isArray(params.targetDates) && params.targetDates.length > 0
+        ? new Set(params.targetDates.map((d) => normalizeDateYmdServer(d)).filter(Boolean))
+        : null;
+    if (targetSet && targetSet.size === 0) {
+      return { workloads, updatedWorkloads: [], updatedCount: 0, affectedDates: [] };
+    }
+
+    let updatedCount = 0;
+    const affectedDates = new Set<string>();
+    const updatedWorkloads: any[] = [];
+
+    const nextWorkloads = workloads.map((w) => {
+      if (!w || typeof w !== 'object') return w;
+      const normDate = normalizeDateYmdServer(w.date);
+      const normShift = normalizeShiftStrServer(w.shift);
+      if (!normDate || normShift !== 'ในเวลา 08:00-16:00') return w;
+      if (targetSet && !targetSet.has(normDate)) return w;
+      if (String(w.recordType || '').toUpperCase() === 'PREMIUM_SUB') return w;
+      if (Boolean(w.isOffDuty) || String(w.note || '').includes('[[OFF_DUTY_JSON:')) return w;
+
+      const expected = computeExpectedInTimeStaffingServer({
+        date: normDate,
+        clinic: String(w.clinic || '').trim(),
+        staffList: params.staffList,
+        leaves: params.leaves,
+        otRecords: params.otRecords,
+        offDutyStaff: parseOffDutyStaffServer(w),
+        premiumSubClinics: params.premiumSubClinics,
+      });
+      if (!expected.hasManagedBaseline) return w;
+
+      const curHn = Number(w.hn || 0);
+      const curRn = Number(w.rn || 0);
+      const curPn = Number(w.pn || 0);
+      const curNa = w.na !== undefined ? Number(w.na || 0) : Number(w.pca || 0);
+      const curClerk = Number(w.clerk || 0);
+      const curSw = Number(w.serviceWorker || 0);
+
+      const changed =
+        Math.abs(curHn - expected.hn) > 0.001 ||
+        Math.abs(curRn - expected.rn) > 0.001 ||
+        Math.abs(curPn - expected.pn) > 0.001 ||
+        Math.abs(curNa - expected.na) > 0.001 ||
+        Math.abs(curClerk - expected.clerk) > 0.001 ||
+        Math.abs(curSw - expected.serviceWorker) > 0.001;
+      if (!changed) return w;
+
+      const patched = {
+        ...w,
+        hn: expected.hn,
+        rn: expected.rn,
+        pn: expected.pn,
+        na: expected.na,
+        pca: expected.na,
+        clerk: expected.clerk,
+        serviceWorker: expected.serviceWorker,
+      };
+      updatedCount += 1;
+      affectedDates.add(normDate);
+      updatedWorkloads.push(patched);
+      return patched;
+    });
+
+    return {
+      workloads: nextWorkloads,
+      updatedWorkloads,
+      updatedCount,
+      affectedDates: Array.from(affectedDates).sort(),
+    };
+  }
+
   function prunePendingSheetAck(raw: any): ServerPendingSheetAck {
     const cutoff = Date.now() - SERVER_PENDING_ACK_TTL_MS;
     const wOut: Record<string, { ts: number; sig: string }> = {};
@@ -1149,10 +1477,34 @@ async function createAppServer(): Promise<void> {
     fs.writeFileSync(SERVER_DB_PATH, JSON.stringify(normalized, null, 2), 'utf8');
   }
 
-  // Hydrate LINE state from persisted server-db.json & line-auto-state.json on startup
+  // Hydrate LINE state & upgrade any stale historical workload staffing counts in server-db.json on startup
   try {
     const bootDb = loadServerDb();
     if (bootDb?.settings) syncServerLineStateFromSettings(bootDb.settings);
+    if (
+      bootDb &&
+      Array.isArray(bootDb.workloads) &&
+      bootDb.workloads.length > 0 &&
+      Array.isArray(bootDb.staff) &&
+      bootDb.staff.length > 0
+    ) {
+      const normBoot = normalizeAuthoritativeDb(bootDb);
+      const bootRecalc = recalculateServerWorkloads({
+        workloads: normBoot.workloads,
+        staffList: normBoot.staff,
+        leaves: normBoot.leaves,
+        otRecords: normBoot.ot,
+        premiumSubClinics: Array.isArray(normBoot.settings?.premiumSubClinics)
+          ? normBoot.settings.premiumSubClinics
+          : DEFAULT_PREMIUM_SUB_CLINICS_SERVER,
+      });
+      if (bootRecalc.updatedCount > 0) {
+        normBoot.workloads = bootRecalc.workloads;
+        normBoot.version = Math.max(1, normBoot.version) + 1;
+        normBoot.updatedAt = new Date().toISOString();
+        writeServerDb(normBoot);
+      }
+    }
     const bootLineState = loadLineAutoState();
     for (const k of Object.keys(bootLineState.completedKeys)) {
       serverLineState.lastTriggeredBangkokKeys[k] = true;
@@ -1426,6 +1778,8 @@ async function createAppServer(): Promise<void> {
       };
 
       let mutationMeta: Record<string, any> = {};
+      let recalcDates: string[] = [];
+      let shouldRecalcAll = false;
 
       switch (action) {
         case 'addWorkloads': {
@@ -1450,6 +1804,17 @@ async function createAppServer(): Promise<void> {
           ) {
             res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(cur) });
             return;
+          }
+          wRes.added.forEach((w) => {
+            const d = normalizeDateYmdServer(w?.date);
+            if (d) recalcDates.push(d);
+          });
+          oRes.added.forEach((o) => {
+            const d = normalizeDateYmdServer(o?.date);
+            if (d && isDaytimeOtShiftServer(o?.shift)) recalcDates.push(d);
+          });
+          if (lRes.added.length > 0) {
+            recalcDates.push(...collectAffectedDatesForLeaveRangesServer(next.workloads, lRes.added));
           }
           break;
         }
@@ -1478,6 +1843,10 @@ async function createAppServer(): Promise<void> {
               ts: Date.now(),
               sig: serverWorkloadKey(updated),
             };
+            const td = normalizeDateYmdServer(target?.date);
+            const ud = normalizeDateYmdServer(updated?.date);
+            if (td) recalcDates.push(td);
+            if (ud) recalcDates.push(ud);
           }
           appendAuditIfNew(payload.auditEntry);
           break;
@@ -1624,6 +1993,9 @@ async function createAppServer(): Promise<void> {
               });
               return;
             }
+            if (added.length > 0) {
+              recalcDates.push(...collectAffectedDatesForLeaveRangesServer(next.workloads, added));
+            }
           }
           break;
         }
@@ -1649,6 +2021,7 @@ async function createAppServer(): Promise<void> {
             const idx = next.leaves.findIndex(
               (l) => (updated.id && l.id === updated.id) || (target && serverLeaveKey(l) === serverLeaveKey(target))
             );
+            const existingBefore = idx >= 0 ? next.leaves[idx] : null;
             const otherConflict = next.leaves.find(
               (l, i) => i !== idx && isServerLeaveConflict(l, updated, updated.id ? String(updated.id) : undefined)
             );
@@ -1675,6 +2048,12 @@ async function createAppServer(): Promise<void> {
             delete next.tombstones.leaves[newLKey];
             if (updated.id) delete next.tombstones.leaves[`id:${updated.id}`];
             ack.leaves[newLKey] = Date.now();
+            recalcDates.push(
+              ...collectAffectedDatesForLeaveRangesServer(
+                next.workloads,
+                [existingBefore, target, updated].filter(Boolean) as any[]
+              )
+            );
           }
           appendAuditIfNew(payload.auditEntry);
           break;
@@ -1689,6 +2068,7 @@ async function createAppServer(): Promise<void> {
             const lk = serverLeaveKey(target);
             next.tombstones.leaves[lk] = Date.now();
             delete ack.leaves[lk];
+            recalcDates.push(...collectAffectedDatesForLeaveRangesServer(next.workloads, [target]));
           }
           if (delId) {
             next.tombstones.leaves[`id:${delId}`] = Date.now();
@@ -1708,6 +2088,10 @@ async function createAppServer(): Promise<void> {
               res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(cur) });
               return;
             }
+            oRes.added.forEach((o) => {
+              const d = normalizeDateYmdServer(o?.date);
+              if (d && isDaytimeOtShiftServer(o?.shift)) recalcDates.push(d);
+            });
           }
           break;
         }
@@ -1718,6 +2102,7 @@ async function createAppServer(): Promise<void> {
             const idx = next.ot.findIndex(
               (o) => (updated.id && o.id === updated.id) || (target && serverOtKey(o) === serverOtKey(target))
             );
+            const existingBefore = idx >= 0 ? next.ot[idx] : null;
             if (idx >= 0) next.ot[idx] = updated;
             else next.ot.unshift(updated);
             next.ot = deduplicateServerOt(next.ot);
@@ -1731,9 +2116,14 @@ async function createAppServer(): Promise<void> {
             delete next.tombstones.ot[serverOtKey(updated)];
             if (updated.id) delete next.tombstones.ot[`id:${updated.id}`];
             ack.ot[serverOtConflictKey(updated)] = Date.now();
+            [existingBefore, target, updated].forEach((rec) => {
+              const d = normalizeDateYmdServer(rec?.date);
+              if (d && isDaytimeOtShiftServer(rec?.shift)) recalcDates.push(d);
+            });
           }
           if (Array.isArray(payload.staffList)) {
             next.staff = payload.staffList;
+            shouldRecalcAll = true;
           }
           appendAuditIfNew(payload.auditEntry);
           break;
@@ -1747,6 +2137,8 @@ async function createAppServer(): Promise<void> {
           if (target) {
             next.tombstones.ot[serverOtKey(target)] = Date.now();
             delete ack.ot[serverOtConflictKey(target)];
+            const d = normalizeDateYmdServer(target.date);
+            if (d && isDaytimeOtShiftServer(target.shift)) recalcDates.push(d);
           }
           if (delId) {
             next.tombstones.ot[`id:${delId}`] = Date.now();
@@ -1757,6 +2149,7 @@ async function createAppServer(): Promise<void> {
         case 'syncStaff': {
           if (Array.isArray(payload.staff)) next.staff = payload.staff;
           if (Array.isArray(payload.ot)) next.ot = deduplicateServerOt(payload.ot);
+          shouldRecalcAll = true;
           appendAuditIfNew(payload.auditEntry);
           break;
         }
@@ -1765,7 +2158,16 @@ async function createAppServer(): Promise<void> {
             next.settings = { ...next.settings, ...payload.settings };
             syncServerLineStateFromSettings(next.settings);
           }
+          shouldRecalcAll = true;
           appendAuditIfNew(payload.auditEntry);
+          break;
+        }
+        case 'recalculateWorkloads': {
+          if (Array.isArray(payload.dates) && payload.dates.length > 0) {
+            recalcDates.push(...payload.dates.map((d: any) => normalizeDateYmdServer(d)).filter(Boolean));
+          } else {
+            shouldRecalcAll = true;
+          }
           break;
         }
         case 'saveUnitCostCenter': {
@@ -1801,6 +2203,37 @@ async function createAppServer(): Promise<void> {
           res.status(400).json({ ok: false, error: `Unknown mutation action: ${action}` });
           return;
         }
+      }
+
+      const uniqueRecalcDates = Array.from(new Set(recalcDates.filter(Boolean)));
+      if ((shouldRecalcAll || uniqueRecalcDates.length > 0) && next.staff.length > 0 && next.workloads.length > 0) {
+        const recalcRes = recalculateServerWorkloads({
+          workloads: next.workloads,
+          staffList: next.staff,
+          leaves: next.leaves,
+          otRecords: next.ot,
+          premiumSubClinics: Array.isArray(next.settings?.premiumSubClinics)
+            ? next.settings.premiumSubClinics
+            : DEFAULT_PREMIUM_SUB_CLINICS_SERVER,
+          targetDates: shouldRecalcAll ? null : uniqueRecalcDates,
+        });
+        if (recalcRes.updatedCount > 0) {
+          next.workloads = recalcRes.workloads;
+          const nowRecalcTs = Date.now();
+          for (const uw of recalcRes.updatedWorkloads) {
+            const sig = serverWorkloadKey(uw);
+            delete next.tombstones.workloads[sig];
+            if (uw.id) delete next.tombstones.workloads[`id:${uw.id}`];
+            ack.workloads[serverWorkloadSlotKey(uw)] = { ts: nowRecalcTs, sig };
+          }
+          mutationMeta.recalculatedCount = recalcRes.updatedCount;
+          mutationMeta.recalculatedDates = recalcRes.affectedDates;
+        }
+      }
+
+      if (action === 'recalculateWorkloads' && !mutationMeta.recalculatedCount) {
+        res.json({ ok: true, recalculatedCount: 0, recalculatedDates: [], ...buildPublicDbResponse(cur) });
+        return;
       }
 
       next.version = cur.version + 1;

@@ -98,7 +98,8 @@ import {
   Upload,
   Code2,
   AlertTriangle,
-  Wifi
+  Wifi,
+  Calculator
 } from 'lucide-react';
 
 interface AdminPanelTabProps {
@@ -164,6 +165,9 @@ interface AdminPanelTabProps {
   }) => Promise<{ ok: boolean; error?: string }>;
   onFetchLineStatus?: () => Promise<LineAutomationStatusInfo | null>;
   onExportAllToGoogleSheet?: () => void;
+  onRecalculateAllWorkloads?: () => Promise<void> | void;
+  isRecalculatingWorkloads?: boolean;
+  staleWorkloadCount?: number;
   onTestSheetConnection?: (sheetUrlOrId?: string, gasUrl?: string) => Promise<SheetConnectionStatus>;
   onSaveSheetLinkConfig?: (sheetUrlOrId: string, gasUrl: string) => Promise<void> | void;
   sheetConnectionStatus?: SheetConnectionStatus;
@@ -193,6 +197,9 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   onSetupSpreadsheet,
   onSyncSpreadsheet,
   onExportAllToGoogleSheet,
+  onRecalculateAllWorkloads,
+  isRecalculatingWorkloads = false,
+  staleWorkloadCount = 0,
   onTestSheetConnection,
   onSaveSheetLinkConfig,
   sheetConnectionStatus,
@@ -1530,6 +1537,34 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               >
                 <Sparkles className="w-4 h-4 text-yellow-300" />
                 <span>เชื่อมต่อ Google Sheets (ไม่ต้อง Sign in)</span>
+              </button>
+            )}
+
+            {onRecalculateAllWorkloads && (
+              <button
+                type="button"
+                onClick={() => void onRecalculateAllWorkloads()}
+                disabled={isRecalculatingWorkloads || isSyncingSheet || isExportingToSheet}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-xl border shadow-sm transition-colors cursor-pointer disabled:opacity-50 ${
+                  staleWorkloadCount > 0
+                    ? 'bg-amber-400 hover:bg-amber-300 text-amber-950 border-amber-200 font-bold'
+                    : 'bg-indigo-500/25 hover:bg-indigo-500/35 text-indigo-100 border-indigo-300/40'
+                }`}
+                title="คำนวณยอดเจ้าหน้าที่ในตารางภาระงานเดิมทั้งหมดใหม่ให้ตรงกับข้อมูลการลา/อบรม/OT และทะเบียนบุคลากรล่าสุด"
+              >
+                {isRecalculatingWorkloads ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Calculator className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {isRecalculatingWorkloads ? 'กำลังคำนวณยอดเดิม...' : 'ปรับปรุงยอดเจ้าหน้าที่เดิม'}
+                </span>
+                {staleWorkloadCount > 0 && !isRecalculatingWorkloads && (
+                  <span className="ml-0.5 px-1.5 py-0.5 text-[10px] font-bold bg-amber-950/15 text-amber-950 rounded-md">
+                    {staleWorkloadCount}
+                  </span>
+                )}
               </button>
             )}
 
