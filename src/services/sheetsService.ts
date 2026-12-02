@@ -56,6 +56,7 @@ import {
   normalizeStaffNameKey,
   parseLeavePeriodFromNote,
   isOtDuplicateConflict,
+  isExternalOpdOtRecord,
 } from '../types';
 import {
   INITIAL_STAFF_LIST,
@@ -279,7 +280,13 @@ function parseJsonArraySafe<T = any>(raw?: string): T[] | null {
   }
 }
 
-function parseSheetOtRecord(r: string[], fallbackId: string, staffList?: StaffMember[]): OTAttendance {
+function parseSheetOtRecord(
+  r: string[],
+  fallbackId: string,
+  staffList?: StaffMember[],
+  knownOpdClinics?: string[],
+  premiumSubClinics?: string[]
+): OTAttendance {
   const rawPos = (r[3] || 'RN').trim();
   const shift = String(r[1] || 'นอกเวลาเย็น 16:00-20:00').trim() as WorkShift;
   const rawWorkClinic = String(r[5] || '').trim();
@@ -296,12 +303,18 @@ function parseSheetOtRecord(r: string[], fallbackId: string, staffList?: StaffMe
       : parsedClinic.hours;
   const rawCode = String(r[7] || '').trim();
   const staffName = String(r[2] || '').trim();
-  const matchedStaff = staffList?.find((s) => s.name.trim() === staffName);
+  const cleanStaffKey = normalizeStaffNameKey(staffName);
+  const matchedStaff = staffList?.find((s) => normalizeStaffNameKey(s.name) === cleanStaffKey);
   const matchedStaffCode = getStaffEmployeeCode(matchedStaff);
   const employeeCode = matchedStaffCode || (isValidEmployeeCodeValue(rawCode) ? rawCode : undefined);
 
   const homeClinic = String(r[4] || '').trim();
-  const isLikelyExternal = !matchedStaff && homeClinic === 'ภายนอก OPD';
+  const isLikelyExternal = isExternalOpdOtRecord(
+    { staffName, homeClinic },
+    staffList,
+    knownOpdClinics,
+    premiumSubClinics
+  );
 
   const rawDate = String(r[0] || '').trim();
   const normDate = normalizeWorkloadDateStr(rawDate) || rawDate;
@@ -2113,10 +2126,36 @@ export const syncAllWithGoogleSheet = async (
   ).sort((a, b) => b.startDate.localeCompare(a.startDate));
 
   // 4. Parse OT_Attendance from sheet & merge cleanly (Sheet + Pending Outbox)
+  const earlyInClinics = earlySettingsMap['In_Time_Clinics']
+    ? earlySettingsMap['In_Time_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
+    : db.settings.inTimeClinics;
+  const earlyOutClinics = earlySettingsMap['Out_Time_Clinics']
+    ? earlySettingsMap['Out_Time_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
+    : db.settings.outTimeClinics;
+  const earlyPremiumClinics = earlySettingsMap['Premium_Sub_Clinics']
+    ? earlySettingsMap['Premium_Sub_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
+    : db.settings.premiumSubClinics;
+  const earlyKnownOpdClinics = Array.from(
+    new Set([
+      ...(earlyInClinics && earlyInClinics.length > 0 ? earlyInClinics : IN_TIME_CLINICS),
+      ...(earlyOutClinics && earlyOutClinics.length > 0 ? earlyOutClinics : OUT_TIME_CLINICS),
+      ...(earlyPremiumClinics && earlyPremiumClinics.length > 0
+        ? earlyPremiumClinics
+        : DEFAULT_PREMIUM_SUB_CLINICS),
+    ])
+  );
   const sheetOt: OTAttendance[] = otRawRows
     .slice(1)
     .filter((r) => (r[0] || '').trim() && (r[2] || '').trim())
-    .map((r, idx) => parseSheetOtRecord(r, `OT-GS-${Date.now()}-${idx}`, baseFinalStaff));
+    .map((r, idx) =>
+      parseSheetOtRecord(
+        r,
+        `OT-GS-${Date.now()}-${idx}`,
+        baseFinalStaff,
+        earlyKnownOpdClinics,
+        earlyPremiumClinics
+      )
+    );
 
   const shouldOverwriteOt = isOtDirty();
   const sheetOKeys = new Set(sheetOt.map(otKey));
@@ -2142,13 +2181,18 @@ export const syncAllWithGoogleSheet = async (
             const matches = existingOtQueue.get(otKey(so));
             const prev = matches && matches.length > 0 ? matches.shift() : undefined;
             if (!prev) return so;
+            const mergedIsExt = Boolean(so.isExternal || prev.isExternal);
             return {
               ...so,
               id: prev.id,
               hours: so.hours ?? prev.hours,
               employeeCode: so.employeeCode || prev.employeeCode,
-              isExternal: prev.isExternal,
-              affiliation: prev.affiliation,
+              ...(mergedIsExt
+                ? {
+                    isExternal: true,
+                    affiliation: prev.affiliation || so.affiliation || so.homeClinic,
+                  }
+                : {}),
               lastEditedAt: prev.lastEditedAt,
               lastEditReason: prev.lastEditReason,
               lastEditedBy: prev.lastEditedBy,
@@ -3715,20 +3759,47 @@ function mergeRemoteDataRows(
       else existingOtQueue.set(k, [o]);
     });
 
+    const remoteInClinics = settingsMap['In_Time_Clinics']
+      ? settingsMap['In_Time_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
+      : db.settings.inTimeClinics;
+    const remoteOutClinics = settingsMap['Out_Time_Clinics']
+      ? settingsMap['Out_Time_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
+      : db.settings.outTimeClinics;
+    const remoteKnownOpdClinics = Array.from(
+      new Set([
+        ...(remoteInClinics && remoteInClinics.length > 0 ? remoteInClinics : IN_TIME_CLINICS),
+        ...(remoteOutClinics && remoteOutClinics.length > 0 ? remoteOutClinics : OUT_TIME_CLINICS),
+        ...(remotePremiumClinics && remotePremiumClinics.length > 0
+          ? remotePremiumClinics
+          : DEFAULT_PREMIUM_SUB_CLINICS),
+      ])
+    );
+
     const sheetOt: OTAttendance[] = params.otRows
       .filter((r) => (r[0] || '').trim() && (r[2] || '').trim())
       .map((r, idx) => {
-        const item = parseSheetOtRecord(r, `OT-GS-${Date.now()}-${idx}`, baseFinalStaff);
+        const item = parseSheetOtRecord(
+          r,
+          `OT-GS-${Date.now()}-${idx}`,
+          baseFinalStaff,
+          remoteKnownOpdClinics,
+          remotePremiumClinics
+        );
         const matches = existingOtQueue.get(otKey(item));
         const prev = matches && matches.length > 0 ? matches.shift() : undefined;
         if (!prev) return item;
+        const mergedIsExt = Boolean(item.isExternal || prev.isExternal);
         return {
           ...item,
           id: prev.id,
           hours: item.hours ?? prev.hours,
           employeeCode: item.employeeCode || prev.employeeCode,
-          isExternal: prev.isExternal,
-          affiliation: prev.affiliation,
+          ...(mergedIsExt
+            ? {
+                isExternal: true,
+                affiliation: prev.affiliation || item.affiliation || item.homeClinic,
+              }
+            : {}),
           lastEditedAt: prev.lastEditedAt,
           lastEditReason: prev.lastEditReason,
           lastEditedBy: prev.lastEditedBy,

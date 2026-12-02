@@ -2,6 +2,8 @@ import React, { useState, useMemo, useRef, useEffect } from 'react';
 import { 
   DailyWorkload, 
   StaffMember,
+  StaffPosition,
+  formatPositionLabel,
   LeaveRecord,
   OTAttendance,
   SystemSettings, 
@@ -41,6 +43,7 @@ import {
   isStaffActiveOnDate,
   normalizeWorkloadUnitName,
   normalizeStaffNameKey,
+  isExternalOpdOtRecord,
 } from '../types';
 import { ThaiMonthInput } from './ThaiDateInput';
 import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso, getLocalTodayIso } from '../utils/thaiDate';
@@ -132,6 +135,17 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   const eyeReportSheetRef = useRef<HTMLDivElement | null>(null);
 
   const uniqueLeaves = useMemo(() => deduplicateLeaves(leaves), [leaves]);
+  const knownOpdClinics = useMemo(
+    () => [
+      ...inTimeClinics,
+      ...outTimeClinics,
+      ...premiumSubClinics,
+      PREMIUM_CLINIC_GROUP,
+      LEGACY_PREMIUM_CLINIC_GROUP,
+      REFERRAL_CLINIC_NAME,
+    ],
+    [inTimeClinics, outTimeClinics, premiumSubClinics]
+  );
 
   // In-time (08:00-16:00) completeness audit across elapsed workdays in selectedMonth (excludes "หัวหน้าหน่วย OPD")
   const inTimeMissingReport = useMemo(() => {
@@ -699,6 +713,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         const parsedWork = parseOtWorkClinic(o.workClinic);
         const homeUnit = normalizeClinicUnit(o.homeClinic || staffClinicByName.get((o.staffName || '').trim()) || '');
         const workUnit = normalizeClinicUnit(parsedWork.clinic);
+        const isExt = isExternalOpdOtRecord(o, staffList, knownOpdClinics, premiumSubClinics);
         const fracTag =
           parsedWork.amount === 0.5
             ? ` (0.5 ${parsedWork.periodLabel || 'ครึ่งวัน'})`
@@ -707,7 +722,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         if (selectedClinic === 'ALL') {
           if (excludeLasik && homeUnit === 'ศูนย์เลสิก' && workUnit === 'ศูนย์เลสิก') return;
           if (excludeReferral && isReferralClinicName(homeUnit) && isReferralClinicName(workUnit)) return;
-          if (homeUnit && workUnit && homeUnit !== workUnit) {
+          if (!isExt && homeUnit && workUnit && homeUnit !== workUnit) {
             const k = `MOVE|${o.staffName}|${homeUnit}|${workUnit}|${parsedWork.periodLabel}`;
             if (seenOtKeys.has(k)) return;
             seenOtKeys.add(k);
@@ -718,14 +733,15 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
               o.staffName,
               parsedWork.clinic
             );
-          } else if (o.isExternal || o.shift === 'OT ในเวลาราชการ 08:00-16:00') {
+          } else if (isExt || o.shift === 'OT ในเวลาราชการ 08:00-16:00') {
             const k = `SUB|${o.staffName}|${workUnit}|${parsedWork.periodLabel}`;
             if (seenOtKeys.has(k)) return;
             seenOtKeys.add(k);
             const src = o.affiliation || (homeUnit && homeUnit !== workUnit ? o.homeClinic : '');
+            const roleTag = isExt ? 'เฉพาะกิจนอก OPD / ขึ้นแทน' : 'ขึ้นแทน';
             pushUniqueNote(
               row.notes,
-              `[${workUnit}] ${o.staffName} ขึ้นแทน${src ? ` (${src})` : ''}${fracTag}`,
+              `[${workUnit}] ${o.staffName} ${roleTag}${src ? ` (${src})` : ''}${fracTag}`,
               o.staffName,
               'ขึ้นแทน'
             );
@@ -733,10 +749,10 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           return;
         }
 
-        const isOutgoing = homeUnit === selectedClinic && workUnit !== selectedClinic && Boolean(parsedWork.clinic);
+        const isOutgoing = !isExt && homeUnit === selectedClinic && workUnit !== selectedClinic && Boolean(parsedWork.clinic);
         const isIncoming =
           workUnit === selectedClinic &&
-          (homeUnit !== selectedClinic || Boolean(o.isExternal) || o.shift === 'OT ในเวลาราชการ 08:00-16:00');
+          (homeUnit !== selectedClinic || isExt || o.shift === 'OT ในเวลาราชการ 08:00-16:00');
 
         if (isOutgoing) {
           const k = `OUT|${o.staffName}|${parsedWork.clinic}|${parsedWork.periodLabel}`;
@@ -749,9 +765,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           const k = `IN|${o.staffName}|${o.homeClinic || o.affiliation || ''}|${parsedWork.periodLabel}`;
           if (seenOtKeys.has(k)) return;
           seenOtKeys.add(k);
-          const isSubstitute = o.shift === 'OT ในเวลาราชการ 08:00-16:00' || Boolean(o.isExternal);
+          const isSubstitute = o.shift === 'OT ในเวลาราชการ 08:00-16:00' || isExt;
           const srcLabel = o.affiliation || (homeUnit && homeUnit !== selectedClinic ? o.homeClinic : '');
-          const verb = isSubstitute ? 'ขึ้นแทน' : 'มาช่วย';
+          const verb = isExt ? 'เฉพาะกิจนอก OPD / ขึ้นแทน' : isSubstitute ? 'ขึ้นแทน' : 'มาช่วย';
           pushUniqueNote(
             row.notes,
             `${o.staffName} ${verb}${srcLabel ? ` (จาก ${srcLabel})` : ''}${fracTag}`,
@@ -771,6 +787,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     selectedClinic,
     excludeLasik,
     excludeReferral,
+    staffList,
+    knownOpdClinics,
     staffClinicByName,
     staffPositionByName,
     monthHolidayMap,
@@ -804,6 +822,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       autoRepairReady: boolean;
       linkedUnits: string[];
       linkStatusLabel?: string;
+      hasExternalSubstitute?: boolean;
       conditionIssues: string[];
       status: 'match' | 'mismatch_over' | 'mismatch_under' | 'no_baseline';
       message: string;
@@ -820,6 +839,18 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       reconcilableCount: number;
       issues: string[];
       status: 'matched' | 'ready_to_adjust' | 'incomplete';
+    }
+
+    interface ExternalSubstituteEntry {
+      key: string;
+      date: string;
+      staffName: string;
+      position: StaffPosition;
+      affiliation: string;
+      workClinic: string;
+      amt: number;
+      periodLabel?: string;
+      hours: number;
     }
 
     const items: VerificationItem[] = [];
@@ -1019,6 +1050,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       return {
         items: items.sort((a, b) => a.date.localeCompare(b.date) || a.unit.localeCompare(b.unit, 'th')),
         clusters: [] as CrossDeptCluster[],
+        externalSubstitutes: [] as ExternalSubstituteEntry[],
       };
     }
 
@@ -1124,6 +1156,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       personDayConflictsByDateUnit.get(k)!.add(msg);
     };
 
+    const selectedUnitFilter =
+      selectedClinic !== 'ALL' ? normalizeClinicUnit(selectedClinic) : '';
+    const externalSubstitutes: ExternalSubstituteEntry[] = [];
+    const seenExternalSubKeys = new Set<string>();
+    const externalIncomingCountByDateUnit = new Map<string, number>();
+
     otRecords.forEach((o) => {
       const oDate = normalizeWorkloadDateStr(o.date);
       if (!oDate || !oDate.startsWith(selectedMonth)) return;
@@ -1137,16 +1175,39 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       const hUnit = normalizeClinicUnit(rawHome || staffClinicByName.get(cleanName) || '');
       const effHours = Number(o.hours || parsedWork.hours || 0);
       const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
-      const isExternal =
-        Boolean(o.isExternal) ||
-        /^ภายนอก/i.test(rawHome) ||
-        rawHome.toLowerCase().includes('external') ||
-        (!staffClinicByName.has(cleanName) && /ภายนอก|external/i.test(rawHome));
+      const isExternal = isExternalOpdOtRecord(o, staffList, knownOpdClinics, premiumSubClinics);
 
       if (!wUnit) return;
+
+      if (isExternal) {
+        const extKey = `${oDate}||${cleanName}||${wUnit}||${parsedWork.periodLabel || (amt === 0.5 ? 'HALF' : 'FULL')}`;
+        if (!seenExternalSubKeys.has(extKey)) {
+          seenExternalSubKeys.add(extKey);
+          if (!selectedUnitFilter || wUnit === selectedUnitFilter) {
+            externalSubstitutes.push({
+              key: extKey,
+              date: oDate,
+              staffName: cleanName,
+              position: o.position,
+              affiliation: (o.affiliation || rawHome || 'ภายนอก OPD').trim(),
+              workClinic: wUnit,
+              amt,
+              periodLabel: parsedWork.periodLabel || undefined,
+              hours: effHours,
+            });
+          }
+          const duKey = `${oDate}||${wUnit}`;
+          externalIncomingCountByDateUnit.set(
+            duKey,
+            (externalIncomingCountByDateUnit.get(duKey) || 0) + 1
+          );
+        }
+        return;
+      }
+
       const dateUnits = monthInTimeUnitsByDate.get(oDate);
 
-      if (hUnit && wUnit && hUnit !== wUnit && !isExternal) {
+      if (hUnit && wUnit && hUnit !== wUnit) {
         if (!crossAdjByDate.has(oDate)) crossAdjByDate.set(oDate, new Map());
         const adj = crossAdjByDate.get(oDate)!;
         if (!adj.has(hUnit)) adj.set(hUnit, new Set());
@@ -1407,8 +1468,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
         const periodKey = parsedWork.periodLabel || (amt === 0.5 ? 'HALF' : 'FULL');
         const pSuffix = amt === 0.5 ? ` 0.5 ${parsedWork.periodLabel || 'ครึ่งวัน'}` : '';
+        const isExt = isExternalOpdOtRecord(o, staffList, knownOpdClinics, premiumSubClinics);
 
-        if (homeUnit === g.unit && workUnit !== g.unit && workUnit) {
+        if (!isExt && homeUnit === g.unit && workUnit !== g.unit && workUnit) {
           if (staffList.length > 0 && staffPositionByName.has(name) && !activeOnDateNames.has(name)) return;
           const keyId = `OUT|${name}|${workUnit}|${periodKey}`;
           if (!absentMap.has(keyId)) {
@@ -1423,15 +1485,17 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
         const isIncoming =
           workUnit === g.unit &&
-          (homeUnit !== g.unit || Boolean(o.isExternal) || shiftNorm === 'OT ในเวลาราชการ 08:00-16:00');
+          (homeUnit !== g.unit || isExt || shiftNorm === 'OT ในเวลาราชการ 08:00-16:00');
         if (isIncoming) {
           const keyId = `IN|${name}|${periodKey}`;
           if (!incomingMap.has(keyId)) {
             const src = o.affiliation || (homeUnit && homeUnit !== g.unit ? o.homeClinic : '');
-            const isSub = shiftNorm === 'OT ในเวลาราชการ 08:00-16:00' || Boolean(o.isExternal);
+            const isSub = shiftNorm === 'OT ในเวลาราชการ 08:00-16:00' || isExt;
             incomingMap.set(keyId, {
               name,
-              label: `${name} (${isSub ? 'ขึ้นแทน' : 'มาช่วย'}${src ? ` จาก ${src}` : ''}${pSuffix})`,
+              label: isExt
+                ? `${name} (เฉพาะกิจนอก OPD / ขึ้นแทน${src ? ` จาก ${src}` : ''}${pSuffix})`
+                : `${name} (${isSub ? 'ขึ้นแทน' : 'มาช่วย'}${src ? ` จาก ${src}` : ''}${pSuffix})`,
               amount: amt,
             });
           }
@@ -1453,6 +1517,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         Math.abs(g.clerk - expected.clerk) > 0.001 ||
         Math.abs(g.serviceWorker - expected.serviceWorker) > 0.001;
 
+      const hasExternalSubstitute =
+        (externalIncomingCountByDateUnit.get(`${g.date}||${g.unit}`) || 0) > 0;
       const hasAllLinkedPartnersRecorded = rawUnitIssues.every((m) => !m.includes('รอหน่วยงาน'));
       const autoRepairReady =
         expected.hasManagedBaseline &&
@@ -1473,6 +1539,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         status = 'match';
         if (linkedUnits.length > 0 && hasAllLinkedPartnersRecorded && hardBlockIssues.length === 0) {
           linkStatusLabel = `เชื่อมโยง ${linkedUnits.join(', ')} ครบถ้วน`;
+        } else if (linkedUnits.length === 0 && hasExternalSubstitute && hardBlockIssues.length === 0) {
+          linkStatusLabel = 'เจ้าหน้าที่เฉพาะกิจนอก OPD • บันทึกแล้วเรียบร้อย';
         }
         message =
           absentAmount > 0 || incomingAmount > 0
@@ -1489,12 +1557,19 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         } else if (autoRepairReady) {
           if (linkedUnits.length > 0) {
             linkStatusLabel = `เชื่อมโยงกับ ${linkedUnits.join(', ')}`;
+          } else if (hasExternalSubstitute) {
+            linkStatusLabel = 'เจ้าหน้าที่เฉพาะกิจนอก OPD • บันทึกแล้วเรียบร้อย';
           }
           message = `คำนวณตามรายชื่อประจำ/ลา/อบรม/ช่วยงานได้ ${expectedSummary} (${expectedCount} แรง) — พร้อมปรับยอดให้ตรง`;
-        } else if (diff > 0) {
-          message = `บันทึกสูงกว่าคาดการณ์ +${diff} แรง (ควรเป็น ${expectedSummary})`;
         } else {
-          message = `บันทึกต่ำกว่าคาดการณ์ ${diff} แรง (ควรเป็น ${expectedSummary})`;
+          if (linkedUnits.length === 0 && hasExternalSubstitute) {
+            linkStatusLabel = 'เจ้าหน้าที่เฉพาะกิจนอก OPD • บันทึกแล้วเรียบร้อย';
+          }
+          if (diff > 0) {
+            message = `บันทึกสูงกว่าคาดการณ์ +${diff} แรง (ควรเป็น ${expectedSummary})`;
+          } else {
+            message = `บันทึกต่ำกว่าคาดการณ์ ${diff} แรง (ควรเป็น ${expectedSummary})`;
+          }
         }
       }
 
@@ -1519,6 +1594,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         autoRepairReady,
         linkedUnits,
         linkStatusLabel,
+        hasExternalSubstitute,
         conditionIssues: rawUnitIssues,
         status,
         message,
@@ -1527,8 +1603,6 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
     // Build cross-department linked clusters across ALL units for selectedMonth (future-proof for any departments)
     const clusters: CrossDeptCluster[] = [];
-    const selectedUnitFilter =
-      selectedClinic !== 'ALL' ? normalizeClinicUnit(selectedClinic) : '';
 
     Array.from(crossAdjByDate.entries())
       .sort(([dA], [dB]) => dA.localeCompare(dB))
@@ -1639,6 +1713,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     return {
       items: items.sort((a, b) => a.date.localeCompare(b.date) || a.unit.localeCompare(b.unit, 'th')),
       clusters,
+      externalSubstitutes: externalSubstitutes.sort(
+        (a, b) =>
+          a.date.localeCompare(b.date) ||
+          a.workClinic.localeCompare(b.workClinic, 'th') ||
+          a.staffName.localeCompare(b.staffName, 'th')
+      ),
     };
   }, [
     workloads,
@@ -1647,6 +1727,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     selectedShift,
     selectedClinic,
     inTimeClinics,
+    knownOpdClinics,
     staffList,
     uniqueLeaves,
     otRecords,
@@ -1657,6 +1738,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
   const staffingVerification = staffingVerificationData.items;
   const crossDeptClusters = staffingVerificationData.clusters;
+  const externalSubstitutes = staffingVerificationData.externalSubstitutes;
 
   const verificationStats = useMemo(() => {
     const matched = staffingVerification.filter((v) => v.status === 'match').length;
@@ -3032,73 +3114,124 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           </div>
         </div>
 
-        {/* Cross-Department Linked Cluster Detector (automatically tracks all linked clinics present & future) */}
-        {crossDeptClusters.length > 0 && (
-          <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
-                <Link2 className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span>สรุปการตรวจจับความเชื่อมโยงข้ามหน่วยงาน ({crossDeptClusters.length} กลุ่ม)</span>
-              </div>
-              <span className="text-[11px] text-indigo-800">
-                ตรวจจับทุกแผนกที่ส่ง/รับอัตรากำลังข้ามกันในเดือนที่เลือกอัตโนมัติ
-              </span>
-            </div>
-            <div className="space-y-1.5">
-              {crossDeptClusters.map((c) => (
-                <div
-                  key={c.key}
-                  className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
-                    c.status === 'matched'
-                      ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
-                      : c.status === 'ready_to_adjust'
-                      ? 'bg-blue-50/90 border-blue-200 text-blue-950'
-                      : 'bg-amber-50/90 border-amber-200 text-amber-950'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="font-bold whitespace-nowrap">{formatThaiShortDate(c.date)}:</span>
-                    <span className="font-semibold">{c.units.join(' ↔ ')}</span>
-                    <span className="text-gray-500">({c.edgesCount} รายการช่วยงาน)</span>
-                    {c.issues.length > 0 && (
-                      <span className="text-amber-800 font-medium">• {c.issues.join(' • ')}</span>
-                    )}
-                    {c.missingUnits.length > 0 && c.issues.length === 0 && (
-                      <span className="text-amber-800 font-medium">
-                        • รอภาระงานของ {c.missingUnits.join(', ')}
-                      </span>
-                    )}
+        {/* Cross-Department Linked Cluster Detector + External Special-Duty Non-OPD Group */}
+        {(crossDeptClusters.length > 0 || externalSubstitutes.length > 0) && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-3">
+            {crossDeptClusters.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                    <Link2 className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>สรุปการตรวจจับความเชื่อมโยงข้ามหน่วยงาน ({crossDeptClusters.length} กลุ่ม)</span>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                  <span className="text-[11px] text-indigo-800">
+                    ตรวจจับทุกแผนกที่ส่ง/รับอัตรากำลังข้ามกันในเดือนที่เลือกอัตโนมัติ
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {crossDeptClusters.map((c) => (
+                    <div
+                      key={c.key}
+                      className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px] ${
                         c.status === 'matched'
-                          ? 'bg-emerald-100 text-emerald-800'
+                          ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
                           : c.status === 'ready_to_adjust'
-                          ? 'bg-blue-100 text-blue-800'
-                          : 'bg-amber-100 text-amber-900'
+                          ? 'bg-blue-50/90 border-blue-200 text-blue-950'
+                          : 'bg-amber-50/90 border-amber-200 text-amber-950'
                       }`}
                     >
-                      {c.status === 'matched'
-                        ? 'เชื่อมโยงและยอดภาระงานตรงกันครบ'
-                        : c.status === 'ready_to_adjust'
-                        ? `ครบเงื่อนไข • พร้อมปรับ ${c.reconcilableCount} แผนก`
-                        : 'เงื่อนไขยังไม่ครบ'}
-                    </span>
-                    {c.reconcilableCount > 0 && onRecalculateWorkloadsForDates && (
-                      <button
-                        type="button"
-                        disabled={isRecalculatingWorkloads}
-                        onClick={() => void onRecalculateWorkloadsForDates([c.date])}
-                        className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-[10px] cursor-pointer transition-colors"
-                      >
-                        ปรับยอดวันนี้
-                      </button>
-                    )}
-                  </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold whitespace-nowrap">{formatThaiShortDate(c.date)}:</span>
+                        <span className="font-semibold">{c.units.join(' ↔ ')}</span>
+                        <span className="text-gray-500">({c.edgesCount} รายการช่วยงาน)</span>
+                        {c.issues.length > 0 && (
+                          <span className="text-amber-800 font-medium">• {c.issues.join(' • ')}</span>
+                        )}
+                        {c.missingUnits.length > 0 && c.issues.length === 0 && (
+                          <span className="text-amber-800 font-medium">
+                            • รอภาระงานของ {c.missingUnits.join(', ')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-2 py-0.5 rounded font-bold text-[10px] ${
+                            c.status === 'matched'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : c.status === 'ready_to_adjust'
+                              ? 'bg-blue-100 text-blue-800'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {c.status === 'matched'
+                            ? 'เชื่อมโยงและยอดภาระงานตรงกันครบ'
+                            : c.status === 'ready_to_adjust'
+                            ? `ครบเงื่อนไข • พร้อมปรับ ${c.reconcilableCount} แผนก`
+                            : 'เงื่อนไขยังไม่ครบ'}
+                        </span>
+                        {c.reconcilableCount > 0 && onRecalculateWorkloadsForDates && (
+                          <button
+                            type="button"
+                            disabled={isRecalculatingWorkloads}
+                            onClick={() => void onRecalculateWorkloadsForDates([c.date])}
+                            className="px-2 py-0.5 rounded bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white font-bold text-[10px] cursor-pointer transition-colors"
+                          >
+                            ปรับยอดวันนี้
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
+              </div>
+            )}
+
+            {externalSubstitutes.length > 0 && (
+              <div
+                className={`space-y-2 ${
+                  crossDeptClusters.length > 0 ? 'pt-2.5 border-t border-indigo-200/80' : ''
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-950">
+                    <Users className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      กลุ่มเจ้าหน้าที่เฉพาะกิจ / นอกหน่วยงาน OPD ({externalSubstitutes.length} รายการ)
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-emerald-800">
+                    ไม่อยู่ในเงื่อนไขการส่งคนไปช่วย/มีคนมาช่วยข้ามหน่วยงานของ OPD
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {externalSubstitutes.map((ext) => (
+                    <div
+                      key={ext.key}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/90 px-2.5 py-1.5 text-[11px] text-emerald-950"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-bold whitespace-nowrap">{formatThaiShortDate(ext.date)}:</span>
+                        <span className="font-semibold">{ext.staffName}</span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                          เฉพาะกิจนอก OPD
+                        </span>
+                        <span className="text-gray-600">
+                          ({formatPositionLabel(ext.position)} • ต้นสังกัด: {ext.affiliation})
+                        </span>
+                        <span className="font-semibold text-teal-800">
+                          → ปฏิบัติงานที่ {ext.workClinic}
+                          {ext.amt === 0.5 ? ` (0.5 ${ext.periodLabel || 'ครึ่งวัน'})` : ''}
+                          {ext.hours > 0 ? ` • ${ext.hours} ชม.` : ''}
+                        </span>
+                      </div>
+                      <span className="px-2 py-0.5 rounded font-bold text-[10px] bg-emerald-100 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                        บันทึกแล้วเรียบร้อย
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -3145,7 +3278,13 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                         <td className="py-2 px-2.5 font-semibold text-gray-800 whitespace-nowrap">
                           <div>{v.unit}</div>
                           {v.linkStatusLabel && (
-                            <div className="text-[10px] font-medium text-indigo-700 mt-0.5">
+                            <div
+                              className={`text-[10px] font-medium mt-0.5 ${
+                                v.hasExternalSubstitute && v.linkedUnits.length === 0
+                                  ? 'text-emerald-700'
+                                  : 'text-indigo-700'
+                              }`}
+                            >
                               {v.linkStatusLabel}
                             </div>
                           )}

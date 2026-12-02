@@ -58,6 +58,7 @@ import {
   normalizeWorkloadUnitName,
   isStaffActiveOnDate,
   CustomHoliday,
+  isExternalOpdOtRecord,
 } from '../types';
 import {
   formatThaiShortDate,
@@ -924,6 +925,14 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       }
 
       // Saved OT / Cross-Cover on this date (daytime shifts)
+      const knownOpdUnitsList = [
+        ...inTimeClinics,
+        ...outTimeClinics,
+        ...premiumSubClinics,
+        PREMIUM_CLINIC_GROUP,
+        LEGACY_PREMIUM_CLINIC_GROUP,
+        REFERRAL_CLINIC_NAME,
+      ];
       otRecords.forEach(o => {
         if (o.date !== date) return;
         if (o.shift !== 'ในเวลา 08:00-16:00' && o.shift !== 'OT ในเวลาราชการ 08:00-16:00') return;
@@ -932,11 +941,12 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         const parsedWork = parseOtWorkClinic(o.workClinic);
         const hUnit = normalizeUnit(o.homeClinic || staffUnitMap.get(cleanOtName) || '');
         const wUnit = normalizeUnit(parsedWork.clinic);
+        const isExtOt = isExternalOpdOtRecord(o, staffList, knownOpdUnitsList, premiumSubClinics);
         const effOtHours = Number(o.hours || parsedWork.hours || 0);
         const amt = parsedWork.amount === 0.5 || (effOtHours > 0 && effOtHours <= 4) ? 0.5 : 1;
         const pSuffix = amt === 0.5 ? ` 0.5 ${parsedWork.periodLabel || 'ครึ่งวัน'}` : '';
 
-        if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
+        if (!isExtOt && hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
           const tKey = `OUT|${o.staffName}|${wUnit}|${parsedWork.periodLabel || 'FULL'}`;
           if (!absentTrackKeys.has(tKey)) {
             absentTrackKeys.add(tKey);
@@ -951,7 +961,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         }
         if (
           wUnit === targetUnit &&
-          (hUnit !== targetUnit || Boolean(o.isExternal) || o.shift === 'OT ในเวลาราชการ 08:00-16:00')
+          (hUnit !== targetUnit || isExtOt || o.shift === 'OT ในเวลาราชการ 08:00-16:00')
         ) {
           const tKey = `IN|${o.staffName}|${parsedWork.periodLabel || 'FULL'}`;
           if (!incomingTrackKeys.has(tKey)) {
@@ -962,7 +972,11 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
               pos,
               amount: amt,
               detail: `${o.staffName} (${
-                o.shift === 'OT ในเวลาราชการ 08:00-16:00' || o.isExternal ? 'ขึ้นแทน' : 'มาช่วย'
+                isExtOt
+                  ? 'เฉพาะกิจนอก OPD / ขึ้นแทน'
+                  : o.shift === 'OT ในเวลาราชการ 08:00-16:00'
+                  ? 'ขึ้นแทน'
+                  : 'มาช่วย'
               }${src ? ` จาก ${src}` : ''}${pSuffix})`,
             });
           }
@@ -1199,6 +1213,8 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     hasStaffOffDuty,
     selectedOffDutyStaffItems,
     effectiveCrossItems,
+    inTimeClinics,
+    outTimeClinics,
     premiumSubClinics,
   ]);
 

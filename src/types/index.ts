@@ -1715,11 +1715,12 @@ function computeExpectedInTimeStaffingInternal(params: {
       premiumSubClinics
     );
     const wUnit = normalizeWorkloadUnitName(parsedWork.clinic, premiumSubClinics);
+    const isExtOt = isExternalOpdOtRecord(o, staffList, undefined, premiumSubClinics);
     const effHours = Number(o.hours || parsedWork.hours || 0);
     const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
     const periodKey = parsedWork.periodLabel || (amt === 0.5 ? 'HALF' : 'FULL');
 
-    if (hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
+    if (!isExtOt && hUnit === targetUnit && wUnit !== targetUnit && wUnit) {
       if (!(staffList.length > 0 && staffPosMap.has(cleanOtName) && !activeOnDateNameSet.has(cleanOtName))) {
         const outKey = `OUT|${cleanOtName}|${wUnit}|${periodKey}`;
         if (!absentTrackKeys.has(outKey)) {
@@ -1732,7 +1733,7 @@ function computeExpectedInTimeStaffingInternal(params: {
     if (
       wUnit === targetUnit &&
       (hUnit !== targetUnit ||
-        Boolean(o.isExternal) ||
+        isExtOt ||
         shiftNorm === 'OT ในเวลาราชการ 08:00-16:00')
     ) {
       const inKey = `IN|${cleanOtName}|${periodKey}`;
@@ -1920,6 +1921,72 @@ export function recalculateWorkloadsForRoster(params: {
   };
 }
 
+export function buildKnownOpdUnitSet(
+  knownOpdClinics?: ReadonlyArray<string>,
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): Set<string> {
+  const baseList =
+    knownOpdClinics && knownOpdClinics.length > 0
+      ? knownOpdClinics
+      : [
+          ...IN_TIME_CLINICS,
+          ...OUT_TIME_CLINICS,
+          ...premiumSubClinics,
+          PREMIUM_CLINIC_GROUP,
+          LEGACY_PREMIUM_CLINIC_GROUP,
+          REFERRAL_CLINIC_NAME,
+        ];
+  const out = new Set<string>();
+  for (const c of baseList) {
+    const norm = normalizeWorkloadUnitName(c, premiumSubClinics);
+    if (norm) out.add(norm);
+    const trimmed = String(c || '').trim();
+    if (trimmed) out.add(trimmed);
+  }
+  out.add(PREMIUM_CLINIC_GROUP);
+  out.add(LEGACY_PREMIUM_CLINIC_GROUP);
+  out.add(REFERRAL_CLINIC_NAME);
+  out.add('หัวหน้าหน่วย OPD');
+  return out;
+}
 
+export function isExternalOpdOtRecord(
+  ot: Pick<OTAttendance, 'staffName' | 'homeClinic' | 'isExternal' | 'affiliation'>,
+  staffList?: ReadonlyArray<StaffMember>,
+  knownOpdClinics?: ReadonlyArray<string>,
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): boolean {
+  if (ot.isExternal) return true;
+  const rawHome = String(ot.homeClinic || '').trim();
+  const rawAff = String(ot.affiliation || '').trim();
+  const extRegex = /^(?:ภายนอก|external|นอก\s*opd|เฉพาะกิจ)/i;
+  if (extRegex.test(rawHome) || rawHome.toLowerCase().includes('external')) return true;
+  if (extRegex.test(rawAff) || rawAff.toLowerCase().includes('external')) return true;
 
+  const knownOpdSet = buildKnownOpdUnitSet(knownOpdClinics, premiumSubClinics);
+  if (rawAff) {
+    const affUnit = normalizeWorkloadUnitName(rawAff, premiumSubClinics);
+    if (!affUnit || !knownOpdSet.has(affUnit)) return true;
+  }
 
+  const cleanName = normalizeStaffNameKey(ot.staffName);
+  const matchedStaff =
+    cleanName && staffList
+      ? staffList.find((s) => normalizeStaffNameKey(s.name) === cleanName)
+      : undefined;
+
+  if (matchedStaff) {
+    const staffUnit = normalizeWorkloadUnitName(matchedStaff.homeClinic, premiumSubClinics);
+    if (staffUnit && !knownOpdSet.has(staffUnit)) return true;
+    return false;
+  }
+
+  const homeUnit = normalizeWorkloadUnitName(rawHome, premiumSubClinics);
+  if (rawHome && (!homeUnit || !knownOpdSet.has(homeUnit))) {
+    return true;
+  }
+  if (!rawHome && staffList && staffList.length > 0) {
+    return true;
+  }
+  return false;
+}

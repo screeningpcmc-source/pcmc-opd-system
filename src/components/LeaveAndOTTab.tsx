@@ -45,6 +45,9 @@ import {
   normalizeStaffNameKey,
   isLeaveReasonRequired,
   hasValidLeaveReason,
+  DEFAULT_PREMIUM_SUB_CLINICS,
+  REFERRAL_CLINIC_NAME,
+  isExternalOpdOtRecord,
 } from '../types';
 import {
   CalendarClock,
@@ -249,6 +252,17 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   onSaveUnitCostCenter,
 }) => {
   const todayStr = getLocalTodayIso();
+  const knownOpdClinicsForOt = useMemo(
+    () => [
+      ...inTimeClinics,
+      ...outTimeClinics,
+      ...(settings?.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS),
+      PREMIUM_CLINIC_GROUP,
+      LEGACY_PREMIUM_CLINIC_GROUP,
+      REFERRAL_CLINIC_NAME,
+    ],
+    [inTimeClinics, outTimeClinics, settings?.premiumSubClinics]
+  );
 
   const [activeSubTab, setActiveSubTab] = useState<'leave' | 'ot' | 'fiscalSummary' | 'otPayReport'>('leave');
   const [summaryReportMode, setSummaryReportMode] = useState<'ALL' | 'WORK_OT' | 'LEAVE_REPORT'>('ALL');
@@ -1733,7 +1747,13 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
       const posLabel = formatOtPaySheetPositionLabel(normPos);
       const groupKey = `${cleanName}::${posLabel}`;
       const matchedStaff = staffByName.get(cleanName);
-      const staffCode = o.isExternal ? '' : getStaffEmployeeCode(matchedStaff);
+      const isExtOt = isExternalOpdOtRecord(
+        o,
+        staffList,
+        knownOpdClinicsForOt,
+        settings?.premiumSubClinics
+      );
+      const staffCode = isExtOt ? '' : getStaffEmployeeCode(matchedStaff);
       const empCode = staffCode || (o.employeeCode || '').trim();
 
       let entry = grouped.get(groupKey);
@@ -1827,6 +1847,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
     otPaySearch,
     otRecords,
     staffList,
+    knownOpdClinicsForOt,
     customHolidays,
     settings?.stdHr,
     settings?.otHourlyRates,
@@ -3810,7 +3831,13 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                             const origin = o.affiliation || o.homeClinic;
                             const parsedWork = parseOtWorkClinic(o.workClinic);
                             const effHrs = getEffectiveOtHours(o, settings?.stdHr);
-                            const matchedStaff = !o.isExternal
+                            const isExtOt = isExternalOpdOtRecord(
+                              o,
+                              staffList,
+                              knownOpdClinicsForOt,
+                              settings?.premiumSubClinics
+                            );
+                            const matchedStaff = !isExtOt
                               ? staffList.find((s) => s.name.trim() === (o.staffName || '').trim())
                               : undefined;
                             const displayEmpCode =
@@ -3828,9 +3855,9 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                                         {displayEmpCode}
                                       </span>
                                     )}
-                                    {o.isExternal && (
-                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-100 text-indigo-800">
-                                        เฉพาะกิจ
+                                    {isExtOt && (
+                                      <span className="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
+                                        เฉพาะกิจนอก OPD
                                       </span>
                                     )}
                                   </div>
@@ -3975,7 +4002,13 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                           const origin = o.affiliation || o.homeClinic;
                           const parsedWork = parseOtWorkClinic(o.workClinic);
                           const effHrs = getEffectiveOtHours(o, settings?.stdHr);
-                          const matchedStaff = !o.isExternal
+                          const isExtOt = isExternalOpdOtRecord(
+                            o,
+                            staffList,
+                            knownOpdClinicsForOt,
+                            settings?.premiumSubClinics
+                          );
+                          const matchedStaff = !isExtOt
                             ? staffList.find((s) => s.name.trim() === (o.staffName || '').trim())
                             : undefined;
                           const displayEmpCode =
@@ -3995,7 +4028,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                                       รหัส: {displayEmpCode}
                                     </span>
                                   )}
-                                  {o.isExternal && (
+                                  {isExtOt && (
                                     <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
                                       เฉพาะกิจนอก OPD
                                     </span>
@@ -4093,7 +4126,13 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                             const origin = o.affiliation || o.homeClinic;
                             const parsedWork = parseOtWorkClinic(o.workClinic);
                             const effHrs = getEffectiveOtHours(o, settings?.stdHr);
-                            const matchedStaff = !o.isExternal
+                            const isExtOt = isExternalOpdOtRecord(
+                              o,
+                              staffList,
+                              knownOpdClinicsForOt,
+                              settings?.premiumSubClinics
+                            );
+                            const matchedStaff = !isExtOt
                               ? staffList.find((s) => s.name.trim() === (o.staffName || '').trim())
                               : undefined;
                             const displayEmpCode =
@@ -4122,7 +4161,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                                         {displayEmpCode}
                                       </span>
                                     )}
-                                    {o.isExternal && (
+                                    {isExtOt && (
                                       <span className="inline-block px-1.5 py-0.5 rounded text-[10px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-200">
                                         เฉพาะกิจนอก OPD
                                       </span>
@@ -6010,13 +6049,21 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                   <input
                     type="text"
                     value={editingOT.affiliation || editingOT.homeClinic}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const isExtEdit =
+                        editingOT.isExternal ||
+                        isExternalOpdOtRecord(
+                          editingOT,
+                          staffList,
+                          knownOpdClinicsForOt,
+                          settings?.premiumSubClinics
+                        );
                       setEditingOT({
                         ...editingOT,
                         homeClinic: e.target.value,
-                        affiliation: editingOT.isExternal ? e.target.value : editingOT.affiliation,
-                      })
-                    }
+                        affiliation: isExtEdit ? e.target.value : editingOT.affiliation,
+                      });
+                    }}
                     className="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg text-xs"
                   />
                 </div>
