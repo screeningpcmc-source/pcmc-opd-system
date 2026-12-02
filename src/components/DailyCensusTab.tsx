@@ -535,10 +535,11 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         workloads,
         date,
         shiftFilter,
+        inTimeClinics: settings?.inTimeClinics,
         premiumSubClinics,
         includeClinicBreakdown: true,
       }),
-    [workloads, date, shiftFilter, premiumSubClinics]
+    [workloads, date, shiftFilter, settings?.inTimeClinics, premiumSubClinics]
   );
 
   // Copy Summary text for LINE message
@@ -565,7 +566,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
       await onSendLineReportNow({
         date,
         shift: shiftFilter,
-        message: currentLineMessage,
+        message: lineSendFormat === 'IMAGE_ONLY' ? '' : currentLineMessage,
         imageDataUrl,
         sendAsImage: wantImage,
         sendFormat: lineSendFormat,

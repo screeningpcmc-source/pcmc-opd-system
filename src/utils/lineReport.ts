@@ -1,8 +1,12 @@
 import {
   DailyWorkload,
   WorkShift,
+  IN_TIME_CLINICS,
+  REFERRAL_CLINIC_NAME,
   PREMIUM_CLINIC_GROUP,
+  LEGACY_PREMIUM_CLINIC_GROUP,
   DEFAULT_PREMIUM_SUB_CLINICS,
+  isPremiumPoolClinicName,
   isPremiumWorkloadRecord,
   normalizeWorkloadRecord,
   getEffectiveTotalPt,
@@ -20,10 +24,119 @@ import {
 } from '../types';
 import { formatThaiFullDate, getLocalTodayIso } from './thaiDate';
 
+export const EXCLUDED_MISSING_REPORT_UNITS = ['หัวหน้าหน่วย OPD'] as const;
+
+export function isExcludedFromMissingReport(clinicName?: string | null): boolean {
+  const norm = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!norm) return true;
+  return EXCLUDED_MISSING_REPORT_UNITS.some((ex) => ex === norm);
+}
+
+export function getExpectedInTimeClinicsForCompleteness(
+  inTimeClinics?: readonly string[],
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): string[] {
+  const base =
+    inTimeClinics && inTimeClinics.length > 0 ? inTimeClinics : IN_TIME_CLINICS;
+  const seen = new Set<string>();
+  const result: string[] = [];
+
+  const pushUnit = (raw: string) => {
+    const trimmed = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!trimmed) return;
+    if (isExcludedFromMissingReport(trimmed)) return;
+    const canonical =
+      trimmed === PREMIUM_CLINIC_GROUP ||
+      trimmed === LEGACY_PREMIUM_CLINIC_GROUP ||
+      isPremiumPoolClinicName(trimmed) ||
+      /-Premium$/i.test(trimmed) ||
+      premiumSubClinics.includes(trimmed)
+        ? PREMIUM_CLINIC_GROUP
+        : trimmed;
+    if (!seen.has(canonical)) {
+      seen.add(canonical);
+      result.push(canonical);
+    }
+  };
+
+  base.forEach(pushUnit);
+  pushUnit(PREMIUM_CLINIC_GROUP);
+  pushUnit(REFERRAL_CLINIC_NAME);
+  return result;
+}
+
+export function getMissingInTimeClinicsForDate(params: {
+  workloads: ReadonlyArray<DailyWorkload>;
+  date: string;
+  inTimeClinics?: readonly string[];
+  premiumSubClinics?: readonly string[];
+}): {
+  expectedClinics: string[];
+  reportedClinics: string[];
+  missingClinics: string[];
+  offDutyClinics: string[];
+} {
+  const normDate = normalizeWorkloadDateStr(params.date) || String(params.date || '').trim();
+  const premSubs = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS;
+  const expectedClinics = getExpectedInTimeClinicsForCompleteness(
+    params.inTimeClinics,
+    premSubs
+  );
+
+  const reportedSet = new Set<string>();
+  const offDutySet = new Set<string>();
+
+  params.workloads.forEach((w) => {
+    if (normalizeWorkloadDateStr(w.date) !== normDate) return;
+    if (normalizeWorkloadShiftStr(w.shift) !== 'ในเวลา 08:00-16:00') return;
+    const unit = isPremiumWorkloadRecord(w, [...premSubs])
+      ? PREMIUM_CLINIC_GROUP
+      : String(w.clinic || '').replace(/\s+/g, ' ').trim();
+    if (!unit) return;
+    if (isOffDutyWorkload(w)) {
+      offDutySet.add(unit);
+    } else {
+      reportedSet.add(unit);
+    }
+  });
+
+  const reportedClinics = expectedClinics.filter(
+    (c) => reportedSet.has(c) || offDutySet.has(c)
+  );
+  const missingClinics = expectedClinics.filter(
+    (c) => !reportedSet.has(c) && !offDutySet.has(c)
+  );
+  const offDutyClinics = expectedClinics.filter((c) => offDutySet.has(c));
+
+  return {
+    expectedClinics,
+    reportedClinics,
+    missingClinics,
+    offDutyClinics,
+  };
+}
+
+export function buildInTimeMissingClinicsAlert(params: {
+  workloads: ReadonlyArray<DailyWorkload>;
+  date: string;
+  inTimeClinics?: readonly string[];
+  premiumSubClinics?: readonly string[];
+}): string {
+  const info = getMissingInTimeClinicsForDate(params);
+  if (info.missingClinics.length === 0) return '';
+  const formattedThaiDate = formatThaiFullDate(params.date);
+  const listLines = info.missingClinics.map((c, idx) => `${idx + 1}. ${c}`);
+  return `⏳ แจ้งเตือนแผนกที่ยังไม่ได้รายงานภาระงาน (ในเวลา 08:00-16:00 น.)
+📅 ประจำวันที่: ${formattedThaiDate} (รายงานแล้ว ${info.reportedClinics.length}/${info.expectedClinics.length} แผนก)
+แผนกที่ยังไม่รายงาน (${info.missingClinics.length} แผนก):
+${listLines.join('\n')}`;
+}
+
 export interface BuildDailyCensusLineOptions {
   workloads: DailyWorkload[];
   date: string;
   shiftFilter?: 'ALL' | WorkShift | string;
+  inTimeClinics?: string[];
   premiumSubClinics?: string[];
   includeClinicBreakdown?: boolean;
 }
@@ -60,6 +173,7 @@ export function buildDailyCensusLineMessage({
   workloads,
   date,
   shiftFilter = 'ในเวลา 08:00-16:00',
+  inTimeClinics,
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
   includeClinicBreakdown = true,
 }: BuildDailyCensusLineOptions): string {
@@ -273,6 +387,21 @@ export function buildDailyCensusLineMessage({
 ⚠️ ยังไม่พบข้อมูลบันทึกภาระงานในวันที่และกะเวลาที่กำหนด`;
   }
 
+  let missingInTimeSection = '';
+  if (shiftFilterNorm === 'ในเวลา 08:00-16:00') {
+    const missingInfo = getMissingInTimeClinicsForDate({
+      workloads,
+      date,
+      inTimeClinics,
+      premiumSubClinics,
+    });
+    if (missingInfo.missingClinics.length > 0) {
+      missingInTimeSection = `\n──────────────────\n⏳ แผนกที่ยังไม่รายงาน (${missingInfo.missingClinics.length} แผนก):\n${missingInfo.missingClinics
+        .map((c, idx) => `${idx + 1}. ${c}`)
+        .join('\n')}`;
+    }
+  }
+
   const message = `📊 รายงานภาระงานผู้ป่วยนอก OPD PCMC
 🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
 📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})
@@ -280,7 +409,7 @@ export function buildDailyCensusLineMessage({
 👥 ผู้ป่วยนอกรวม: ${totals.totalPt.toLocaleString()} ราย (ผู้ใหญ่ ${totals.adultPt.toLocaleString()} | เด็ก ${totals.childPt.toLocaleString()})
 🛌 รับไว้รักษา (Admit): ${totals.admit.toLocaleString()} ราย
 👩‍⚕️ กำลังคนพยาบาลปฏิบัติงาน (RN+PN+NA): ${totalNursing.toFixed(1)} แรง
-(RN: ${totals.rn.toFixed(1)} | PN: ${totals.pn.toFixed(1)} | NA: ${totals.na.toFixed(1)})${regularBreakdown}${premiumSection}${referralSection}
+(RN: ${totals.rn.toFixed(1)} | PN: ${totals.pn.toFixed(1)} | NA: ${totals.na.toFixed(1)})${regularBreakdown}${premiumSection}${referralSection}${missingInTimeSection}
 ──────────────────
 บันทึกทั้งหมด ${clinicCount} คลินิกหลัก${
     offDutyCount > 0 ? ` (เปิดบริการ ${clinicCount - offDutyCount} | Off เวร ${offDutyCount})` : ''

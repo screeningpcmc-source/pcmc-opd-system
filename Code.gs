@@ -3796,6 +3796,92 @@ function syncLineAutomationTriggers_(enabled, timeStr, settingsMapOverride) {
   return { installed: true, count: 2, nextRunAt: nextRunThai };
 }
 
+var EXCLUDED_MISSING_REPORT_UNITS_GAS = ['หัวหน้าหน่วย OPD'];
+
+function isExcludedFromMissingReportGas_(clinicName) {
+  var norm = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!norm) return true;
+  return EXCLUDED_MISSING_REPORT_UNITS_GAS.indexOf(norm) !== -1;
+}
+
+function getExpectedInTimeClinicsGas_(settingsMap) {
+  var rawIn = String((settingsMap && settingsMap['In_Time_Clinics']) || '').split(',').map(function(s) {
+    return s.replace(/\s+/g, ' ').trim();
+  }).filter(Boolean);
+  var base = rawIn.length > 0 ? rawIn : DEFAULT_IN_TIME_CLINICS.slice();
+  var premRaw = String((settingsMap && settingsMap['Premium_Sub_Clinics']) || DEFAULT_PREMIUM_SUB_CLINICS.join(', '));
+  var premSubs = premRaw.split(',').map(function(s) { return s.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+  var seen = {};
+  var out = [];
+  var addUnit = function(rawName) {
+    var nm = String(rawName || '').replace(/\s+/g, ' ').trim();
+    if (!nm || isExcludedFromMissingReportGas_(nm)) return;
+    var canonical = (
+      nm === 'ศูนย์ปัญญาภิรมย์' ||
+      nm === 'คลินิกพิเศษ PREMIUM' ||
+      nm.indexOf('ศูนย์ปัญญาภิรมย์') === 0 ||
+      /-Premium$/i.test(nm) ||
+      premSubs.indexOf(nm) !== -1
+    ) ? 'ศูนย์ปัญญาภิรมย์' : nm;
+    if (!seen[canonical]) {
+      seen[canonical] = true;
+      out.push(canonical);
+    }
+  };
+  base.forEach(addUnit);
+  addUnit('ศูนย์ปัญญาภิรมย์');
+  addUnit('ศูนย์รับ - ส่งต่อผู้ป่วย');
+  return out;
+}
+
+function getMissingInTimeClinicsForDateGas_(targetDate, settingsMap) {
+  var normDate = normalizeSheetDateGas_(targetDate) || String(targetDate || '').trim();
+  var expectedClinics = getExpectedInTimeClinicsGas_(settingsMap);
+  var premRaw = String((settingsMap && settingsMap['Premium_Sub_Clinics']) || DEFAULT_PREMIUM_SUB_CLINICS.join(', '));
+  var premSubs = premRaw.split(',').map(function(s) { return s.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+
+  var wlData = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
+  var hasId = wlData.headers[0] === 'Record_ID';
+  var off = hasId ? 1 : 0;
+  var reportedMap = {};
+
+  wlData.rows.forEach(function(r) {
+    var d = normalizeSheetDateGas_(r[off]);
+    var sh = String(r[off + 1] || '').replace(/\s+/g, ' ').trim();
+    var cl = String(r[off + 2] || '').replace(/\s+/g, ' ').trim();
+    if (!d || !cl) return;
+    if (d !== normDate || sh !== 'ในเวลา 08:00-16:00') return;
+    var clinicGroup = String(r[off + 15] || '').trim();
+    var recordType = String(r[off + 17] || '').trim().toUpperCase();
+    var isPrem = recordType === 'PREMIUM_POOL' || recordType === 'PREMIUM_SUB' ||
+      clinicGroup === 'ศูนย์ปัญญาภิรมย์' || clinicGroup === 'คลินิกพิเศษ PREMIUM' ||
+      cl.indexOf('ศูนย์ปัญญาภิรมย์') === 0 || /-Premium$/i.test(cl) || premSubs.indexOf(cl) !== -1;
+    var canonical = isPrem ? 'ศูนย์ปัญญาภิรมย์' : cl;
+    reportedMap[canonical] = true;
+  });
+
+  var reportedClinics = expectedClinics.filter(function(c) { return Boolean(reportedMap[c]); });
+  var missingClinics = expectedClinics.filter(function(c) { return !reportedMap[c]; });
+  return {
+    expectedClinics: expectedClinics,
+    reportedClinics: reportedClinics,
+    missingClinics: missingClinics
+  };
+}
+
+function buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) {
+  var info = getMissingInTimeClinicsForDateGas_(targetDate, settingsMap);
+  if (!info.missingClinics || info.missingClinics.length === 0) return '';
+  var formattedThaiDate = formatThaiFullDateGas_(targetDate);
+  var lines = info.missingClinics.map(function(c, idx) {
+    return (idx + 1) + '. ' + c;
+  });
+  return '⏳ แจ้งเตือนแผนกที่ยังไม่ได้รายงานภาระงาน (ในเวลา 08:00-16:00 น.)\n' +
+    '📅 ประจำวันที่: ' + formattedThaiDate + ' (รายงานแล้ว ' + info.reportedClinics.length + '/' + info.expectedClinics.length + ' แผนก)\n' +
+    'แผนกที่ยังไม่รายงาน (' + info.missingClinics.length + ' แผนก):\n' +
+    lines.join('\n');
+}
+
 function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap) {
   var workloadData = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
   var hasId = workloadData.headers[0] === 'Record_ID';
@@ -4021,6 +4107,15 @@ function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap) {
       (reporters.length > 0 ? '\nผู้รายงาน: ' + reporters.join(', ') : '');
   }
 
+  var missingInTimeSection = '';
+  if (shiftTarget === 'ในเวลา 08:00-16:00') {
+    var missingInfoGas = getMissingInTimeClinicsForDateGas_(normTargetDate, settingsMap);
+    if (missingInfoGas.missingClinics.length > 0) {
+      missingInTimeSection = '\n──────────────────\n⏳ แผนกที่ยังไม่รายงาน (' + missingInfoGas.missingClinics.length + ' แผนก):\n' +
+        missingInfoGas.missingClinics.map(function(c, idx) { return (idx + 1) + '. ' + c; }).join('\n');
+    }
+  }
+
   var totalNursing = totals.rn + totals.pn + totals.na;
   var clinicCount = regularRows.length + premKeys.length;
   var msg = '📊 รายงานภาระงานผู้ป่วยนอก OPD PCMC\n' +
@@ -4034,6 +4129,7 @@ function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap) {
     (regularLines.length > 0 ? '\n──────────────────\n📋 รายละเอียดแยกห้องตรวจ:\n' + regularLines.join('\n') : '') +
     (premiumBlocks.length > 0 ? '\n──────────────────\n' + premiumBlocks.join('\n') : '') +
     referralSection +
+    missingInTimeSection +
     '\n──────────────────\nบันทึกทั้งหมด ' + clinicCount + ' คลินิกหลัก' +
     (offDutyCount > 0 ? ' (เปิดบริการ ' + (clinicCount - offDutyCount) + ' | Off เวร ' + offDutyCount + ')' : '');
 
@@ -4052,7 +4148,7 @@ function normalizeLineSendFormatGas_(rawFmt, legacySendAsImage) {
   return 'BOTH';
 }
 
-function pushLineMessageGas_(channelAccessToken, targetIdsInput, text, imageUrl, previewImageUrl, sendFormat, allowTextFallbackOnMissingImg) {
+function pushLineMessageGas_(channelAccessToken, targetIdsInput, text, imageUrl, previewImageUrl, sendFormat, allowTextFallbackOnMissingImg, missingNoticeText) {
   var token = String(channelAccessToken || '').trim();
   var targetList = Array.isArray(targetIdsInput)
     ? targetIdsInput
@@ -4073,11 +4169,19 @@ function pushLineMessageGas_(channelAccessToken, targetIdsInput, text, imageUrl,
       previewImageUrl: cleanPreviewUrl.indexOf('https://') === 0 ? cleanPreviewUrl : cleanImageUrl
     });
   }
-  if ((fmt !== 'IMAGE_ONLY' || (allowTextFallbackOnMissingImg && messages.length === 0)) && String(text || '').trim()) {
+  if (fmt === 'IMAGE_ONLY') {
+    if (messages.length === 0) {
+      return { ok: false, error: 'เลือกส่งเฉพาะรูปภาพ (.jpeg) แต่ไม่สามารถสร้างหรืออัปโหลดภาพขึ้น Google Drive ได้' };
+    }
+    var cleanMissingNotice = String(missingNoticeText || '').trim();
+    if (cleanMissingNotice) {
+      messages.push({
+        type: 'text',
+        text: cleanMissingNotice.length > 4950 ? cleanMissingNotice.slice(0, 4900) : cleanMissingNotice
+      });
+    }
+  } else if ((fmt !== 'IMAGE_ONLY' || (allowTextFallbackOnMissingImg && messages.length === 0)) && String(text || '').trim()) {
     messages.push({ type: 'text', text: String(text || '') });
-  }
-  if (fmt === 'IMAGE_ONLY' && messages.length === 0) {
-    return { ok: false, error: 'เลือกส่งเฉพาะรูปภาพ (.jpeg) แต่ไม่สามารถสร้างหรืออัปโหลดภาพขึ้น Google Drive ได้' };
   }
   if (messages.length === 0) {
     return { ok: false, error: 'ไม่มีข้อความหรือรูปภาพที่จะส่ง' };
@@ -5693,12 +5797,13 @@ function handleLineWebhookEvents_(events) {
           effShift = (targetCheckDate === todayYmd && bkkHrNow >= 16) ? 'นอกเวลาเย็น 16:00-20:00' : 'ในเวลา 08:00-16:00';
         }
       }
-      var inClinicsRaw = String(settingsMap['In_Time_Clinics'] || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-      var inClinicsCfg = inClinicsRaw.length > 0 ? inClinicsRaw.slice() : DEFAULT_IN_TIME_CLINICS.slice();
-      if (inClinicsCfg.indexOf('ศูนย์ปัญญาภิรมย์') === -1) inClinicsCfg.push('ศูนย์ปัญญาภิรมย์');
-      if (inClinicsCfg.indexOf('ศูนย์รับ - ส่งต่อผู้ป่วย') === -1) inClinicsCfg.push('ศูนย์รับ - ส่งต่อผู้ป่วย');
-      var outClinicsRaw = String(settingsMap['Out_Time_Clinics'] || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-      var outClinicsCfg = outClinicsRaw.length > 0 ? outClinicsRaw.slice() : DEFAULT_OUT_TIME_CLINICS.slice();
+      var inClinicsCfg = getExpectedInTimeClinicsGas_(settingsMap);
+      var outClinicsRaw = String(settingsMap['Out_Time_Clinics'] || '').split(',').map(function(s) { return s.trim(); }).filter(function(s) {
+        return Boolean(s) && !isExcludedFromMissingReportGas_(s);
+      });
+      var outClinicsCfg = outClinicsRaw.length > 0 ? outClinicsRaw.slice() : DEFAULT_OUT_TIME_CLINICS.filter(function(c) {
+        return !isExcludedFromMissingReportGas_(c);
+      });
       var expectedClinics = (effShift === 'ในเวลา 08:00-16:00') ? inClinicsCfg : outClinicsCfg;
 
       var wlChk = getWlDataGas();
@@ -6537,12 +6642,25 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
 
   var legacyImgPref = String(settingsMap['Line_Send_As_Image'] || 'true').toLowerCase() !== 'false';
   var resolvedSendFormat = normalizeLineSendFormatGas_(
-    (extraPayload && extraPayload.sendFormat) || settingsMap['Line_Send_Format'],
+    (sourceTag === 'MANUAL' && extraPayload && extraPayload.sendFormat)
+      ? extraPayload.sendFormat
+      : (settingsMap['Line_Send_Format'] || (extraPayload && extraPayload.sendFormat)),
     (specificSchedule && specificSchedule.sendAsImage !== undefined) ? Boolean(specificSchedule.sendAsImage) : legacyImgPref
   );
+  if (specificSchedule && specificSchedule.sendAsImage === false) {
+    resolvedSendFormat = 'TEXT_ONLY';
+  }
 
   // ALWAYS compute live report directly from Google Sheets first to prevent stale 0-clinic client tabs from overriding live data!
   var report = buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap);
+  if (sourceTag !== 'MANUAL' && report.clinicCount === 0) {
+    return {
+      success: true,
+      skipped: true,
+      reason: 'No workload data for target shift (' + targetDate + ' / ' + shiftFilter + ')'
+    };
+  }
+
   var extraMsg = String((extraPayload && extraPayload.message) || '').trim();
   var clientClinicCount = (extraPayload && extraPayload.clientClinicCount !== undefined && extraPayload.clientClinicCount !== null)
     ? Number(extraPayload.clientClinicCount)
@@ -6553,15 +6671,23 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
     extraMsg.indexOf('0 คลินิก') !== -1
   );
 
+  var isInTimeShiftGas = (shiftFilter.replace(/\s+/g, ' ').trim() === 'ในเวลา 08:00-16:00');
+  var missingNoticeText = (resolvedSendFormat === 'IMAGE_ONLY' && isInTimeShiftGas)
+    ? (buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) || String((extraPayload && extraPayload.missingNoticeText) || '').trim())
+    : '';
+
   var imageUrl = '';
   var previewImageUrl = '';
-  var textToSend = report.text;
-  var allowFallbackText = (sourceTag === 'AUTO_EXACT' || sourceTag === 'AUTO_TRIGGER' || sourceTag === 'AUTO_BACKUP' || sourceTag === 'AUTO_RETRY');
+  var textToSend = resolvedSendFormat === 'IMAGE_ONLY' ? '' : report.text;
+  var allowFallbackText = (resolvedSendFormat !== 'IMAGE_ONLY') &&
+    (sourceTag === 'AUTO_EXACT' || sourceTag === 'AUTO_TRIGGER' || sourceTag === 'AUTO_BACKUP' || sourceTag === 'AUTO_RETRY' || sourceTag === 'SERVER_BACKUP');
 
   if (clientReportedEmpty && report.clinicCount > 0) {
     // Discard stale client 0-clinic JPEG & text; send authoritative Google Sheets report text instead
-    allowFallbackText = true;
-    textToSend = report.text;
+    if (resolvedSendFormat !== 'IMAGE_ONLY') {
+      allowFallbackText = true;
+      textToSend = report.text;
+    }
   } else {
     imageUrl = String((extraPayload && extraPayload.imageUrl) || '').trim();
     previewImageUrl = String((extraPayload && extraPayload.previewImageUrl) || imageUrl).trim();
@@ -6575,7 +6701,7 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
         previewImageUrl = upRes.previewImageUrl || upRes.imageUrl;
       }
     }
-    textToSend = extraMsg || report.text;
+    textToSend = resolvedSendFormat === 'IMAGE_ONLY' ? '' : (extraMsg || report.text);
   }
 
   var pushRes = pushLineMessageGas_(
@@ -6585,7 +6711,8 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
     imageUrl,
     previewImageUrl,
     resolvedSendFormat,
-    allowFallbackText
+    allowFallbackText,
+    missingNoticeText
   );
   var nowThai = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
 
@@ -6690,9 +6817,9 @@ function runDueLineSchedulesGas_(sourceTag) {
 
       var targetDate = resolveAutoReportTargetDateGas_(sch.reportDayMode || settingsMap['Line_Auto_Report_Day'] || 'TODAY', bkk.ymd);
       var liveCheck = buildDailyCensusLineMessageGas_(targetDate, sch.shift || 'ในเวลา 08:00-16:00', settingsMap);
-      // 15-minute grace period: if Sheet still has 0 clinics at :00..:14, hold & retry instead of locking blank 0-clinic report
-      if (liveCheck.clinicCount === 0 && diff < 15) {
-        needsRetry = true;
+      // Skip sending completely when 0 clinics reported for target shift (never send "⚠️ ยังไม่พบข้อมูล..." in auto mode)
+      if (liveCheck.clinicCount === 0) {
+        if (diff < 15) needsRetry = true;
         continue;
       }
       var sentRes = sendScheduledCensusReportGas_(sourceTag, sch, null);
@@ -6885,6 +7012,18 @@ function sendAutoScheduledLineReportFromClientApi_(payload) {
 }
 
 function sendDailyCensusToLineNowFromApi_(payload) {
+  // Route server/cron backup invocations carrying scheduleId (and not manualTest) through deduplicated scheduler
+  if (payload && payload.scheduleId && !payload.manualTest) {
+    var schedObjBackup = {
+      id: String(payload.scheduleId || '').trim(),
+      time: String(payload.scheduleTime || '').trim(),
+      label: String(payload.scheduleLabel || '').trim(),
+      shift: String(payload.shift || '').trim(),
+      reportDayMode: String(payload.reportDayMode || '').trim()
+    };
+    return sendScheduledCensusReportGas_('SERVER_BACKUP', schedObjBackup, payload);
+  }
+
   var settingsMap = readSettingsMapGas_();
   var token = String(payload.channelAccessToken || '').trim() ||
     String(PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN') || '').trim();
@@ -6915,14 +7054,21 @@ function sendDailyCensusToLineNowFromApi_(payload) {
     legacyImgPref
   );
 
+  var isInTimeNow = (shiftFilter.replace(/\s+/g, ' ').trim() === 'ในเวลา 08:00-16:00');
+  var missingNoticeText = (sendFormat === 'IMAGE_ONLY' && isInTimeNow)
+    ? (buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) || String(payload.missingNoticeText || '').trim())
+    : '';
+
   var imageUrl = '';
   var previewImageUrl = '';
-  var textToSend = rawClientMsg || built.text;
+  var textToSend = sendFormat === 'IMAGE_ONLY' ? '' : (rawClientMsg || built.text);
   var allowTextFallback = false;
 
   if (clientEmpty && built.clinicCount > 0) {
-    textToSend = built.text;
-    allowTextFallback = true;
+    if (sendFormat !== 'IMAGE_ONLY') {
+      textToSend = built.text;
+      allowTextFallback = true;
+    }
   } else {
     imageUrl = String(payload.imageUrl || '').trim();
     previewImageUrl = String(payload.previewImageUrl || imageUrl).trim();
@@ -6938,7 +7084,7 @@ function sendDailyCensusToLineNowFromApi_(payload) {
     }
   }
 
-  var pushRes = pushLineMessageGas_(token, targetIds, textToSend, imageUrl, previewImageUrl, sendFormat, allowTextFallback);
+  var pushRes = pushLineMessageGas_(token, targetIds, textToSend, imageUrl, previewImageUrl, sendFormat, allowTextFallback, missingNoticeText);
   var nowThai = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'yyyy-MM-dd HH:mm:ss');
   var bkkMonthNow = bkk.ymd.slice(0, 7);
   if (pushRes.ok) {

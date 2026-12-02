@@ -244,3 +244,66 @@ export function doesDateMatchLineDayRule(
   const isHol = isWeekendOrThaiHoliday(isoDate, customHolidays);
   return dayRule === 'WEEKENDS_AND_HOLIDAYS' ? isHol : !isHol;
 }
+
+export function getBangkokNowParts(now: Date = new Date()): {
+  ymd: string;
+  hour: number;
+  minute: number;
+  hm: string;
+} {
+  try {
+    const fmt = new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Bangkok',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+    const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+    const rawHour = parts.hour === '24' ? '00' : (parts.hour || '00');
+    const rawMin = parts.minute || '00';
+    return {
+      ymd: `${parts.year}-${parts.month}-${parts.day}`,
+      hour: Number(rawHour) || 0,
+      minute: Number(rawMin) || 0,
+      hm: `${rawHour.padStart(2, '0')}:${rawMin.padStart(2, '0')}`,
+    };
+  } catch {
+    const bkk = new Date(now.getTime() + 7 * 3600 * 1000);
+    const y = bkk.getUTCFullYear();
+    const m = String(bkk.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(bkk.getUTCDate()).padStart(2, '0');
+    const hh = bkk.getUTCHours();
+    const mm = bkk.getUTCMinutes();
+    return {
+      ymd: `${y}-${m}-${d}`,
+      hour: hh,
+      minute: mm,
+      hm: `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`,
+    };
+  }
+}
+
+/**
+ * Computes default Daily Workload shift based on real Bangkok date/time & Thai holidays:
+ * - Weekends / Thai public or hospital holidays -> 'นอกเวลาวันหยุด 08:00-12:00'
+ * - Mon–Fri workday on today after 16:00 -> 'นอกเวลาเย็น 16:00-20:00'
+ * - Mon–Fri workday 08:00–16:00 (or past workday) -> 'ในเวลา 08:00-16:00'
+ */
+export function getDefaultWorkloadShiftForDateTime(
+  isoDate: string,
+  customHolidays: CustomHoliday[] = [],
+  now: Date = new Date()
+): 'ในเวลา 08:00-16:00' | 'นอกเวลาเย็น 16:00-20:00' | 'นอกเวลาวันหยุด 08:00-12:00' {
+  if (isWeekendOrThaiHoliday(isoDate, customHolidays)) {
+    return 'นอกเวลาวันหยุด 08:00-12:00';
+  }
+  const bkk = getBangkokNowParts(now);
+  if (isoDate === bkk.ymd && bkk.hour >= 16) {
+    return 'นอกเวลาเย็น 16:00-20:00';
+  }
+  return 'ในเวลา 08:00-16:00';
+}
+

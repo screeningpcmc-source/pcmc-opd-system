@@ -43,8 +43,9 @@ import {
   normalizeStaffNameKey,
 } from '../types';
 import { ThaiMonthInput } from './ThaiDateInput';
-import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso } from '../utils/thaiDate';
-import { getHolidaysForYear } from '../utils/thaiHolidays';
+import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso, getLocalTodayIso } from '../utils/thaiDate';
+import { getHolidaysForYear, isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
+import { getExpectedInTimeClinicsForCompleteness } from '../utils/lineReport';
 import { exportElementAsJpeg } from '../utils/exportImage';
 import {
   OPHTHALMOLOGY_CLINIC_NAME,
@@ -80,7 +81,10 @@ import {
   Eye,
   Download,
   RefreshCw,
-  Link2
+  Link2,
+  Clock,
+  Copy,
+  Check
 } from 'lucide-react';
 
 interface ProductivityTabProps {
@@ -117,6 +121,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   const [excludeLasik, setExcludeLasik] = useState<boolean>(true); // Default exclude LASIK as per standard OPD nursing formula
   const [excludeReferral, setExcludeReferral] = useState<boolean>(false);
   const [showAllVerificationDays, setShowAllVerificationDays] = useState<boolean>(false);
+  const [missingReportViewMode, setMissingReportViewMode] = useState<'byClinic' | 'byDate'>('byClinic');
+  const [showOnlyIncompleteClinics, setShowOnlyIncompleteClinics] = useState<boolean>(true);
+  const [copiedMissingSummary, setCopiedMissingSummary] = useState<boolean>(false);
   const [isExportingJpeg, setIsExportingJpeg] = useState<boolean>(false);
   const [eyeNaMappingMode, setEyeNaMappingMode] = useState<EyeNaMappingMode>('auto');
   const [includeEyeInPrint, setIncludeEyeInPrint] = useState<boolean>(true);
@@ -125,6 +132,130 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   const eyeReportSheetRef = useRef<HTMLDivElement | null>(null);
 
   const uniqueLeaves = useMemo(() => deduplicateLeaves(leaves), [leaves]);
+
+  // In-time (08:00-16:00) completeness audit across elapsed workdays in selectedMonth (excludes "หัวหน้าหน่วย OPD")
+  const inTimeMissingReport = useMemo(() => {
+    const customHols = settings.customHolidays || [];
+    const expectedClinics = getExpectedInTimeClinicsForCompleteness(inTimeClinics, premiumSubClinics);
+    const todayIso = getLocalTodayIso();
+    const mMatch = (selectedMonth || '').match(/^(\d{4})-(\d{2})$/);
+    if (!mMatch) {
+      return {
+        expectedClinics,
+        elapsedWorkdays: [] as string[],
+        byClinic: [] as Array<{
+          clinic: string;
+          reportedDays: number;
+          missingDates: string[];
+          completionPct: number;
+        }>,
+        byDate: [] as Array<{
+          date: string;
+          reportedCount: number;
+          missingClinics: string[];
+        }>,
+        incompleteClinicsCount: 0,
+        completeClinicsCount: expectedClinics.length,
+        totalMissingSlots: 0,
+      };
+    }
+
+    const year = Number(mMatch[1]);
+    const month = Number(mMatch[2]);
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const elapsedWorkdays: string[] = [];
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      if (iso > todayIso) break;
+      if (!isWeekendOrThaiHoliday(iso, customHols)) {
+        elapsedWorkdays.push(iso);
+      }
+    }
+
+    const reportedByDate = new Map<string, Set<string>>();
+    elapsedWorkdays.forEach((d) => reportedByDate.set(d, new Set<string>()));
+
+    workloads.forEach((w) => {
+      const wDate = normalizeWorkloadDateStr(w.date);
+      if (!wDate || !reportedByDate.has(wDate)) return;
+      if (normalizeWorkloadShiftStr(w.shift) !== 'ในเวลา 08:00-16:00') return;
+      const unit = isPremiumWorkloadRecord(w, premiumSubClinics)
+        ? PREMIUM_CLINIC_GROUP
+        : normalizeWorkloadUnitName(w.clinic).replace(/\s+/g, ' ').trim();
+      if (!unit) return;
+      reportedByDate.get(wDate)!.add(unit);
+    });
+
+    const byDate = elapsedWorkdays.map((iso) => {
+      const repSet = reportedByDate.get(iso) || new Set<string>();
+      const missingClinics = expectedClinics.filter((c) => !repSet.has(c));
+      return {
+        date: iso,
+        reportedCount: expectedClinics.length - missingClinics.length,
+        missingClinics,
+      };
+    });
+
+    const byClinic = expectedClinics
+      .map((clinic) => {
+        const missingDates: string[] = [];
+        elapsedWorkdays.forEach((iso) => {
+          const repSet = reportedByDate.get(iso);
+          if (!repSet || !repSet.has(clinic)) {
+            missingDates.push(iso);
+          }
+        });
+        const reportedDays = elapsedWorkdays.length - missingDates.length;
+        const completionPct =
+          elapsedWorkdays.length > 0 ? (reportedDays / elapsedWorkdays.length) * 100 : 100;
+        return {
+          clinic,
+          reportedDays,
+          missingDates,
+          completionPct,
+        };
+      })
+      .sort((a, b) => {
+        if (b.missingDates.length !== a.missingDates.length) {
+          return b.missingDates.length - a.missingDates.length;
+        }
+        return a.clinic.localeCompare(b.clinic, 'th');
+      });
+
+    const incompleteClinicsCount = byClinic.filter((c) => c.missingDates.length > 0).length;
+    const totalMissingSlots = byClinic.reduce((sum, c) => sum + c.missingDates.length, 0);
+
+    return {
+      expectedClinics,
+      elapsedWorkdays,
+      byClinic,
+      byDate,
+      incompleteClinicsCount,
+      completeClinicsCount: expectedClinics.length - incompleteClinicsCount,
+      totalMissingSlots,
+    };
+  }, [workloads, selectedMonth, inTimeClinics, premiumSubClinics, settings.customHolidays]);
+
+  const handleCopyInTimeMissingSummary = () => {
+    const incompleteRows = inTimeMissingReport.byClinic.filter((c) => c.missingDates.length > 0);
+    const header = `⏳ สรุปแผนกที่รายงานภาระงานในเวลาราชการยังไม่ครบ (08:00-16:00 น.)\nประจำเดือน ${officialReportMeta?.monthLabel || selectedMonth} (ตรวจ ${inTimeMissingReport.elapsedWorkdays.length} วันทำการ | ยกเว้น หัวหน้าหน่วย OPD)`;
+    const body =
+      incompleteRows.length === 0
+        ? '✅ ทุกแผนกรายงานครบทุกวันทำการแล้ว'
+        : incompleteRows
+            .map(
+              (item, idx) =>
+                `${idx + 1}. ${item.clinic} (ขาด ${item.missingDates.length} วัน): ${item.missingDates
+                  .map((d) => formatThaiShortDate(d))
+                  .join(', ')}`
+            )
+            .join('\n');
+    navigator.clipboard.writeText(`${header}\n──────────────────\n${body}`).then(() => {
+      setCopiedMissingSummary(true);
+      setTimeout(() => setCopiedMissingSummary(false), 2500);
+    });
+  };
 
   // Combine unique clinics list (exclude group names so "★ ศูนย์ปัญญาภิรมย์" renders once at top)
   const allClinicsList = useMemo(() => {
@@ -3135,6 +3266,263 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                             </button>
                           )}
                         </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Incomplete In-Time Workload Reporting Audit (08:00-16:00 น., Excludes หัวหน้าหน่วย OPD) */}
+      <div className="no-print bg-white rounded-2xl shadow-xs border border-rose-200/90 p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-rose-100 pb-3.5">
+          <div className="flex items-start gap-2.5">
+            <div
+              className={`p-2 rounded-xl shrink-0 ${
+                inTimeMissingReport.incompleteClinicsCount > 0
+                  ? 'bg-rose-100 text-rose-800'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-xs sm:text-sm font-bold text-gray-900">
+                รายงานแผนกที่รายงานภาระงานในเวลาราชการยังไม่ครบ (08:00-16:00 น.)
+              </h3>
+              <p className="text-[11px] text-gray-500 mt-0.5">
+                ตรวจสอบเฉพาะวันทำการจันทร์–ศุกร์ที่ไม่ใช่วันหยุด (ถึงวันปัจจุบัน) • ยกเว้น <strong>หัวหน้าหน่วย OPD</strong> • นับรวมทั้งรายงานปกติและ Off เวร
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-gray-300 bg-slate-50 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setMissingReportViewMode('byClinic')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                  missingReportViewMode === 'byClinic'
+                    ? 'bg-white text-rose-900 shadow-2xs border border-gray-200'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                มุมมองตามแผนก
+              </button>
+              <button
+                type="button"
+                onClick={() => setMissingReportViewMode('byDate')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                  missingReportViewMode === 'byDate'
+                    ? 'bg-white text-rose-900 shadow-2xs border border-gray-200'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                มุมมองตามวันที่
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowOnlyIncompleteClinics((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                showOnlyIncompleteClinics
+                  ? 'bg-rose-50 text-rose-900 border-rose-300'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-slate-50'
+              }`}
+            >
+              {showOnlyIncompleteClinics ? 'เฉพาะรายการที่ยังไม่ครบ' : 'แสดงทุกแผนก/ทุกวัน'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyInTimeMissingSummary}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+            >
+              {copiedMissingSummary ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>คัดลอกสรุปแล้ว</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>คัดลอกสรุปแจ้งเตือน</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Summary KPI Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-slate-600">วันทำการที่ตรวจสอบ</div>
+            <div className="text-lg font-extrabold text-slate-900">
+              {inTimeMissingReport.elapsedWorkdays.length}{' '}
+              <span className="text-[11px] font-normal text-slate-500">วัน</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-emerald-800">ส่งครบทุกวันทำการ</div>
+            <div className="text-lg font-extrabold text-emerald-950">
+              {inTimeMissingReport.completeClinicsCount}{' '}
+              <span className="text-[11px] font-normal text-emerald-700">
+                / {inTimeMissingReport.expectedClinics.length} แผนก
+              </span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-rose-200 bg-rose-50/70 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-rose-800">แผนกที่ยังรายงานไม่ครบ</div>
+            <div className="text-lg font-extrabold text-rose-950">
+              {inTimeMissingReport.incompleteClinicsCount}{' '}
+              <span className="text-[11px] font-normal text-rose-700">แผนก</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-amber-800">รวมวันค้างรายงานทั้งหมด</div>
+            <div className="text-lg font-extrabold text-amber-950">
+              {inTimeMissingReport.totalMissingSlots}{' '}
+              <span className="text-[11px] font-normal text-amber-700">ครั้ง-วัน</span>
+            </div>
+          </div>
+        </div>
+
+        {inTimeMissingReport.elapsedWorkdays.length === 0 ? (
+          <div className="py-6 text-center text-xs text-gray-500 bg-slate-50 rounded-xl border border-dashed border-gray-200">
+            ยังไม่มีวันทำการในเวลาราชการที่ผ่านมาในเดือนที่เลือก
+          </div>
+        ) : inTimeMissingReport.incompleteClinicsCount === 0 && showOnlyIncompleteClinics ? (
+          <div className="py-5 px-4 text-center text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              ทุกแผนก ({inTimeMissingReport.expectedClinics.length} แผนก) รายงานภาระงานในเวลาราชการ (08:00-16:00 น.) ครบทั้ง {inTimeMissingReport.elapsedWorkdays.length} วันทำการแล้ว!
+            </span>
+          </div>
+        ) : missingReportViewMode === 'byClinic' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border border-gray-200 rounded-xl overflow-hidden">
+              <thead className="bg-slate-50 text-slate-700 font-semibold border-b border-gray-200">
+                <tr>
+                  <th className="py-2 px-2.5 w-10 text-center">#</th>
+                  <th className="py-2 px-3 whitespace-nowrap">แผนก / ห้องตรวจ (ในเวลา 08:00-16:00)</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">รายงานแล้ว / วันทำการ</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">ค้างรายงาน</th>
+                  <th className="py-2 px-3">วันที่ยังไม่รายงาน (วันที่เท่าไหร่บ้าง)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {(showOnlyIncompleteClinics
+                  ? inTimeMissingReport.byClinic.filter((c) => c.missingDates.length > 0)
+                  : inTimeMissingReport.byClinic
+                ).map((item, idx) => {
+                  const hasMissing = item.missingDates.length > 0;
+                  return (
+                    <tr
+                      key={item.clinic}
+                      className={hasMissing ? 'bg-rose-50/35 hover:bg-rose-50/60 align-top' : 'bg-emerald-50/20 align-top'}
+                    >
+                      <td className="py-2 px-2.5 text-center text-gray-500 font-semibold">{idx + 1}</td>
+                      <td className="py-2 px-3 font-bold text-gray-900 whitespace-nowrap">
+                        {item.clinic}
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        <span className="font-bold text-slate-800">{item.reportedDays}</span>
+                        <span className="text-gray-400"> / {inTimeMissingReport.elapsedWorkdays.length} วัน</span>
+                        <span className="ml-1.5 text-[10px] text-gray-500">
+                          ({item.completionPct.toFixed(0)}%)
+                        </span>
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        {hasMissing ? (
+                          <span className="inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-200 font-bold text-[11px]">
+                            ขาด {item.missingDates.length} วัน
+                          </span>
+                        ) : (
+                          <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[11px]">
+                            ครบแล้ว
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        {hasMissing ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {item.missingDates.map((d) => (
+                              <span
+                                key={d}
+                                className="inline-block px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-900 text-[11px] font-medium"
+                              >
+                                {formatThaiShortDate(d)}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-emerald-700 font-medium">รายงานครบทุกวันทำการ</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border border-gray-200 rounded-xl overflow-hidden">
+              <thead className="bg-slate-50 text-slate-700 font-semibold border-b border-gray-200">
+                <tr>
+                  <th className="py-2 px-3 whitespace-nowrap">วันที่ (วันทำการ)</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">รายงานแล้ว</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">ยังไม่รายงาน</th>
+                  <th className="py-2 px-3">รายชื่อแผนกที่ยังไม่รายงานในวันนั้น</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {(showOnlyIncompleteClinics
+                  ? inTimeMissingReport.byDate.filter((d) => d.missingClinics.length > 0)
+                  : inTimeMissingReport.byDate
+                ).map((dayItem) => {
+                  const hasMissing = dayItem.missingClinics.length > 0;
+                  return (
+                    <tr
+                      key={dayItem.date}
+                      className={hasMissing ? 'bg-rose-50/35 hover:bg-rose-50/60 align-top' : 'bg-emerald-50/20 align-top'}
+                    >
+                      <td className="py-2 px-3 font-bold text-gray-900 whitespace-nowrap">
+                        {formatThaiShortDate(dayItem.date)}
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap font-semibold text-slate-800">
+                        {dayItem.reportedCount} / {inTimeMissingReport.expectedClinics.length}
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        {hasMissing ? (
+                          <span className="inline-block px-2 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-200 font-bold text-[11px]">
+                            {dayItem.missingClinics.length} แผนก
+                          </span>
+                        ) : (
+                          <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[11px]">
+                            ครบทุกแผนก
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        {hasMissing ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {dayItem.missingClinics.map((c) => (
+                              <span
+                                key={c}
+                                className="inline-block px-2 py-0.5 rounded-md bg-white border border-rose-200 text-rose-900 text-[11px] font-medium"
+                              >
+                                {c}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-emerald-700 font-medium">รายงานครบแล้วทุกแผนก</span>
+                        )}
                       </td>
                     </tr>
                   );

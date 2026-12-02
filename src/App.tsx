@@ -160,7 +160,11 @@ import {
   LineAutomationStatusInfo,
   AppDatabase
 } from './services/sheetsService';
-import { buildDailyCensusLineMessage, resolveLineAutoReportDate } from './utils/lineReport';
+import {
+  buildDailyCensusLineMessage,
+  buildInTimeMissingClinicsAlert,
+  resolveLineAutoReportDate,
+} from './utils/lineReport';
 import { renderDailyCensusReportJpegDataUrl } from './utils/censusJpegGenerator';
 import { doesDateMatchLineDayRule } from './utils/thaiHolidays';
 import { formatThaiLeaveRange, formatThaiShortDate, getLocalTodayIso } from './utils/thaiDate';
@@ -5224,21 +5228,33 @@ export default function App() {
       );
     const resolvedShift = params.shift || baseDb.settings.lineAutoShift || 'ในเวลา 08:00-16:00';
     const premSubs = baseDb.settings.premiumSubClinics || [...DEFAULT_PREMIUM_SUB_CLINICS];
-    const messageToSend =
-      (params.imageDataUrl && (params.message || '').trim()) ||
-      buildDailyCensusLineMessage({
-        workloads: baseDb.workloads,
-        date: resolvedDate,
-        shiftFilter: resolvedShift,
-        premiumSubClinics: premSubs,
-        includeClinicBreakdown: true,
-      });
-
     const resolvedSendFormat: LineSendFormat = params.sendFormat
       ? resolveLineSendFormat(params.sendFormat, params.sendAsImage)
       : typeof params.sendAsImage === 'boolean'
       ? resolveLineSendFormat(undefined, params.sendAsImage)
       : resolveLineSendFormat(baseDb.settings.lineSendFormat, baseDb.settings.lineSendAsImage);
+    const isInTimeReport = normalizeWorkloadShiftStr(resolvedShift) === 'ในเวลา 08:00-16:00';
+    const missingNoticeText =
+      resolvedSendFormat === 'IMAGE_ONLY' && isInTimeReport
+        ? buildInTimeMissingClinicsAlert({
+            workloads: baseDb.workloads,
+            date: resolvedDate,
+            inTimeClinics: baseDb.settings.inTimeClinics,
+            premiumSubClinics: premSubs,
+          })
+        : '';
+    const messageToSend =
+      resolvedSendFormat === 'IMAGE_ONLY'
+        ? ''
+        : (params.imageDataUrl && (params.message || '').trim()) ||
+          buildDailyCensusLineMessage({
+            workloads: baseDb.workloads,
+            date: resolvedDate,
+            shiftFilter: resolvedShift,
+            inTimeClinics: baseDb.settings.inTimeClinics,
+            premiumSubClinics: premSubs,
+            includeClinicBreakdown: true,
+          });
     const wantImage = resolvedSendFormat !== 'TEXT_ONLY';
     const gasUrl = (baseDb.settings.gasUrl || '').trim();
     let uploadedImageUrl = '';
@@ -5301,6 +5317,7 @@ export default function App() {
       targetId: resolvedTargetId,
       targetIds: resolvedTargetIds,
       message: messageToSend,
+      ...(missingNoticeText ? { missingNoticeText } : {}),
       sendFormat: resolvedSendFormat,
       ...(uploadedImageUrl ? { imageUrl: uploadedImageUrl, previewImageUrl: uploadedPreviewUrl } : {}),
     });
@@ -5374,7 +5391,9 @@ export default function App() {
       shift: resolvedShift,
       reportDayMode: params.reportDayMode,
       message: messageToSend,
+      ...(missingNoticeText ? { missingNoticeText } : {}),
       sendFormat: resolvedSendFormat,
+      manualTest: true,
       ...(uploadedImageUrl ? { imageUrl: uploadedImageUrl, previewImageUrl: uploadedPreviewUrl } : {}),
       db: baseDb,
     });
@@ -5507,8 +5526,8 @@ export default function App() {
           return matchDate && matchShift;
         });
 
-        // Grace window: during first 14 minutes after schTime, hold sending if 0 clinics so late-entered rows aren't skipped!
-        if (matchingRows.length === 0 && diff < 15) {
+        // Skip auto-sending when 0 matching rows exist (prevents sending unwanted "⚠️ ยังไม่พบข้อมูล..." text)
+        if (matchingRows.length === 0) {
           continue;
         }
 
@@ -5560,13 +5579,27 @@ export default function App() {
           // Proceed standalone if backend unavailable
         }
 
-        const msg = buildDailyCensusLineMessage({
-          workloads: freshDb.workloads,
-          date: targetDate,
-          shiftFilter: sch.shift,
-          premiumSubClinics: premSubs,
-          includeClinicBreakdown: true,
-        });
+        const isInTimeSch = normalizeWorkloadShiftStr(sch.shift) === 'ในเวลา 08:00-16:00';
+        const missingNoticeText =
+          schedSendFormat === 'IMAGE_ONLY' && isInTimeSch
+            ? buildInTimeMissingClinicsAlert({
+                workloads: freshDb.workloads,
+                date: targetDate,
+                inTimeClinics: freshSt.inTimeClinics,
+                premiumSubClinics: premSubs,
+              })
+            : '';
+        const msg =
+          schedSendFormat === 'IMAGE_ONLY'
+            ? ''
+            : buildDailyCensusLineMessage({
+                workloads: freshDb.workloads,
+                date: targetDate,
+                shiftFilter: sch.shift,
+                inTimeClinics: freshSt.inTimeClinics,
+                premiumSubClinics: premSubs,
+                includeClinicBreakdown: true,
+              });
 
         const groups = (freshSt.lineTargetGroups || []).filter((g) => g.enabled && (g.id || '').trim());
         const targetIds = Array.from(
@@ -5628,6 +5661,7 @@ export default function App() {
                   shift: sch.shift,
                   reportDayMode: sch.reportDayMode,
                   message: msg,
+                  ...(missingNoticeText ? { missingNoticeText } : {}),
                   clientClinicCount: matchingRows.length,
                   sendFormat: schedSendFormat,
                   ...(imageUrl ? { imageUrl, previewImageUrl } : {}),
@@ -5655,11 +5689,17 @@ export default function App() {
           }
         }
 
-        if (!sentViaGas && !alreadySentWithImageOnGas && !quotaExceeded) {
+        if (
+          !sentViaGas &&
+          !alreadySentWithImageOnGas &&
+          !quotaExceeded &&
+          !(schedSendFormat === 'IMAGE_ONLY' && !imageUrl)
+        ) {
           const proxyRes = await sendLineMessageViaServerProxy({
             targetId: targetIds[0] || DEFAULT_LINE_GROUP_ID,
             targetIds,
             message: msg,
+            ...(missingNoticeText ? { missingNoticeText } : {}),
             sendFormat: schedSendFormat,
             ...(imageUrl ? { imageUrl, previewImageUrl } : {}),
           });
@@ -6001,6 +6041,7 @@ export default function App() {
                 inTimeClinics={inTimeClinics}
                 outTimeClinics={outTimeClinics}
                 premiumSubClinics={premiumSubClinics}
+                customHolidays={db.settings.customHolidays || []}
                 leaveTypes={leaveTypes}
                 onSaveWorkload={handleSaveWorkload}
                 onSaveBatchWorkloads={handleSaveBatchWorkloads}

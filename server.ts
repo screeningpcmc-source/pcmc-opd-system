@@ -425,6 +425,7 @@ function normalizeSendFormatServer(raw?: string, legacySendAsImage?: boolean): S
 async function pushLineMessages(params: {
   targetIds: string[];
   text?: string;
+  missingNoticeText?: string;
   imageUrl?: string;
   previewImageUrl?: string;
   sendFormat?: ServerLineSendFormat;
@@ -457,22 +458,33 @@ async function pushLineMessages(params: {
       previewImageUrl: cleanPrev,
     });
   }
-  const cleanText = String(params.text || '').trim();
-  if (fmt !== 'IMAGE_ONLY' && cleanText) {
-    const finalMessage =
-      cleanText.length > 4950
-        ? `${cleanText.slice(0, 4900)}\n...(ข้อความถูกย่อตามขีดจำกัด LINE)`
-        : cleanText;
-    messages.push({ type: 'text', text: finalMessage });
-  }
-  if (fmt === 'IMAGE_ONLY' && messages.length === 0) {
-    return {
-      ok: false,
-      statusText: 'ไม่สามารถอัปโหลดรูปภาพ .jpeg ได้',
-      sentAt,
-      sentCount: 0,
-      error: 'เลือกส่งเฉพาะรูปภาพ (.jpeg) แต่ไม่สามารถสร้าง/อัปโหลดภาพขึ้น Google Drive ได้ กรุณาตรวจสอบการเชื่อมต่อและ Deploy Code.gs ล่าสุด',
-    };
+  if (fmt === 'IMAGE_ONLY') {
+    if (messages.length === 0) {
+      return {
+        ok: false,
+        statusText: 'ไม่สามารถอัปโหลดรูปภาพ .jpeg ได้',
+        sentAt,
+        sentCount: 0,
+        error: 'เลือกส่งเฉพาะรูปภาพ (.jpeg) แต่ไม่สามารถสร้าง/อัปโหลดภาพขึ้น Google Drive ได้ กรุณาตรวจสอบการเชื่อมต่อและ Deploy Code.gs ล่าสุด',
+      };
+    }
+    const cleanMissingNotice = String(params.missingNoticeText || '').trim();
+    if (cleanMissingNotice) {
+      const finalNotice =
+        cleanMissingNotice.length > 4950
+          ? `${cleanMissingNotice.slice(0, 4900)}\n...(ข้อความถูกย่อตามขีดจำกัด LINE)`
+          : cleanMissingNotice;
+      messages.push({ type: 'text', text: finalNotice });
+    }
+  } else {
+    const cleanText = String(params.text || '').trim();
+    if (cleanText) {
+      const finalMessage =
+        cleanText.length > 4950
+          ? `${cleanText.slice(0, 4900)}\n...(ข้อความถูกย่อตามขีดจำกัด LINE)`
+          : cleanText;
+      messages.push({ type: 'text', text: finalMessage });
+    }
   }
   if (messages.length === 0) {
     return { ok: false, statusText: 'ไม่มีข้อความหรือรูปภาพสำหรับส่ง', sentAt, sentCount: 0, error: 'ไม่มีข้อมูลส่ง' };
@@ -4247,14 +4259,33 @@ async function createAppServer(): Promise<void> {
                     effShift = targetCheckDate === todayYmd && bkkHr >= 16 ? 'นอกเวลาเย็น 16:00-20:00' : 'ในเวลา 08:00-16:00';
                   }
                 }
-                const inClinicsCfg: string[] = Array.isArray(settingsObj?.inTimeClinics) && settingsObj.inTimeClinics.length > 0
+                const inClinicsRaw: string[] = Array.isArray(settingsObj?.inTimeClinics) && settingsObj.inTimeClinics.length > 0
                   ? [...settingsObj.inTimeClinics]
                   : [...DEFAULT_IN_CLINICS_SERVER];
-                if (!inClinicsCfg.includes('ศูนย์ปัญญาภิรมย์')) inClinicsCfg.push('ศูนย์ปัญญาภิรมย์');
-                if (!inClinicsCfg.includes('ศูนย์รับ - ส่งต่อผู้ป่วย')) inClinicsCfg.push('ศูนย์รับ - ส่งต่อผู้ป่วย');
-                const outClinicsCfg: string[] = Array.isArray(settingsObj?.outTimeClinics) && settingsObj.outTimeClinics.length > 0
+                if (!inClinicsRaw.includes('ศูนย์ปัญญาภิรมย์')) inClinicsRaw.push('ศูนย์ปัญญาภิรมย์');
+                if (!inClinicsRaw.includes('ศูนย์รับ - ส่งต่อผู้ป่วย')) inClinicsRaw.push('ศูนย์รับ - ส่งต่อผู้ป่วย');
+                const inClinicsCfg = Array.from(
+                  new Set(
+                    inClinicsRaw
+                      .map((c) => String(c || '').replace(/\s+/g, ' ').trim())
+                      .filter((c) => Boolean(c) && c !== 'หัวหน้าหน่วย OPD')
+                      .map((c) =>
+                        c.includes('ปัญญาภิรมย์') || /-Premium$/i.test(c) || c === 'คลินิกพิเศษ PREMIUM'
+                          ? 'ศูนย์ปัญญาภิรมย์'
+                          : c
+                      )
+                  )
+                );
+                const outClinicsRaw: string[] = Array.isArray(settingsObj?.outTimeClinics) && settingsObj.outTimeClinics.length > 0
                   ? [...settingsObj.outTimeClinics]
                   : [...DEFAULT_OUT_CLINICS_SERVER];
+                const outClinicsCfg = Array.from(
+                  new Set(
+                    outClinicsRaw
+                      .map((c) => String(c || '').replace(/\s+/g, ' ').trim())
+                      .filter((c) => Boolean(c) && c !== 'หัวหน้าหน่วย OPD')
+                  )
+                );
                 const expectedClinics = effShift === 'ในเวลา 08:00-16:00' ? inClinicsCfg : outClinicsCfg;
 
                 const dayShiftRows = workloadsArr.filter((w: any) => {
@@ -5184,6 +5215,7 @@ async function createAppServer(): Promise<void> {
       targetId?: string;
       targetIds?: string[];
       message?: string;
+      missingNoticeText?: string;
       imageUrl?: string;
       previewImageUrl?: string;
       sendFormat?: string;
@@ -5197,6 +5229,7 @@ async function createAppServer(): Promise<void> {
     const result = await pushLineMessages({
       targetIds: targetList,
       text: String(body.message || ''),
+      missingNoticeText: body.missingNoticeText ? String(body.missingNoticeText) : undefined,
       imageUrl: body.imageUrl,
       previewImageUrl: body.previewImageUrl,
       sendFormat: resolvedFmt,
@@ -5452,16 +5485,16 @@ async function createAppServer(): Promise<void> {
       // Give open browser clients a 10-minute priority window to render & upload .jpeg before server fallback sends text
       if (schedSendFormat === 'BOTH' && diff < 10) continue;
 
-      if (diff < 15) {
-        const sdb = loadServerDb();
-        const wRows: any[] = Array.isArray(sdb?.workloads) ? sdb.workloads : [];
-        const schShiftNorm = normalizeShiftStrServer(sch.shift);
-        const hasTodayShiftData = wRows.some(
-          (w: any) =>
-            normalizeDateYmdServer(w?.date) === bkk.ymd &&
-            (schShiftNorm === 'ALL' || normalizeShiftStrServer(w?.shift) === schShiftNorm)
-        );
-        if (!hasTodayShiftData) continue; // Let GAS/browser finish grace window rather than pushing premature 0-clinic report
+      const sdb = loadServerDb();
+      const wRows: any[] = Array.isArray(sdb?.workloads) ? sdb.workloads : [];
+      const schShiftNorm = normalizeShiftStrServer(sch.shift);
+      const hasTodayShiftData = wRows.some(
+        (w: any) =>
+          normalizeDateYmdServer(w?.date) === bkk.ymd &&
+          (schShiftNorm === 'ALL' || normalizeShiftStrServer(w?.shift) === schShiftNorm)
+      );
+      if (wRows.length > 0 && !hasTodayShiftData) {
+        continue; // Skip when local store already synced and 0 clinics reported for target shift
       }
       serverLineState.lastTriggeredBangkokKeys[dayKey] = true;
       serverLineState.lastTriggeredBangkokKeys[rawKey] = true;
@@ -5471,7 +5504,7 @@ async function createAppServer(): Promise<void> {
           method: 'POST',
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
-            action: 'sendLineReportNow',
+            action: 'sendAutoScheduledLineReport',
             adminPin: pin,
             payload: {
               targetId: targetIds[0] || getDefaultGroupId(),
@@ -5480,6 +5513,7 @@ async function createAppServer(): Promise<void> {
               shift: sch.shift,
               scheduleId: sch.id,
               scheduleTime: schTime,
+              scheduleLabel: sch.label || schTime,
               sendFormat: schedSendFormat,
               channelAccessToken: token,
             },
@@ -5488,6 +5522,8 @@ async function createAppServer(): Promise<void> {
         if (gasRes.ok) {
           const parsed = (await gasRes.json()) as {
             success?: boolean;
+            skipped?: boolean;
+            alreadySentWithImage?: boolean;
             statusText?: string;
             quotaExceeded?: boolean;
             error?: string;
@@ -5497,11 +5533,15 @@ async function createAppServer(): Promise<void> {
             saveLineAutoState(autoState);
             break;
           }
-          if (parsed && parsed.success !== false) {
+          if (parsed && (parsed.alreadySentWithImage || (parsed.success !== false && !parsed.skipped))) {
             autoState.completedKeys[dayKey] = {
               at: bkk.timestamp,
-              withImage: false,
-              statusText: String(parsed.statusText || 'ส่งรายงานสำรองอัตโนมัติ (Server/GAS)').slice(0, 300),
+              withImage: Boolean(parsed.alreadySentWithImage),
+              statusText: String(
+                parsed.alreadySentWithImage
+                  ? 'ส่งภาพ .jpeg จากเครื่องลูกข่ายเรียบร้อยแล้ว (ข้ามข้อความสำรอง)'
+                  : parsed.statusText || 'ส่งรายงานสำรองอัตโนมัติ (Server/GAS)'
+              ).slice(0, 300),
             };
             saveLineAutoState(autoState);
           }

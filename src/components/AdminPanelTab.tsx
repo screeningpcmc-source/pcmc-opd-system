@@ -461,10 +461,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
         workloads,
         date: resolvedLinePreviewDate,
         shiftFilter: lineAutoShift,
+        inTimeClinics,
         premiumSubClinics,
         includeClinicBreakdown: true,
       }),
-    [workloads, resolvedLinePreviewDate, lineAutoShift, premiumSubClinics]
+    [workloads, resolvedLinePreviewDate, lineAutoShift, inTimeClinics, premiumSubClinics]
   );
 
   const activeLineTargetIds = useMemo(() => {
@@ -642,15 +643,19 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     const targetDayMode = overrideSched?.reportDayMode || lineAutoReportDayMode;
     const targetShift = overrideSched?.shift || lineAutoShift;
     const targetDate = resolveLineAutoReportDate(workloads, targetDayMode);
-    const msgText = overrideSched
-      ? buildDailyCensusLineMessage({
-          workloads,
-          date: targetDate,
-          shiftFilter: targetShift,
-          premiumSubClinics,
-          includeClinicBreakdown: true,
-        })
-      : linePreviewMessage;
+    const msgText =
+      lineSendFormat === 'IMAGE_ONLY'
+        ? ''
+        : overrideSched
+        ? buildDailyCensusLineMessage({
+            workloads,
+            date: targetDate,
+            shiftFilter: targetShift,
+            inTimeClinics,
+            premiumSubClinics,
+            includeClinicBreakdown: true,
+          })
+        : linePreviewMessage;
 
     setIsTestingLineSend(true);
     try {
@@ -3641,7 +3646,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                     {
                       value: 'IMAGE_ONLY' as LineSendFormat,
                       title: 'ส่งเฉพาะรูปภาพ (.JPEG เท่านั้น)',
-                      desc: 'ส่งเฉพาะภาพตารางสรุป Daily OPD Census ไม่มีข้อความยาวต่อท้าย',
+                      desc: 'ส่งเฉพาะภาพตารางสรุป ไม่มีข้อความยาว (เฉพาะรอบในเวลา 08:00-16:00 น. จะแจ้งเฉพาะรายชื่อแผนกที่ยังไม่รายงาน ยกเว้น หัวหน้าหน่วย OPD)',
                     },
                     {
                       value: 'TEXT_ONLY' as LineSendFormat,

@@ -57,6 +57,7 @@ import {
   hasValidLeaveReason,
   normalizeWorkloadUnitName,
   isStaffActiveOnDate,
+  CustomHoliday,
 } from '../types';
 import {
   formatThaiShortDate,
@@ -64,6 +65,7 @@ import {
   THAI_SHORT_MONTHS,
   getLocalTodayIso,
 } from '../utils/thaiDate';
+import { getDefaultWorkloadShiftForDateTime } from '../utils/thaiHolidays';
 import { ThaiDateInput } from './ThaiDateInput';
 import { 
   ClipboardPen, 
@@ -140,6 +142,7 @@ interface DailyWorkloadTabProps {
   outTimeClinics?: string[];
   premiumSubClinics?: string[];
   leaveTypes?: string[];
+  customHolidays?: CustomHoliday[];
   onSaveWorkload: (
     entry: DailyWorkload, 
     leaveData?: WorkloadLeavePayload[] | null,
@@ -174,6 +177,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
   outTimeClinics = [...OUT_TIME_CLINICS],
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
   leaveTypes = [...LEAVE_TYPES],
+  customHolidays = [],
   onSaveWorkload,
   onSaveBatchWorkloads,
   onUpdateWorkload,
@@ -184,10 +188,19 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
   onPromptAdminUnlock,
 }) => {
   const todayStr = getLocalTodayIso();
+  const userManualShiftRef = useRef<boolean>(false);
 
   const [date, setDate] = useState<string>(todayStr);
-  const [shift, setShift] = useState<WorkShift>('ในเวลา 08:00-16:00');
-  const [clinic, setClinic] = useState<string>(inTimeClinics[0] || IN_TIME_CLINICS[0]);
+  const [shift, setShift] = useState<WorkShift>(() =>
+    getDefaultWorkloadShiftForDateTime(todayStr, customHolidays)
+  );
+  const [clinic, setClinic] = useState<string>(() => {
+    const initShift = getDefaultWorkloadShiftForDateTime(todayStr, customHolidays);
+    const list = (initShift !== 'ในเวลา 08:00-16:00' ? outTimeClinics : inTimeClinics).filter(
+      (c) => c !== PREMIUM_CLINIC_GROUP && c !== LEGACY_PREMIUM_CLINIC_GROUP
+    );
+    return list[0] || inTimeClinics[0] || IN_TIME_CLINICS[0];
+  });
 
   // Admin Editing / Deleting Modal, General Patient Adjust Modal & Form Error State
   const [formError, setFormError] = useState<string>('');
@@ -476,8 +489,8 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     }
   }, [availableClinics, clinic]);
 
-  // Handle shift change
-  const handleShiftChange = (newShift: WorkShift) => {
+  // Apply shift change (shared by date auto-default & manual select)
+  const applyShiftChange = (newShift: WorkShift) => {
     setShift(newShift);
     setHasStaffOffDuty(false);
     setSelectedOffDutyStaffItems([]);
@@ -496,6 +509,30 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     if (clinic !== PREMIUM_CLINIC_GROUP && newClinics.length > 0 && !newClinics.includes(clinic)) {
       setClinic(newClinics[0]);
     }
+  };
+
+  // Sync default shift if customHolidays load asynchronously after initial mount
+  useEffect(() => {
+    if (userManualShiftRef.current) return;
+    const expectedDefault = getDefaultWorkloadShiftForDateTime(date, customHolidays);
+    if (expectedDefault !== shift) {
+      applyShiftChange(expectedDefault);
+    }
+  }, [customHolidays, date]);
+
+  const handleDateChange = (newDate: string) => {
+    setDate(newDate);
+    userManualShiftRef.current = false;
+    const expectedDefault = getDefaultWorkloadShiftForDateTime(newDate, customHolidays);
+    if (expectedDefault !== shift) {
+      applyShiftChange(expectedDefault);
+    }
+  };
+
+  // Handle manual shift change
+  const handleShiftChange = (newShift: WorkShift) => {
+    userManualShiftRef.current = true;
+    applyShiftChange(newShift);
   };
 
   // Adjust patient counts so adult + child always sum into totalPt
@@ -1665,7 +1702,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 </label>
                 <ThaiDateInput
                   value={date}
-                  onChange={setDate}
+                  onChange={handleDateChange}
                   required
                 />
               </div>

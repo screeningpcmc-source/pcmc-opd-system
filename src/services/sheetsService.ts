@@ -6771,6 +6771,7 @@ export const sendLineMessageViaServerProxy = async (params: {
   targetId?: string;
   targetIds?: string[];
   message: string;
+  missingNoticeText?: string;
   imageUrl?: string;
   previewImageUrl?: string;
   sendFormat?: LineSendFormat;
@@ -6795,6 +6796,7 @@ export const sendLineMessageViaServerProxy = async (params: {
           targetId: (params.targetId || DEFAULT_LINE_GROUP_ID).trim(),
           ...(params.targetIds && params.targetIds.length > 0 ? { targetIds: params.targetIds } : {}),
           message: params.message,
+          ...(params.missingNoticeText ? { missingNoticeText: params.missingNoticeText } : {}),
           ...(params.imageUrl ? { imageUrl: params.imageUrl } : {}),
           ...(params.previewImageUrl ? { previewImageUrl: params.previewImageUrl } : {}),
           ...(params.sendFormat ? { sendFormat: params.sendFormat } : {}),
@@ -7035,11 +7037,13 @@ export const sendLineDailyCensusNowViaAppsScript = async (params: {
   shift?: string;
   reportDayMode?: LineAutoReportDayMode;
   message?: string;
+  missingNoticeText?: string;
   imageUrl?: string;
   previewImageUrl?: string;
   imageBase64?: string;
   sendFormat?: LineSendFormat;
   scheduleId?: string;
+  manualTest?: boolean;
   db: AppDatabase;
 }): Promise<{
   ok: boolean;
@@ -7059,11 +7063,13 @@ export const sendLineDailyCensusNowViaAppsScript = async (params: {
     shift,
     reportDayMode,
     message,
+    missingNoticeText,
     imageUrl,
     previewImageUrl,
     imageBase64,
     sendFormat,
     scheduleId,
+    manualTest,
     db,
   } = params;
   if (!gasUrl || !adminPin) {
@@ -7082,11 +7088,13 @@ export const sendLineDailyCensusNowViaAppsScript = async (params: {
           ...(shift ? { shift } : {}),
           ...(reportDayMode ? { reportDayMode } : {}),
           ...(message ? { message } : {}),
+          ...(missingNoticeText ? { missingNoticeText } : {}),
           ...(imageUrl ? { imageUrl } : {}),
           ...(previewImageUrl ? { previewImageUrl } : {}),
           ...(imageBase64 ? { imageBase64 } : {}),
           ...(sendFormat ? { sendFormat } : {}),
           ...(scheduleId ? { scheduleId } : {}),
+          ...(manualTest ? { manualTest: true } : {}),
         },
       },
     });
