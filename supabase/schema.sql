@@ -1,7 +1,7 @@
 -- ============================================================================
 -- PCMC OPD Workload & Productivity System — Supabase PostgreSQL Schema
 -- วิธีใช้งาน: คัดลอกคำสั่ง SQL ทั้งหมดไปวางใน Supabase -> SQL Editor -> Run
--- สามารถรันซ้ำได้โดยไม่กระทบข้อมูลเดิม (Idempotent DDL)
+-- สามารถรันซ้ำได้โดยไม่กระทบข้อมูลเดิม (Idempotent DDL + Auto Column Upgrade)
 -- ============================================================================
 
 -- 1. ทะเบียนบุคลากร (Staff_Master)
@@ -17,6 +17,17 @@ CREATE TABLE IF NOT EXISTS public.staff_master (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS staff_id TEXT;
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS employee_code TEXT;
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS position TEXT NOT NULL DEFAULT 'RN';
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS home_clinic TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'Active';
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS start_date TEXT;
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS end_date TEXT;
+ALTER TABLE public.staff_master ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_staff_master_staff_id ON public.staff_master (staff_id);
 CREATE INDEX IF NOT EXISTS idx_staff_master_name ON public.staff_master (name);
 CREATE INDEX IF NOT EXISTS idx_staff_master_clinic ON public.staff_master (home_clinic);
 
@@ -54,6 +65,38 @@ CREATE TABLE IF NOT EXISTS public.daily_workloads (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS id TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS slot_key TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS date TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS shift TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS clinic TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS total_pt NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS adult_pt NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS child_pt NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS admit NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS hn NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS rn NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS pn NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS na NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS clerk NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS service_worker NUMERIC NOT NULL DEFAULT 0;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS reporter TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS clinic_group TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS pool_id TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS record_type TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS referral_data JSONB;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS is_off_duty BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS off_duty_reason TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS off_duty_staff JSONB;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS timestamp TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS last_edited_at TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS last_edit_reason TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS last_edited_by TEXT;
+ALTER TABLE public.daily_workloads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_daily_workloads_id ON public.daily_workloads (id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_daily_workloads_slot_key ON public.daily_workloads (slot_key);
 CREATE INDEX IF NOT EXISTS idx_daily_workloads_date ON public.daily_workloads (date DESC);
 CREATE INDEX IF NOT EXISTS idx_daily_workloads_clinic ON public.daily_workloads (clinic);
 
@@ -75,6 +118,23 @@ CREATE TABLE IF NOT EXISTS public.leave_records (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS id TEXT;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS dedup_key TEXT;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS start_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS end_date TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS staff_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS position TEXT NOT NULL DEFAULT 'RN';
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS clinic TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS leave_type TEXT NOT NULL DEFAULT 'ลากิจ';
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS days NUMERIC NOT NULL DEFAULT 1;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS note TEXT;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS last_edited_at TEXT;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS last_edit_reason TEXT;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS last_edited_by TEXT;
+ALTER TABLE public.leave_records ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_leave_records_id ON public.leave_records (id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_leave_records_dedup_key ON public.leave_records (dedup_key);
 CREATE INDEX IF NOT EXISTS idx_leave_records_dates ON public.leave_records (start_date DESC, end_date DESC);
 CREATE INDEX IF NOT EXISTS idx_leave_records_staff ON public.leave_records (staff_name);
 
@@ -98,6 +158,25 @@ CREATE TABLE IF NOT EXISTS public.ot_attendance (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS id TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS dedup_key TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS date TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS shift TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS staff_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS employee_code TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS position TEXT NOT NULL DEFAULT 'RN';
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS home_clinic TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS work_clinic TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS hours NUMERIC;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS is_external BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS affiliation TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS last_edited_at TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS last_edit_reason TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS last_edited_by TEXT;
+ALTER TABLE public.ot_attendance ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_ot_attendance_id ON public.ot_attendance (id);
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_ot_attendance_dedup_key ON public.ot_attendance (dedup_key);
 CREATE INDEX IF NOT EXISTS idx_ot_attendance_date ON public.ot_attendance (date DESC);
 CREATE INDEX IF NOT EXISTS idx_ot_attendance_staff ON public.ot_attendance (staff_name);
 
@@ -107,6 +186,12 @@ CREATE TABLE IF NOT EXISTS public.system_settings (
   value JSONB NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS key TEXT;
+ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS value JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE public.system_settings ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_system_settings_key ON public.system_settings (key);
 
 -- 6. ประวัติการแก้ไขและตรวจสอบข้อมูล (Audit_Logs)
 CREATE TABLE IF NOT EXISTS public.audit_logs (
@@ -120,10 +205,30 @@ CREATE TABLE IF NOT EXISTS public.audit_logs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS id TEXT;
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS timestamp TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS target_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS summary TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS edited_by TEXT;
+ALTER TABLE public.audit_logs ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+CREATE UNIQUE INDEX IF NOT EXISTS uidx_audit_logs_id ON public.audit_logs (id);
 CREATE INDEX IF NOT EXISTS idx_audit_logs_timestamp ON public.audit_logs (timestamp DESC);
 
+-- กำหนดสิทธิ์การเข้าถึงตารางใน schema public สำหรับ anon และ authenticated
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT ALL ON TABLE
+  public.staff_master,
+  public.daily_workloads,
+  public.leave_records,
+  public.ot_attendance,
+  public.system_settings,
+  public.audit_logs
+TO anon, authenticated;
+
 -- เปิด Row Level Security (RLS) และอนุญาตการเข้าถึงสำหรับระบบ OPD
--- หมายเหตุ: สามารถจำกัดสิทธิ์เพิ่มภายหลังได้เมื่อเปิดระบบบัญชีผู้ใช้รายบุคคล (Supabase Auth)
 ALTER TABLE public.staff_master ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.daily_workloads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.leave_records ENABLE ROW LEVEL SECURITY;
@@ -184,3 +289,6 @@ BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE public.audit_logs;
 EXCEPTION WHEN duplicate_object THEN NULL;
 END $$;
+
+-- บังคับให้ Supabase PostgREST โหลด Schema Cache ใหม่ทันทีหลังรัน SQL
+NOTIFY pgrst, 'reload schema';

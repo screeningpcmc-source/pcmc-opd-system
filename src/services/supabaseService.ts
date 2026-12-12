@@ -30,6 +30,7 @@ import {
 } from './sheetsService';
 import {
   SUPABASE_REQUIRED_TABLES,
+  SUPABASE_TABLE_COLUMNS,
   SUPABASE_TABLE_LABELS,
   SupabaseTableName,
 } from './supabaseSchemaSql';
@@ -199,12 +200,26 @@ function isMissingTableError(err: any): boolean {
   const code = String(err?.code || '').trim().toUpperCase();
   const msg = String(err?.message || '').toLowerCase();
   const details = String(err?.details || '').toLowerCase();
+  if (code === '42703' || code === 'PGRST204' || code === '42P10') return false;
+  if (code === '42P01' || code === 'PGRST205') return true;
+  if (msg.includes('could not find the table')) return true;
+  if (/column\s+["']?[^"']+["']?/i.test(msg)) return false;
   return (
-    code === '42P01' ||
-    code === 'PGRST205' ||
-    msg.includes('could not find the table') ||
-    msg.includes('does not exist') ||
-    details.includes('does not exist')
+    /(?:^|:\s*)relation\s+["']?[^"']+["']?\s+does not exist/i.test(msg) ||
+    /(?:^|:\s*)relation\s+["']?[^"']+["']?\s+does not exist/i.test(details)
+  );
+}
+
+function isSchemaColumnOrConstraintError(err: any): boolean {
+  const code = String(err?.code || '').trim().toUpperCase();
+  const msg = String(err?.message || '').toLowerCase();
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    code === '42P10' ||
+    msg.includes('schema cache') ||
+    /column\s+["']?[^"']+["']?.*does not exist/i.test(msg) ||
+    msg.includes('no unique or exclusion constraint matching the on conflict')
   );
 }
 
@@ -222,8 +237,11 @@ export function formatSupabaseError(err: any, fallback = 'เกิดข้อ�
   if (isMissingTableError(err)) {
     return 'ยังไม่ได้สร้างตารางใน Supabase — กรุณารันคำสั่ง SQL สร้างตาราง (6 ตาราง) ใน Supabase SQL Editor ก่อน';
   }
-  if (code === '42501' || lower.includes('row-level security')) {
-    return 'สิทธิ์ RLS ใน Supabase ยังไม่อนุญาตให้บันทึกข้อมูล — กรุณารัน SQL Policy ล่าสุดจาก schema.sql';
+  if (isSchemaColumnOrConstraintError(err)) {
+    return `โครงสร้างคอลัมน์หรือ Unique Key ใน Supabase ยังไม่ครบ (${code ? `${code}: ` : ''}${msg}) — กรุณาคัดลอกคำสั่ง SQL ล่าสุดไปรันซ้ำใน Supabase SQL Editor เพื่ออัปเดตคอลัมน์อัตโนมัติ`;
+  }
+  if (code === '42501' || lower.includes('row-level security') || lower.includes('permission denied')) {
+    return `สิทธิ์การเข้าถึงตาราง (RLS/Grant) ใน Supabase ยังไม่อนุญาต (${code ? `${code}: ` : ''}${msg}) — กรุณารันคำสั่ง SQL ล่าสุดใน Supabase SQL Editor`;
   }
   if (
     lower.includes('invalid api key') ||
@@ -538,12 +556,12 @@ export async function testSupabaseConnection(
   for (const table of SUPABASE_REQUIRED_TABLES) {
     const { count, error } = await client
       .from(table)
-      .select('*', { count: 'exact', head: true });
+      .select(SUPABASE_TABLE_COLUMNS[table], { count: 'exact', head: true });
     if (error) {
       if (isMissingTableError(error)) {
         missingTables.push(table);
       } else if (!firstError) {
-        firstError = formatSupabaseError(error);
+        firstError = `${SUPABASE_TABLE_LABELS[table]}: ${formatSupabaseError(error)}`;
       }
     } else {
       rowCounts[table] = Number(count || 0);

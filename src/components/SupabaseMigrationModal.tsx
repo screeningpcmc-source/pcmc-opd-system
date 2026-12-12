@@ -216,7 +216,8 @@ export const SupabaseMigrationModal: React.FC<SupabaseMigrationModalProps> = ({
     const preCheck = await testSupabaseConnection(cleanCfg, settings);
     setConnStatus(preCheck);
     if (!preCheck.ok) {
-      setShowSql(preCheck.missingTables.length > 0);
+      setShowSql(true);
+      setStep(1);
       setInspectError(preCheck.error || 'Supabase ยังไม่พร้อมรับข้อมูล');
       return;
     }
@@ -494,7 +495,7 @@ export const SupabaseMigrationModal: React.FC<SupabaseMigrationModalProps> = ({
                       )}
                     </div>
                   </div>
-                  {!connStatus.ok && connStatus.missingTables.length > 0 && (
+                  {!connStatus.ok && (
                     <button
                       type="button"
                       onClick={() => {
@@ -503,7 +504,7 @@ export const SupabaseMigrationModal: React.FC<SupabaseMigrationModalProps> = ({
                       }}
                       className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0"
                     >
-                      คัดลอก SQL สร้าง 6 ตาราง
+                      {copiedSql ? 'คัดลอก SQL แล้ว!' : 'คัดลอก SQL สร้าง/อัปเดต 6 ตาราง'}
                     </button>
                   )}
                 </div>
@@ -619,7 +620,30 @@ export const SupabaseMigrationModal: React.FC<SupabaseMigrationModalProps> = ({
                     <span>เกิดข้อผิดพลาดระหว่างย้ายข้อมูล</span>
                   </div>
                   <p>{migrationError}</p>
-                  <div className="flex items-center gap-2">
+                  <div className="text-[11px] text-red-800 bg-white/80 border border-red-200 rounded-lg px-3 py-2 leading-relaxed">
+                    <strong>วิธีแก้ไข:</strong> กดปุ่ม <strong>"คัดลอก SQL สร้าง/อัปเดต 6 ตาราง"</strong> ด้านล่าง → เปิดโปรเจกต์ใน <strong>Supabase → SQL Editor</strong> → วางคำสั่งแล้วกด <strong>Run</strong> (รันซ้ำได้ปลอดภัย ข้อมูลไม่หาย) จากนั้นกลับมากด <strong>"ลองย้ายข้อมูลอีกครั้ง"</strong>
+                  </div>
+
+                  {showSql && (
+                    <div className="rounded-xl border border-slate-300 bg-slate-900 text-slate-100 p-3 space-y-2">
+                      <pre className="text-[11px] leading-relaxed max-h-44 overflow-auto bg-black/40 rounded-lg p-2.5 text-emerald-200 font-mono">
+                        {SUPABASE_SCHEMA_SQL}
+                      </pre>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSql(true);
+                        void handleCopySql();
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedSql ? 'คัดลอก SQL แล้ว!' : 'คัดลอก SQL สร้าง/อัปเดต 6 ตาราง'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void handleStartMigration()}
