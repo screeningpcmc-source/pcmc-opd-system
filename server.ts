@@ -1506,6 +1506,233 @@ async function createAppServer(): Promise<void> {
     return null;
   }
 
+  function resolveServerSupabaseCredentials(settingsObj?: any): { url: string; key: string } {
+    const url = String(
+      process.env.SUPABASE_URL ||
+        process.env.VITE_SUPABASE_URL ||
+        settingsObj?.supabaseUrl ||
+        ''
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const key = String(
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+        process.env.SUPABASE_ANON_KEY ||
+        process.env.VITE_SUPABASE_ANON_KEY ||
+        settingsObj?.supabaseAnonKey ||
+        ''
+    ).trim();
+    return { url, key };
+  }
+
+  function isServerSupabaseActive(settingsObj?: any): boolean {
+    const creds = resolveServerSupabaseCredentials(settingsObj);
+    if (!/^https?:\/\/.+/i.test(creds.url) || creds.key.length <= 20) return false;
+    if (settingsObj?.storageProvider === 'supabase') return true;
+    const hasEnvSupabase = Boolean(
+      (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim() &&
+        (
+          process.env.SUPABASE_SERVICE_ROLE_KEY ||
+          process.env.SUPABASE_ANON_KEY ||
+          process.env.VITE_SUPABASE_ANON_KEY ||
+          ''
+        ).trim()
+    );
+    return hasEnvSupabase && settingsObj?.storageProvider !== 'sheets';
+  }
+
+  async function fetchSupabaseTablePagedServer(
+    baseUrl: string,
+    apiKey: string,
+    table: string,
+    orderCol: string
+  ): Promise<any[] | null> {
+    const pageSize = 1000;
+    const allRows: any[] = [];
+    for (let from = 0; from < 50_000; from += pageSize) {
+      const to = from + pageSize - 1;
+      const endpoint = `${baseUrl}/rest/v1/${table}?select=*&order=${encodeURIComponent(orderCol)}`;
+      const resp = await fetch(endpoint, {
+        headers: {
+          apikey: apiKey,
+          Authorization: `Bearer ${apiKey}`,
+          Range: `${from}-${to}`,
+          'Range-Unit': 'items',
+        },
+      });
+      if (!resp.ok) return null;
+      const chunk = (await resp.json()) as any[];
+      if (!Array.isArray(chunk) || chunk.length === 0) break;
+      allRows.push(...chunk);
+      if (chunk.length < pageSize) break;
+    }
+    return allRows;
+  }
+
+  function mapSupabaseWorkloadRowServer(row: any): any {
+    return {
+      id: String(row?.id || '').trim(),
+      date: String(row?.date || '').trim(),
+      shift: String(row?.shift || '').trim(),
+      clinic: String(row?.clinic || '').trim(),
+      totalPt: Number(row?.total_pt ?? 0),
+      adultPt: Number(row?.adult_pt ?? 0),
+      childPt: Number(row?.child_pt ?? 0),
+      admit: Number(row?.admit ?? 0),
+      hn: Number(row?.hn ?? 0),
+      rn: Number(row?.rn ?? 0),
+      pn: Number(row?.pn ?? 0),
+      na: Number(row?.na ?? 0),
+      clerk: Number(row?.clerk ?? 0),
+      serviceWorker: Number(row?.service_worker ?? 0),
+      note: String(row?.note ?? ''),
+      reporter: String(row?.reporter ?? ''),
+      ...(row?.clinic_group ? { clinicGroup: String(row.clinic_group) } : {}),
+      ...(row?.pool_id ? { poolId: String(row.pool_id) } : {}),
+      ...(row?.record_type ? { recordType: row.record_type } : {}),
+      ...(row?.referral_data ? { referralData: row.referral_data } : {}),
+      ...(row?.is_off_duty ? { isOffDuty: Boolean(row.is_off_duty) } : {}),
+      ...(row?.off_duty_reason ? { offDutyReason: String(row.off_duty_reason) } : {}),
+      ...(Array.isArray(row?.off_duty_staff) ? { offDutyStaff: row.off_duty_staff } : {}),
+      ...(row?.timestamp ? { timestamp: String(row.timestamp) } : {}),
+      ...(row?.last_edited_at ? { lastEditedAt: String(row.last_edited_at) } : {}),
+      ...(row?.last_edit_reason ? { lastEditReason: String(row.last_edit_reason) } : {}),
+      ...(row?.last_edited_by ? { lastEditedBy: String(row.last_edited_by) } : {}),
+    };
+  }
+
+  async function fetchLiveDbFromSupabaseForServer(seedDb: any): Promise<any> {
+    const baseSeed = seedDb && typeof seedDb === 'object' ? seedDb : {};
+    const creds = resolveServerSupabaseCredentials(baseSeed.settings);
+    if (!/^https?:\/\/.+/i.test(creds.url) || !creds.key) return baseSeed;
+
+    try {
+      const [staffRows, workloadRows, leaveRows, otRows, settingsRows, auditRows] =
+        await Promise.all([
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'staff_master', 'staff_id.asc'),
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'daily_workloads', 'date.desc'),
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'leave_records', 'start_date.desc'),
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'ot_attendance', 'date.desc'),
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'system_settings', 'key.asc'),
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'audit_logs', 'timestamp.desc'),
+        ]);
+
+      if (!staffRows || !workloadRows || !leaveRows || !otRows) {
+        return baseSeed;
+      }
+
+      const appSettingsRow = Array.isArray(settingsRows)
+        ? settingsRows.find((r: any) => r?.key === 'app_settings') || settingsRows[0]
+        : null;
+      const remoteSettings =
+        appSettingsRow?.value && typeof appSettingsRow.value === 'object'
+          ? appSettingsRow.value
+          : {};
+
+      const mergedSettings = {
+        ...(baseSeed.settings || {}),
+        ...remoteSettings,
+        storageProvider: 'supabase',
+        supabaseUrl: creds.url,
+        ...(baseSeed.settings?.supabaseAnonKey ? { supabaseAnonKey: baseSeed.settings.supabaseAnonKey } : {}),
+      };
+
+      return {
+        ...baseSeed,
+        staff: staffRows.map((row: any) => ({
+          staffId: String(row?.staff_id || row?.employee_code || '').trim(),
+          ...(row?.employee_code ? { employeeCode: String(row.employee_code).trim() } : {}),
+          name: String(row?.name || '').trim(),
+          position: String(row?.position || 'RN').trim(),
+          homeClinic: String(row?.home_clinic || '').trim(),
+          status: String(row?.status || 'Active').trim(),
+          ...(row?.start_date ? { startDate: String(row.start_date) } : {}),
+          ...(row?.end_date ? { endDate: String(row.end_date) } : {}),
+        })),
+        workloads: workloadRows.map(mapSupabaseWorkloadRowServer),
+        leaves: leaveRows.map((row: any) => ({
+          id: String(row?.id || '').trim(),
+          startDate: String(row?.start_date || '').trim(),
+          endDate: String(row?.end_date || row?.start_date || '').trim(),
+          staffName: String(row?.staff_name || '').trim(),
+          position: String(row?.position || 'RN').trim(),
+          clinic: String(row?.clinic || '').trim(),
+          leaveType: String(row?.leave_type || 'ลากิจ').trim(),
+          days: Number(row?.days ?? 1),
+          ...(row?.note ? { note: String(row.note) } : {}),
+          ...(row?.last_edited_at ? { lastEditedAt: String(row.last_edited_at) } : {}),
+          ...(row?.last_edit_reason ? { lastEditReason: String(row.last_edit_reason) } : {}),
+          ...(row?.last_edited_by ? { lastEditedBy: String(row.last_edited_by) } : {}),
+        })),
+        ot: otRows.map((row: any) => ({
+          id: String(row?.id || '').trim(),
+          date: String(row?.date || '').trim(),
+          shift: String(row?.shift || '').trim(),
+          staffName: String(row?.staff_name || '').trim(),
+          ...(row?.employee_code ? { employeeCode: String(row.employee_code).trim() } : {}),
+          position: String(row?.position || 'RN').trim(),
+          homeClinic: String(row?.home_clinic || '').trim(),
+          workClinic: String(row?.work_clinic || '').trim(),
+          ...(row?.hours !== null && row?.hours !== undefined ? { hours: Number(row.hours) } : {}),
+          ...(row?.is_external ? { isExternal: Boolean(row.is_external) } : {}),
+          ...(row?.affiliation ? { affiliation: String(row.affiliation) } : {}),
+          ...(row?.last_edited_at ? { lastEditedAt: String(row.last_edited_at) } : {}),
+          ...(row?.last_edit_reason ? { lastEditReason: String(row.last_edit_reason) } : {}),
+          ...(row?.last_edited_by ? { lastEditedBy: String(row.last_edited_by) } : {}),
+        })),
+        auditLogs: Array.isArray(auditRows)
+          ? auditRows.map((row: any) => ({
+              id: String(row?.id || '').trim(),
+              timestamp: String(row?.timestamp || ''),
+              action: String(row?.action || ''),
+              targetName: String(row?.target_name || ''),
+              summary: String(row?.summary || ''),
+              reason: String(row?.reason || ''),
+              ...(row?.edited_by ? { editedBy: String(row.edited_by) } : {}),
+            }))
+          : baseSeed.auditLogs || [],
+        settings: mergedSettings,
+      };
+    } catch {
+      return baseSeed;
+    }
+  }
+
+  function buildSupabaseServerLineSummaryText(
+    workloadsArr: any[],
+    targetYmd: string,
+    shiftFilter: string
+  ): string {
+    const schShiftNorm = normalizeShiftStrServer(shiftFilter);
+    const matched = workloadsArr.filter((w: any) => {
+      if (normalizeDateYmdServer(w?.date) !== targetYmd) return false;
+      if (schShiftNorm === 'ALL') return true;
+      return normalizeShiftStrServer(w?.shift) === schShiftNorm;
+    });
+    const pt = matched.reduce(
+      (sum: number, w: any) =>
+        sum + Math.max(Number(w?.totalPt || 0), Number(w?.adultPt || 0) + Number(w?.childPt || 0)),
+      0
+    );
+    const admit = matched.reduce((sum: number, w: any) => sum + Number(w?.admit || 0), 0);
+    const offCount = matched.filter((w: any) => Boolean(w?.isOffDuty)).length;
+    const activeCount = matched.length - offCount;
+    const clinicLines = matched.slice(0, 18).map((w: any) => {
+      const cPt = Math.max(Number(w?.totalPt || 0), Number(w?.adultPt || 0) + Number(w?.childPt || 0));
+      const cAdmit = Number(w?.admit || 0);
+      return w?.isOffDuty
+        ? `• ${w.clinic}: Off เวร${w.offDutyReason ? ` (${w.offDutyReason})` : ''}`
+        : `• ${w.clinic}: ${cPt.toLocaleString()} ราย${cAdmit > 0 ? ` (Admit ${cAdmit})` : ''}`;
+    });
+    return (
+      `📊 รายงานสถิติผู้ป่วยนอก OPD PCMC (Supabase Live)\n` +
+      `📅 ประจำวันที่ ${targetYmd} • กะ ${shiftFilter === 'ALL' ? 'ทุกกะ' : shiftFilter}\n` +
+      `🏥 คลินิกบันทึกแล้ว: ${activeCount} คลินิก${offCount > 0 ? ` (Off เวร ${offCount})` : ''}\n` +
+      `👥 ผู้ป่วยรวม: ${pt.toLocaleString()} ราย${admit > 0 ? ` • Admit ${admit.toLocaleString()} ราย` : ''}\n\n` +
+      clinicLines.join('\n')
+    );
+  }
+
   function getAuthoritativeServerDb(): AuthoritativeServerDb {
     return normalizeAuthoritativeDb(loadServerDb() || {});
   }
@@ -3535,7 +3762,10 @@ async function createAppServer(): Promise<void> {
         if (token && ev.replyToken && txt) {
           let replyText = '';
           let addClosingWit = false;
-          const sdb = loadServerDb() || {};
+          const localSeedDb = loadServerDb() || {};
+          const sdb = isServerSupabaseActive(localSeedDb?.settings)
+            ? await fetchLiveDbFromSupabaseForServer(localSeedDb)
+            : localSeedDb;
           const settingsObj = sdb?.settings || {};
           const ownerCallName =
             String(settingsObj.boobyOwnerName || serverLineState.boobyOwnerName || 'คุณทรงยศ').trim() || 'คุณทรงยศ';
@@ -3681,14 +3911,16 @@ async function createAppServer(): Promise<void> {
               }
               const archivedAppts: ServerGroupNote[] = [];
               if (targetIds.size > 0) {
-                const updated = groupNotesList.map((n) => {
+                const latestLocalDb = loadServerDb() || {};
+                const latestGroupNotes: ServerGroupNote[] = Array.isArray(latestLocalDb.groupNotes) ? latestLocalDb.groupNotes : groupNotesList;
+                const updated = latestGroupNotes.map((n) => {
                   if (targetIds.has(n.id)) {
                     archivedAppts.push(n);
                     return { ...n, status: 'ARCHIVED' as const };
                   }
                   return n;
                 });
-                writeServerDb({ ...sdb, groupNotes: updated });
+                writeServerDb({ ...latestLocalDb, groupNotes: updated });
               }
               replyText =
                 archivedAppts.length > 0
@@ -3763,14 +3995,16 @@ async function createAppServer(): Promise<void> {
               }
               const doneList: ServerGroupNote[] = [];
               if (targetIds.size > 0) {
-                const updated = groupNotesList.map((n) => {
+                const latestLocalDb = loadServerDb() || {};
+                const latestGroupNotes: ServerGroupNote[] = Array.isArray(latestLocalDb.groupNotes) ? latestLocalDb.groupNotes : groupNotesList;
+                const updated = latestGroupNotes.map((n) => {
                   if (targetIds.has(n.id)) {
                     doneList.push(n);
                     return { ...n, status: 'ARCHIVED' as const };
                   }
                   return n;
                 });
-                writeServerDb({ ...sdb, groupNotes: updated });
+                writeServerDb({ ...latestLocalDb, groupNotes: updated });
               }
               replyText =
                 doneList.length > 0
@@ -3905,7 +4139,9 @@ async function createAppServer(): Promise<void> {
                       }
                     });
                   }
-                  const updatedNotes = groupNotesList.map((n: ServerGroupNote) => {
+                  const latestLocalDb = loadServerDb() || {};
+                  const latestGroupNotes: ServerGroupNote[] = Array.isArray(latestLocalDb.groupNotes) ? latestLocalDb.groupNotes : groupNotesList;
+                  const updatedNotes = latestGroupNotes.map((n: ServerGroupNote) => {
                     if (targetIds.has(n.id)) {
                       archived.push(n);
                       return { ...n, status: 'ARCHIVED' as const };
@@ -3913,7 +4149,7 @@ async function createAppServer(): Promise<void> {
                     return n;
                   });
                   if (archived.length > 0) {
-                    writeServerDb({ ...sdb, groupNotes: updatedNotes });
+                    writeServerDb({ ...latestLocalDb, groupNotes: updatedNotes });
                   }
                 }
                 replyText =
@@ -5412,12 +5648,17 @@ async function createAppServer(): Promise<void> {
 
   // In-process Bangkok time multi-schedule backup (runs when Node server is active)
   setInterval(async () => {
-    if (!serverLineState.enabled || !serverLineState.gasUrl) return;
+    const localSeed = loadServerDb() || {};
+    const supabaseActiveForCron = isServerSupabaseActive(localSeed?.settings);
+    if (!serverLineState.enabled || (!serverLineState.gasUrl && !supabaseActiveForCron)) return;
     const token = getLineAccessToken();
     if (!token) return;
     const bkk = getBangkokDateParts();
     const pin = (serverLineState.gasAdminPin || process.env.ADMIN_PIN || '').trim();
-    if (!pin) return;
+    if (!pin && !supabaseActiveForCron) return;
+
+    const sdb = supabaseActiveForCron ? await fetchLiveDbFromSupabaseForServer(localSeed) : localSeed;
+    const wRows: any[] = Array.isArray(sdb?.workloads) ? sdb.workloads : [];
 
     const activeSchedules =
       serverLineState.schedules && serverLineState.schedules.length > 0
@@ -5485,8 +5726,6 @@ async function createAppServer(): Promise<void> {
       // Give open browser clients a 10-minute priority window to render & upload .jpeg before server fallback sends text
       if (schedSendFormat === 'BOTH' && diff < 10) continue;
 
-      const sdb = loadServerDb();
-      const wRows: any[] = Array.isArray(sdb?.workloads) ? sdb.workloads : [];
       const schShiftNorm = normalizeShiftStrServer(sch.shift);
       const hasTodayShiftData = wRows.some(
         (w: any) =>
@@ -5494,11 +5733,40 @@ async function createAppServer(): Promise<void> {
           (schShiftNorm === 'ALL' || normalizeShiftStrServer(w?.shift) === schShiftNorm)
       );
       if (wRows.length > 0 && !hasTodayShiftData) {
-        continue; // Skip when local store already synced and 0 clinics reported for target shift
+        continue; // Skip when store already synced and 0 clinics reported for target shift
       }
       serverLineState.lastTriggeredBangkokKeys[dayKey] = true;
       serverLineState.lastTriggeredBangkokKeys[rawKey] = true;
 
+      // When Supabase is active, push the live Supabase report directly via LINE Messaging API
+      if (supabaseActiveForCron && hasTodayShiftData) {
+        try {
+          const liveText = buildSupabaseServerLineSummaryText(wRows, bkk.ymd, sch.shift);
+          const pushRes = await pushLineMessages({
+            targetIds,
+            text: liveText,
+            sendFormat: 'TEXT_ONLY',
+          });
+          if (pushRes.quotaExceeded) {
+            autoState.quotaPausedMonth = bkk.ymd.slice(0, 7);
+            saveLineAutoState(autoState);
+            break;
+          }
+          if (pushRes.ok) {
+            autoState.completedKeys[dayKey] = {
+              at: bkk.timestamp,
+              withImage: false,
+              statusText: 'ส่งรายงานสรุปจากฐานข้อมูล Supabase อัตโนมัติสำเร็จ (Server)',
+            };
+            saveLineAutoState(autoState);
+          }
+        } catch {
+          // ignore transient LINE API failure
+        }
+        continue;
+      }
+
+      if (!serverLineState.gasUrl || !pin) continue;
       try {
         const gasRes = await fetch(serverLineState.gasUrl, {
           method: 'POST',

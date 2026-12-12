@@ -47,6 +47,16 @@ import {
   LineServerStatusInfo,
   SheetConnectionStatus,
 } from '../services/sheetsService';
+import {
+  getEnvSupabaseConfig,
+  resolveSupabaseConfig,
+  SupabaseConnectionStatus,
+} from '../services/supabaseService';
+import {
+  SUPABASE_REQUIRED_TABLES,
+  SUPABASE_SCHEMA_SQL,
+  SUPABASE_TABLE_LABELS,
+} from '../services/supabaseSchemaSql';
 import { formatThaiShortDate, getLocalTodayIso } from '../utils/thaiDate';
 import { buildDailyCensusLineMessage, resolveLineAutoReportDate } from '../utils/lineReport';
 import { getHolidaysForYear } from '../utils/thaiHolidays';
@@ -99,7 +109,8 @@ import {
   Code2,
   AlertTriangle,
   Wifi,
-  Calculator
+  Calculator,
+  Database
 } from 'lucide-react';
 
 interface AdminPanelTabProps {
@@ -172,6 +183,11 @@ interface AdminPanelTabProps {
   onSaveSheetLinkConfig?: (sheetUrlOrId: string, gasUrl: string) => Promise<void> | void;
   sheetConnectionStatus?: SheetConnectionStatus;
   isExportingToSheet?: boolean;
+  supabaseConnectionStatus?: SupabaseConnectionStatus;
+  onTestSupabaseConnection?: (overrideUrl?: string, overrideAnonKey?: string) => Promise<SupabaseConnectionStatus>;
+  onSaveSupabaseConfig?: (url: string, anonKey: string, activatePrimary?: boolean) => Promise<SupabaseConnectionStatus>;
+  onSwitchStorageProvider?: (provider: 'sheets' | 'supabase') => Promise<void>;
+  onOpenSupabaseMigration?: () => void;
 }
 
 export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
@@ -214,6 +230,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   onConfigureLineAutomation,
   onSendLineReportNow,
   onFetchLineStatus,
+  supabaseConnectionStatus,
+  onTestSupabaseConnection,
+  onSaveSupabaseConfig,
+  onSwitchStorageProvider,
+  onOpenSupabaseMigration,
 }) => {
   // Staff search & filters
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -261,6 +282,18 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const [isTestingSheet, setIsTestingSheet] = useState<boolean>(false);
   const [copiedCodeGs, setCopiedCodeGs] = useState<boolean>(false);
   const [copyCodeGsError, setCopyCodeGsError] = useState<string>('');
+
+  // Supabase PostgreSQL Configuration State
+  const initialSbConfig = useMemo(() => resolveSupabaseConfig(settings), [settings]);
+  const envSbConfig = useMemo(() => getEnvSupabaseConfig(), []);
+  const [supabaseUrlInput, setSupabaseUrlInput] = useState<string>(initialSbConfig.url);
+  const [supabaseAnonKeyInput, setSupabaseAnonKeyInput] = useState<string>(initialSbConfig.anonKey);
+  const [showSupabaseKey, setShowSupabaseKey] = useState<boolean>(false);
+  const [showSupabaseSql, setShowSupabaseSql] = useState<boolean>(false);
+  const [copiedSupabaseSql, setCopiedSupabaseSql] = useState<boolean>(false);
+  const [isSavingSupabase, setIsSavingSupabase] = useState<boolean>(false);
+  const [isTestingSupabase, setIsTestingSupabase] = useState<boolean>(false);
+  const [isSwitchingProvider, setIsSwitchingProvider] = useState<boolean>(false);
 
   // PIN Security Gate State
   const [pinInput, setPinInput] = useState<string>('');
@@ -425,6 +458,9 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     setBoobyOwnerName(settings.boobyOwnerName || DEFAULT_BOOBY_OWNER_NAME);
     setBoobyOwnerUserId(settings.boobyOwnerUserId || '');
     setBoobyGroupMentionOnly(settings.boobyGroupMentionOnly !== false);
+    const resolvedSb = resolveSupabaseConfig(settings);
+    setSupabaseUrlInput(resolvedSb.url);
+    setSupabaseAnonKeyInput(resolvedSb.anonKey);
   }, [settings]);
 
   useEffect(() => {
@@ -1138,11 +1174,68 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     if (typeof window === 'undefined') return '';
     const base = `${window.location.origin}${window.location.pathname}`;
     const qp = new URLSearchParams();
+    const resolvedSb = resolveSupabaseConfig(settings);
+    if (resolvedSb.url && resolvedSb.anonKey) {
+      qp.set('sbUrl', resolvedSb.url);
+      qp.set('sbKey', resolvedSb.anonKey);
+      if (settings.storageProvider === 'supabase') qp.set('provider', 'supabase');
+    }
     if (settings.spreadsheetId) qp.set('sheetId', settings.spreadsheetId);
     if (settings.gasUrl?.trim()) qp.set('gasUrl', settings.gasUrl.trim());
     const qs = qp.toString();
     return qs ? `${base}?${qs}` : base;
-  }, [settings.spreadsheetId, settings.gasUrl]);
+  }, [settings]);
+
+  const handleTestSupabaseClick = async () => {
+    if (!onTestSupabaseConnection) return;
+    setIsTestingSupabase(true);
+    try {
+      await onTestSupabaseConnection(supabaseUrlInput.trim(), supabaseAnonKeyInput.trim());
+    } finally {
+      setIsTestingSupabase(false);
+    }
+  };
+
+  const handleSaveSupabaseClick = async (activatePrimary?: boolean) => {
+    if (!onSaveSupabaseConfig) return;
+    setIsSavingSupabase(true);
+    try {
+      await onSaveSupabaseConfig(
+        supabaseUrlInput.trim(),
+        supabaseAnonKeyInput.trim(),
+        activatePrimary
+      );
+    } finally {
+      setIsSavingSupabase(false);
+    }
+  };
+
+  const handleSwitchProviderClick = async (provider: 'sheets' | 'supabase') => {
+    if (!onSwitchStorageProvider) return;
+    setIsSwitchingProvider(true);
+    try {
+      await onSwitchStorageProvider(provider);
+    } finally {
+      setIsSwitchingProvider(false);
+    }
+  };
+
+  const handleCopySupabaseSql = async () => {
+    try {
+      await navigator.clipboard.writeText(SUPABASE_SCHEMA_SQL);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = SUPABASE_SCHEMA_SQL;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setCopiedSupabaseSql(true);
+    setTimeout(() => setCopiedSupabaseSql(false), 3000);
+  };
 
   // Leave Type Management Handlers (Admin Add / Remove)
   const handleAddLeaveType = (e: React.FormEvent) => {
@@ -1428,16 +1521,264 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
         </div>
       </div>
 
+      {/* SECTION 0: Database Engine & Supabase (PostgreSQL) */}
+      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <Database className="w-5 h-5" />
+            </div>
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  ฐานข้อมูลหลักของระบบ (Supabase PostgreSQL / Google Sheets)
+                </h3>
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                    settings.storageProvider === 'supabase'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                      : 'bg-slate-100 text-slate-700 border-slate-300'
+                  }`}
+                >
+                  {settings.storageProvider === 'supabase'
+                    ? 'ใช้งาน Supabase (PostgreSQL) เป็นหลัก'
+                    : 'ใช้งาน Google Sheets เป็นหลัก'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-600">
+                {settings.storageProvider === 'supabase'
+                  ? 'การบันทึก แก้ไข ลบ และซิงค์ข้อมูลทุกเครื่องเชื่อมตรงกับ Supabase PostgreSQL (และยัง Export สำรองลง Google Sheets ได้ตลอด)'
+                  : 'เชื่อมต่อ Supabase PostgreSQL เพื่อป้องกันข้อมูลซ้ำระดับฐานข้อมูล ซิงค์แบบ Realtime และกดย้ายข้อมูลจาก Google Sheets ได้ทันที'}
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onOpenSupabaseMigration && (
+              <button
+                type="button"
+                onClick={onOpenSupabaseMigration}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>ย้ายข้อมูลจาก Google Sheets เข้า Supabase ทันที</span>
+              </button>
+            )}
+
+            {onSwitchStorageProvider && (
+              <button
+                type="button"
+                disabled={isSwitchingProvider}
+                onClick={() =>
+                  void handleSwitchProviderClick(
+                    settings.storageProvider === 'supabase' ? 'sheets' : 'supabase'
+                  )
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {isSwitchingProvider ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
+                )}
+                <span>
+                  {settings.storageProvider === 'supabase'
+                    ? 'สลับกลับไปใช้ Google Sheets เป็นหลัก'
+                    : 'สลับไปใช้ Supabase เป็นหลัก'}
+                </span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Supabase Credentials */}
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+          {envSbConfig.url && envSbConfig.anonKey && (
+            <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              <span>
+                ตรวจพบค่าเริ่มต้นจาก Build Environment (`VITE_SUPABASE_URL`) พร้อมใช้งานสำหรับ GitHub Pages แล้ว
+              </span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Supabase Project URL
+              </label>
+              <input
+                type="url"
+                value={supabaseUrlInput}
+                onChange={(e) => setSupabaseUrlInput(e.target.value)}
+                placeholder="https://xxxxxxxxxxxx.supabase.co"
+                className="w-full text-xs bg-white text-slate-900 rounded-lg px-3 py-2 border border-slate-300 focus:border-emerald-500 outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                Supabase Anon Public Key
+              </label>
+              <div className="relative flex items-center">
+                <input
+                  type={showSupabaseKey ? 'text' : 'password'}
+                  value={supabaseAnonKeyInput}
+                  onChange={(e) => setSupabaseAnonKeyInput(e.target.value)}
+                  placeholder="eyJhbGciOiJIUzI1NiIs..."
+                  className="w-full text-xs bg-white text-slate-900 rounded-lg pl-3 pr-9 py-2 border border-slate-300 focus:border-emerald-500 outline-none font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowSupabaseKey((prev) => !prev)}
+                  className="absolute right-2 text-slate-400 hover:text-slate-700 cursor-pointer p-1"
+                  title={showSupabaseKey ? 'ซ่อน Key' : 'แสดง Key'}
+                >
+                  {showSupabaseKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {onSaveSupabaseConfig && (
+              <button
+                type="button"
+                disabled={isSavingSupabase || isTestingSupabase}
+                onClick={() => void handleSaveSupabaseClick()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {isSavingSupabase ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                <span>บันทึกและทดสอบ Supabase</span>
+              </button>
+            )}
+
+            {onTestSupabaseConnection && (
+              <button
+                type="button"
+                disabled={isTestingSupabase || isSavingSupabase}
+                onClick={() => void handleTestSupabaseClick()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                {isTestingSupabase ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Wifi className="w-3.5 h-3.5 text-emerald-600" />
+                )}
+                <span>ทดสอบการเชื่อมต่อ</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowSupabaseSql((prev) => !prev)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Code2 className="w-3.5 h-3.5 text-emerald-600" />
+              <span>{showSupabaseSql ? 'ซ่อน SQL สร้างตาราง' : 'SQL สร้างตาราง (6 ตาราง)'}</span>
+            </button>
+
+            {supabaseConnectionStatus?.checked && (
+              <span
+                className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                  supabaseConnectionStatus.ok
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-red-50 text-red-800 border-red-200'
+                }`}
+              >
+                {supabaseConnectionStatus.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                ) : (
+                  <AlertCircle className="w-3.5 h-3.5 text-red-600" />
+                )}
+                <span>
+                  {supabaseConnectionStatus.ok
+                    ? 'เชื่อมต่อ Supabase ครบทั้ง 6 ตารางแล้ว'
+                    : supabaseConnectionStatus.error || 'ยังไม่พร้อมเชื่อมต่อ'}
+                </span>
+              </span>
+            )}
+          </div>
+
+          {supabaseConnectionStatus?.checked && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1">
+              {SUPABASE_REQUIRED_TABLES.map((tbl) => {
+                const isMissing = supabaseConnectionStatus.missingTables.includes(tbl);
+                const count = supabaseConnectionStatus.rowCounts[tbl] || 0;
+                return (
+                  <div
+                    key={tbl}
+                    title={SUPABASE_TABLE_LABELS[tbl]}
+                    className={`rounded-xl border px-3 py-2 text-xs ${
+                      isMissing
+                        ? 'bg-red-50 border-red-200 text-red-900'
+                        : 'bg-white border-slate-200 text-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1 text-[11px] font-semibold truncate">
+                      <span className="truncate">{tbl}</span>
+                      {isMissing ? (
+                        <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                      ) : (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      )}
+                    </div>
+                    <div className="mt-1 text-sm font-bold tabular-nums">
+                      {isMissing ? 'ไม่มีตาราง' : `${count.toLocaleString()} แถว`}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {showSupabaseSql && (
+            <div className="rounded-xl border border-slate-300 bg-slate-900 text-slate-100 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-300">
+                  นำคำสั่ง SQL นี้ไปวางใน Supabase → SQL Editor → Run (สร้างทั้ง 6 ตาราง + UNIQUE Keys + RLS + Realtime)
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopySupabaseSql}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
+                    copiedSupabaseSql
+                      ? 'bg-emerald-500 text-emerald-950'
+                      : 'bg-white/15 hover:bg-white/25 text-white'
+                  }`}
+                >
+                  {copiedSupabaseSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSupabaseSql ? 'คัดลอก SQL แล้ว!' : 'คัดลอก SQL สร้างตาราง (6 ตาราง)'}</span>
+                </button>
+              </div>
+              <pre className="text-[11px] leading-relaxed max-h-48 overflow-auto bg-black/40 rounded-lg p-2.5 text-emerald-200 font-mono">
+                {SUPABASE_SCHEMA_SQL}
+              </pre>
+            </div>
+          )}
+        </div>
+      </div>
+
       {/* SECTION 1: Google Sheets & Share Link (Zero Google Sign-In) */}
       <div className="bg-gradient-to-r from-emerald-900 via-teal-900 to-cyan-900 text-white rounded-2xl p-5 shadow-md space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <h3 className="text-sm font-bold flex items-center gap-2 text-emerald-200">
               <FileSpreadsheet className="w-5 h-5 text-emerald-300" />
-              <span>การเชื่อมต่อ Google Sheets, ส่งออกข้อมูล และแชร์ลิงก์ให้บุคลากร OPD</span>
+              <span>
+                {settings.storageProvider === 'supabase'
+                  ? 'ส่งออกสำรองข้อมูลลง Google Sheets (Backup Export) และแชร์ลิงก์ให้บุคลากร OPD'
+                  : 'การเชื่อมต่อ Google Sheets, ส่งออกข้อมูล และแชร์ลิงก์ให้บุคลากร OPD'}
+              </span>
             </h3>
             <p className="text-xs text-emerald-100/85">
-              {!(settings.spreadsheetId || settings.gasUrl)
+              {settings.storageProvider === 'supabase'
+                ? 'ขณะนี้ระบบใช้ Supabase เป็นฐานข้อมูลหลัก — คุณยังสามารถกด "ส่งออกข้อมูลขึ้น Google Sheet" เพื่อสำรองข้อมูลทั้งหมดลงชีทได้ทุกเมื่อ'
+                : !(settings.spreadsheetId || settings.gasUrl)
                 ? 'เชื่อมต่อฐานข้อมูล Google Sheets ผ่านลิงก์ชีท และ Apps Script Web App URL (/exec) โดยไม่ต้อง Sign in Google'
                 : sheetConnectionStatus?.checked && !sheetConnectionStatus.ok
                 ? 'ตั้งค่าลิงก์ชีทไว้แล้ว แต่ยังไม่สามารถเชื่อมต่อ Google Sheets / Web App URL ปลายทางได้ — กรุณาตรวจสอบด้านล่าง'

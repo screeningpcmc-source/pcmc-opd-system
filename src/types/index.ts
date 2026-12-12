@@ -647,6 +647,11 @@ export interface SystemSettings {
   boobyOwnerName?: string;
   boobyOwnerUserId?: string;
   boobyGroupMentionOnly?: boolean;
+  // Primary Relational Database (Supabase / PostgreSQL)
+  storageProvider?: 'sheets' | 'supabase';
+  supabaseUrl?: string;
+  supabaseAnonKey?: string;
+  supabaseLastSyncedAt?: string;
 }
 
 export const DEFAULT_BOOBY_OWNER_NAME = 'คุณทรงยศ';

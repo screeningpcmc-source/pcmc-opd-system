@@ -1422,7 +1422,7 @@ export const pushServerSync = async (params: {
   baseVersion?: number;
   forceOverwrite?: boolean;
   mergeFromRemote?: boolean;
-  syncSource?: 'gas' | 'oauth' | 'public';
+  syncSource?: 'gas' | 'oauth' | 'public' | 'supabase';
   db: AppDatabase;
 }): Promise<ServerSnapshotResponse | null> => {
   if (!isServerBackendAvailable()) return null;

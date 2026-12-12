@@ -161,6 +161,31 @@ import {
   AppDatabase
 } from './services/sheetsService';
 import {
+  SupabaseConfig,
+  SupabaseConnectionStatus,
+  appendSupabaseAuditLogs,
+  clearAllSupabaseTables,
+  deleteSupabaseLeave,
+  deleteSupabaseOt,
+  deleteSupabaseStaff,
+  deleteSupabaseWorkload,
+  fetchAllFromSupabase,
+  insertSupabaseLeaves,
+  insertSupabaseOt,
+  insertSupabaseWorkloads,
+  isSupabaseConfigured,
+  isSupabasePrimaryActive,
+  resolveSupabaseConfig,
+  saveLocalSupabaseConfig,
+  saveSupabaseSettings,
+  subscribeSupabaseRealtime,
+  testSupabaseConnection,
+  upsertSupabaseLeaveById,
+  upsertSupabaseOtById,
+  upsertSupabaseStaff,
+  upsertSupabaseWorkloadsById,
+} from './services/supabaseService';
+import {
   buildDailyCensusLineMessage,
   buildInTimeMissingClinicsAlert,
   resolveLineAutoReportDate,
@@ -181,6 +206,7 @@ import { DailyCensusTab } from './components/DailyCensusTab';
 import { ProductivityTab } from './components/ProductivityTab';
 import { AdminPanelTab } from './components/AdminPanelTab';
 import { CqiReportModal } from './components/CqiReportModal';
+import { SupabaseMigrationModal } from './components/SupabaseMigrationModal';
 import { 
   ClipboardPen, 
   CalendarClock, 
@@ -211,6 +237,21 @@ export default function App() {
     checked: false,
     ok: false,
   });
+  const [supabaseConnectionStatus, setSupabaseConnectionStatus] = useState<SupabaseConnectionStatus>(() => ({
+    checked: false,
+    ok: false,
+    configured: isSupabaseConfigured(db.settings),
+    missingTables: [],
+    rowCounts: {
+      staff_master: 0,
+      daily_workloads: 0,
+      leave_records: 0,
+      ot_attendance: 0,
+      system_settings: 0,
+      audit_logs: 0,
+    },
+  }));
+  const [isSupabaseMigrationOpen, setIsSupabaseMigrationOpen] = useState<boolean>(false);
 
   const dbRef = useRef(db);
   dbRef.current = db;
@@ -219,6 +260,8 @@ export default function App() {
   const sheetOpQueueRef = useRef<Promise<void>>(Promise.resolve());
   const lastSyncEpochRef = useRef<number>(0);
   const lastSyncedKeyRef = useRef<string>('');
+  const lastSupabaseSyncKeyRef = useRef<string>('');
+  const supabaseRealtimeTimerRef = useRef<number | null>(null);
   const autoReconciledSigRef = useRef<string>('');
   const pendingUrlLinkNoticeRef = useRef<{ sheetId: string; gasUrl: string } | null>(null);
   const mutationSeqRef = useRef<number>(0);
@@ -637,7 +680,7 @@ export default function App() {
     };
   }, [applyAuthoritativeServerSnapshot, propagateServerMutation]);
 
-  // Clear any legacy admin unlock state on load and handle ?sheetId= / ?gasUrl= from shared URL
+  // Clear any legacy admin unlock state on load and handle ?sheetId= / ?gasUrl= / ?sbUrl= / ?sbKey= from shared URL
   useEffect(() => {
     try {
       sessionStorage.removeItem('pcmc_admin_pin_unlocked');
@@ -645,14 +688,26 @@ export default function App() {
       const params = new URLSearchParams(window.location.search);
       const sharedSheetParam = params.get('sheetId')?.trim();
       const sharedGasParam = params.get('gasUrl')?.trim();
-      if (sharedSheetParam || sharedGasParam) {
+      const sharedSbUrl = params.get('sbUrl')?.trim();
+      const sharedSbKey = params.get('sbKey')?.trim();
+      const sharedProvider = params.get('provider')?.trim();
+
+      if (sharedSbUrl && sharedSbKey) {
+        saveLocalSupabaseConfig({ url: sharedSbUrl, anonKey: sharedSbKey });
+      }
+
+      if (sharedSheetParam || sharedGasParam || (sharedSbUrl && sharedSbKey) || sharedProvider === 'supabase') {
         setIsAdminUnlocked(false);
         setAdminOwnerName('');
         const idMatch = sharedSheetParam?.match(/\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/);
         const extractedId = sharedSheetParam ? (idMatch ? idMatch[1] : sharedSheetParam) : '';
         const shouldUpdateSheet = Boolean(extractedId && extractedId !== db.settings.spreadsheetId);
         const shouldUpdateGas = Boolean(sharedGasParam && sharedGasParam !== (db.settings.gasUrl || ''));
-        if (shouldUpdateSheet || shouldUpdateGas) {
+        const shouldUpdateSb = Boolean(
+          (sharedSbUrl && sharedSbKey && (sharedSbUrl !== db.settings.supabaseUrl || sharedSbKey !== db.settings.supabaseAnonKey)) ||
+            (sharedProvider === 'supabase' && db.settings.storageProvider !== 'supabase')
+        );
+        if (shouldUpdateSheet || shouldUpdateGas || shouldUpdateSb) {
           const nextGasUrl = shouldUpdateGas
             ? sharedGasParam || ''
             : shouldUpdateSheet
@@ -660,21 +715,24 @@ export default function App() {
             : dbRef.current.settings.gasUrl || '';
           const updatedSettings: SystemSettings = {
             ...dbRef.current.settings,
-            spreadsheetId: extractedId || dbRef.current.settings.spreadsheetId,
-            spreadsheetUrl: extractedId
-              ? `https://docs.google.com/spreadsheets/d/${extractedId}/edit`
-              : dbRef.current.settings.spreadsheetUrl,
-            gasUrl: nextGasUrl,
-            isUnlinked: false,
+            ...(extractedId ? { spreadsheetId: extractedId, spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${extractedId}/edit`, isUnlinked: false } : {}),
+            ...(shouldUpdateSheet || shouldUpdateGas ? { gasUrl: nextGasUrl } : {}),
+            ...(sharedSbUrl && sharedSbKey
+              ? { supabaseUrl: sharedSbUrl, supabaseAnonKey: sharedSbKey, storageProvider: 'supabase' as const }
+              : sharedProvider === 'supabase' && isSupabaseConfigured(dbRef.current.settings)
+              ? { storageProvider: 'supabase' as const }
+              : {}),
           };
           const nextLinkedDb: AppDatabase = { ...dbRef.current, settings: updatedSettings };
           dbRef.current = nextLinkedDb;
           setDb(nextLinkedDb);
           void propagateServerMutation('saveSettings', { settings: updatedSettings });
-          pendingUrlLinkNoticeRef.current = {
-            sheetId: updatedSettings.spreadsheetId || '',
-            gasUrl: updatedSettings.gasUrl || '',
-          };
+          if (sharedSheetParam || sharedGasParam) {
+            pendingUrlLinkNoticeRef.current = {
+              sheetId: updatedSettings.spreadsheetId || '',
+              gasUrl: updatedSettings.gasUrl || '',
+            };
+          }
         }
       }
     } catch {
@@ -908,9 +966,9 @@ export default function App() {
   const staleWorkloadCount = staleWorkloadInfo.changedCount;
   const staleWorkloadSignature = staleWorkloadInfo.signature;
 
-  // Broadcast authoritative Sheet-synced snapshot to Node server (/ws) so all users see latest data immediately
+  // Broadcast authoritative Sheet/Supabase-synced snapshot to Node server (/ws) so all users see latest data immediately
   const broadcastSyncedSnapshot = useCallback(
-    async (nextDb: AppDatabase, syncSource: 'gas' | 'oauth' | 'public' = 'gas') => {
+    async (nextDb: AppDatabase, syncSource: 'gas' | 'oauth' | 'public' | 'supabase' = 'gas') => {
       if (!isServerBackendAvailable()) return;
       try {
         await serverMutationQueueRef.current.catch(() => undefined);
@@ -940,6 +998,110 @@ export default function App() {
       }
     },
     [applyAuthoritativeServerSnapshot]
+  );
+
+  // Sync full database snapshot from Supabase (when storageProvider === 'supabase')
+  const syncFromSupabaseNow = useCallback(
+    async (options?: { silent?: boolean; ignoreSeqGuard?: boolean }): Promise<{ ok: boolean; error?: string }> => {
+      const currentDb = dbRef.current;
+      if (!isSupabasePrimaryActive(currentDb.settings)) {
+        return { ok: false, error: 'ระบบยังไม่ได้เปิดใช้งาน Supabase เป็นฐานข้อมูลหลัก' };
+      }
+      const cfg = resolveSupabaseConfig(currentDb.settings);
+      const startSeq = mutationSeqRef.current;
+      isSyncInFlightRef.current = true;
+      setIsSyncingSheet(true);
+      try {
+        const res = await fetchAllFromSupabase(cfg, currentDb.settings);
+        if (!res.ok || !res.db) {
+          setSupabaseConnectionStatus((prev) => ({
+            ...prev,
+            checked: true,
+            ok: false,
+            configured: true,
+            error: res.error || 'ไม่สามารถอ่านข้อมูลจาก Supabase ได้',
+          }));
+          if (!options?.silent) {
+            showToast(`ซิงค์ข้อมูลจาก Supabase ไม่สำเร็จ: ${res.error || 'ตรวจสอบการเชื่อมต่อ'}`, 'error');
+          }
+          return { ok: false, error: res.error };
+        }
+        if (!options?.ignoreSeqGuard && mutationSeqRef.current !== startSeq) {
+          return { ok: true };
+        }
+
+        const syncedTimeLabel = formatSyncTime();
+        const nextDb: AppDatabase = {
+          ...res.db,
+          settings: {
+            ...res.db.settings,
+            storageProvider: 'supabase',
+            supabaseUrl: cfg.url,
+            supabaseAnonKey: cfg.anonKey,
+            supabaseLastSyncedAt: syncedTimeLabel,
+          },
+        };
+        dbRef.current = nextDb;
+        setDb(nextDb);
+        lastSyncEpochRef.current = Date.now();
+        lastSupabaseSyncKeyRef.current = `${cfg.url}|${cfg.anonKey}`;
+        setLastSyncedAt(syncedTimeLabel);
+        setSupabaseConnectionStatus({
+          checked: true,
+          ok: true,
+          configured: true,
+          missingTables: [],
+          rowCounts: {
+            staff_master: nextDb.staff.length,
+            daily_workloads: nextDb.workloads.length,
+            leave_records: nextDb.leaves.length,
+            ot_attendance: nextDb.ot.length,
+            system_settings: 1,
+            audit_logs: nextDb.auditLogs.length,
+          },
+        });
+        await broadcastSyncedSnapshot(nextDb, 'supabase');
+        if (!options?.silent) {
+          showToast(
+            `ซิงค์ข้อมูลจาก Supabase สำเร็จ! (บุคลากร ${nextDb.staff.length} คน, ภาระงาน ${nextDb.workloads.length} รายการ)`,
+            'success'
+          );
+        }
+        return { ok: true };
+      } finally {
+        isSyncInFlightRef.current = false;
+        setIsSyncingSheet(false);
+      }
+    },
+    [broadcastSyncedSnapshot]
+  );
+
+  // Persist recalculated workload adjustments + audit logs when Supabase is active
+  const syncSupabaseRecalcAndAudit = useCallback(
+    async (params: {
+      cfg: SupabaseConfig;
+      updatedWorkloads?: DailyWorkload[];
+      auditEntries?: AuditLogEntry[];
+      premiumSubClinics?: string[];
+    }) => {
+      if (params.auditEntries && params.auditEntries.length > 0) {
+        const audRes = await appendSupabaseAuditLogs(params.cfg, params.auditEntries);
+        if (!audRes.ok) {
+          console.warn('Supabase audit log append failed:', audRes.error);
+        }
+      }
+      if (params.updatedWorkloads && params.updatedWorkloads.length > 0) {
+        const wRes = await upsertSupabaseWorkloadsById(
+          params.cfg,
+          params.updatedWorkloads,
+          params.premiumSubClinics
+        );
+        if (!wRes.ok) {
+          console.warn('Supabase recalculated workloads sync failed:', wRes.error);
+        }
+      }
+    },
+    []
   );
 
   // Hydrate AppDatabase directly from Apps Script LockService-atomic readAll payload
@@ -1022,7 +1184,7 @@ export default function App() {
         const applySyncedDb = async (
           nextDb: AppDatabase,
           resolvedKey?: string,
-          syncSource: 'gas' | 'oauth' | 'public' = 'gas'
+          syncSource: 'gas' | 'oauth' | 'public' | 'supabase' = 'gas'
         ) => {
           if (!options?.ignoreSeqGuard && mutationSeqRef.current !== startSeq) {
             return false;
@@ -1281,10 +1443,17 @@ export default function App() {
     [broadcastSyncedSnapshot]
   );
 
-  // Serialized background sync (never races with active saves or admin edits)
+  // Serialized background sync (Supabase when active, otherwise legacy Google Sheets)
   const performBackgroundSync = useCallback(
     async (reason: 'initial' | 'focus' | 'tab' | 'edit') => {
       const currentDb = dbRef.current;
+      if (isSupabasePrimaryActive(currentDb.settings)) {
+        if (reason !== 'edit' && currentDb.settings.autoSync === false) return;
+        await enqueueSheetOperation(async () => {
+          await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: reason === 'edit' });
+        });
+        return;
+      }
       const targetSheetId = (currentDb.settings.spreadsheetId || '').trim();
       const targetGasUrl = (currentDb.settings.gasUrl || '').trim();
       if (!targetSheetId && !targetGasUrl) return;
@@ -1299,11 +1468,23 @@ export default function App() {
         });
       });
     },
-    [enqueueSheetOperation, executeSheetSyncNow]
+    [enqueueSheetOperation, executeSheetSyncNow, syncFromSupabaseNow]
   );
 
-  // Auto-Sync: initial load / when user or spreadsheetId/gasUrl changes
+  // Auto-Sync: initial load / when user, storageProvider, or connection settings change
   useEffect(() => {
+    if (isSupabasePrimaryActive(db.settings)) {
+      const sbCfg = resolveSupabaseConfig(db.settings);
+      const sbKey = `${sbCfg.url}|${sbCfg.anonKey}`;
+      if (lastSupabaseSyncKeyRef.current !== sbKey) {
+        const timer = setTimeout(() => {
+          void performBackgroundSync('initial');
+        }, 250);
+        return () => clearTimeout(timer);
+      }
+      return;
+    }
+
     const sheetId = (db.settings.spreadsheetId || '').trim();
     const gasUrl = (db.settings.gasUrl || '').trim();
     const syncKey = `${sheetId}|${gasUrl}`;
@@ -1314,7 +1495,45 @@ export default function App() {
       }, 300);
       return () => clearTimeout(timer);
     }
-  }, [user, db.settings.spreadsheetId, db.settings.gasUrl, db.settings.autoSync, performBackgroundSync]);
+  }, [
+    user,
+    db.settings.storageProvider,
+    db.settings.supabaseUrl,
+    db.settings.supabaseAnonKey,
+    db.settings.spreadsheetId,
+    db.settings.gasUrl,
+    db.settings.autoSync,
+    performBackgroundSync,
+  ]);
+
+  // Supabase Realtime multi-device listener (debounced refresh when any clinic/device updates PostgreSQL)
+  useEffect(() => {
+    if (!isSupabasePrimaryActive(db.settings)) return;
+    const cfg = resolveSupabaseConfig(db.settings);
+    const unsubscribe = subscribeSupabaseRealtime(cfg, () => {
+      if (supabaseRealtimeTimerRef.current !== null) {
+        window.clearTimeout(supabaseRealtimeTimerRef.current);
+      }
+      supabaseRealtimeTimerRef.current = window.setTimeout(() => {
+        supabaseRealtimeTimerRef.current = null;
+        if (!isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
+          void performBackgroundSync('focus');
+        }
+      }, 650);
+    });
+    return () => {
+      if (supabaseRealtimeTimerRef.current !== null) {
+        window.clearTimeout(supabaseRealtimeTimerRef.current);
+        supabaseRealtimeTimerRef.current = null;
+      }
+      unsubscribe();
+    };
+  }, [
+    db.settings.storageProvider,
+    db.settings.supabaseUrl,
+    db.settings.supabaseAnonKey,
+    performBackgroundSync,
+  ]);
 
   // Event-driven focus/visibility catch-up + periodic 30s real-time fallback + WebSocket push
   useEffect(() => {
@@ -1339,9 +1558,10 @@ export default function App() {
 
     const periodicId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      const sbActive = isSupabasePrimaryActive(dbRef.current.settings);
       const shouldPollSheet =
         Date.now() - lastSyncEpochRef.current > 45_000 &&
-        Boolean((dbRef.current.settings.gasUrl || '').trim()) &&
+        (sbActive || Boolean((dbRef.current.settings.gasUrl || '').trim())) &&
         dbRef.current.settings.autoSync !== false;
       runCatchUp(shouldPollSheet);
     }, 30_000);
@@ -1364,9 +1584,15 @@ export default function App() {
     }
   }, [activeTab, performBackgroundSync]);
 
-  // Manual Sync with linked Google Spreadsheet — serialized through sheetOpQueue
-  const handleSyncSpreadsheet = async (overrideSheetId?: string) => {
+  // Manual Sync with primary active database (Supabase or Google Sheets) — serialized through sheetOpQueue
+  const handleSyncSpreadsheet = async (overrideSheetId?: string, forceSheetsOnly = false) => {
     const currentDb = dbRef.current;
+
+    if (!forceSheetsOnly && isSupabasePrimaryActive(currentDb.settings)) {
+      await enqueueSheetOperation(() => syncFromSupabaseNow({ silent: false }));
+      return;
+    }
+
     const targetSheetId = (overrideSheetId || currentDb.settings.spreadsheetId || '').trim();
     const targetGasUrl = (currentDb.settings.gasUrl || '').trim();
 
@@ -1424,10 +1650,12 @@ export default function App() {
   useEffect(() => {
     if (staleWorkloadCount <= 0 || !staleWorkloadSignature || db.staff.length === 0) return;
     if (isSyncingSheet || isExportingToSheet || isRecalculatingWorkloads) return;
+    const sbActive = isSupabasePrimaryActive(db.settings);
     const sheetId = (db.settings.spreadsheetId || '').trim();
     const gasUrl = (db.settings.gasUrl || '').trim();
-    const syncKey = `${sheetId}|${gasUrl}`;
-    if ((sheetId || gasUrl) && lastSyncedKeyRef.current !== syncKey) return;
+    const syncKey = sbActive ? `sb|${db.settings.supabaseUrl || ''}` : `${sheetId}|${gasUrl}`;
+    if (!sbActive && (sheetId || gasUrl) && lastSyncedKeyRef.current !== syncKey) return;
+    if (sbActive && !lastSupabaseSyncKeyRef.current) return;
     const attemptKey = `${syncKey}::${staleWorkloadSignature}`;
     if (autoReconciledSigRef.current === attemptKey) return;
     autoReconciledSigRef.current = attemptKey;
@@ -1435,11 +1663,32 @@ export default function App() {
     const timer = window.setTimeout(() => {
       void enqueueSheetOperation(async () => {
         const latestDb = dbRef.current;
+        const recalc = applyLocalRecalculationToDb(latestDb);
+        if (recalc.changedCount === 0) return;
+
+        if (isSupabasePrimaryActive(latestDb.settings)) {
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const pSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const upRes = await upsertSupabaseWorkloadsById(sbCfg, recalc.updatedWorkloads, pSubs);
+          if (upRes.ok) {
+            dbRef.current = recalc.db;
+            setDb(recalc.db);
+            lastSyncEpochRef.current = Date.now();
+            setLastSyncedAt(formatSyncTime());
+            await broadcastSyncedSnapshot(recalc.db, 'supabase');
+            if (isServerBackendAvailable()) {
+              void propagateServerMutation('recalculateWorkloads', {});
+            }
+          }
+          return;
+        }
+
         const curGasUrl = (latestDb.settings.gasUrl || '').trim();
         const curSheetId = (latestDb.settings.spreadsheetId || '').trim();
         const pin = unlockedAdminPinRef.current;
-        const recalc = applyLocalRecalculationToDb(latestDb);
-        if (recalc.changedCount === 0) return;
 
         if (curGasUrl) {
           const gasRes = await recalculateWorkloadsViaAppsScript({
@@ -1539,6 +1788,8 @@ export default function App() {
     staleWorkloadCount,
     staleWorkloadSignature,
     db.staff.length,
+    db.settings.storageProvider,
+    db.settings.supabaseUrl,
     db.settings.spreadsheetId,
     db.settings.gasUrl,
     isAdmin,
@@ -1566,6 +1817,38 @@ export default function App() {
             : undefined;
 
         const recalc = applyLocalRecalculationToDb(currentDb, cleanDates);
+
+        if (isSupabasePrimaryActive(currentDb.settings)) {
+          const sbCfg = resolveSupabaseConfig(currentDb.settings);
+          const pSubs =
+            currentDb.settings.premiumSubClinics && currentDb.settings.premiumSubClinics.length > 0
+              ? currentDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          if (recalc.changedCount > 0) {
+            const upRes = await upsertSupabaseWorkloadsById(sbCfg, recalc.updatedWorkloads, pSubs);
+            if (!upRes.ok) {
+              showToast(`ปรับปรุงยอดใน Supabase ไม่สำเร็จ: ${upRes.error || ''}`, 'error');
+              return;
+            }
+            dbRef.current = recalc.db;
+            setDb(recalc.db);
+            lastSyncEpochRef.current = Date.now();
+            setLastSyncedAt(formatSyncTime());
+            await broadcastSyncedSnapshot(recalc.db, 'supabase');
+            if (isServerBackendAvailable()) {
+              void propagateServerMutation('recalculateWorkloads', {
+                ...(cleanDates ? { dates: cleanDates } : {}),
+              });
+            }
+            showToast(
+              `ปรับปรุงยอดเจ้าหน้าที่ในฐานข้อมูล Supabase เรียบร้อย ${recalc.changedCount} รายการ`,
+              'success'
+            );
+          } else {
+            showToast('ยอดเจ้าหน้าที่ในภาระงานทั้งหมดตรงกับข้อมูลการลา/อบรม/OT และทะเบียนบุคลากรล่าสุดแล้ว', 'success');
+          }
+          return;
+        }
 
         if (targetGasUrl) {
           const gasRes = await recalculateWorkloadsViaAppsScript({
@@ -1838,10 +2121,26 @@ export default function App() {
             db: exportSourceDb,
           });
           if (res.ok) {
-            dbRef.current = res.mergedDb;
-            setDb(res.mergedDb);
+            const preserveSupabaseMeta =
+              exportSourceDb.settings.storageProvider === 'supabase'
+                ? {
+                    storageProvider: 'supabase' as const,
+                    supabaseUrl: exportSourceDb.settings.supabaseUrl,
+                    supabaseAnonKey: exportSourceDb.settings.supabaseAnonKey,
+                    supabaseLastSyncedAt: exportSourceDb.settings.supabaseLastSyncedAt,
+                  }
+                : {};
+            const finalMergedDb: AppDatabase = {
+              ...res.mergedDb,
+              settings: {
+                ...res.mergedDb.settings,
+                ...preserveSupabaseMeta,
+              },
+            };
+            dbRef.current = finalMergedDb;
+            setDb(finalMergedDb);
             lastSyncEpochRef.current = Date.now();
-            lastSyncedKeyRef.current = `${res.mergedDb.settings.spreadsheetId || targetSheetId}|${targetGasUrl}`;
+            lastSyncedKeyRef.current = `${finalMergedDb.settings.spreadsheetId || targetSheetId}|${targetGasUrl}`;
             setLastSyncedAt(formatSyncTime());
             setSheetConnectionStatus({
               checked: true,
@@ -1852,18 +2151,18 @@ export default function App() {
               gasStatus: 200,
               discoveredGasUrl: targetGasUrl,
               rowCounts: {
-                staff: res.mergedDb.staff.length,
-                workloads: res.mergedDb.workloads.length,
-                leaves: res.mergedDb.leaves.length,
-                ot: res.mergedDb.ot.length,
+                staff: finalMergedDb.staff.length,
+                workloads: finalMergedDb.workloads.length,
+                leaves: finalMergedDb.leaves.length,
+                ot: finalMergedDb.ot.length,
               },
             });
-            await broadcastSyncedSnapshot(res.mergedDb);
+            await broadcastSyncedSnapshot(finalMergedDb);
             const exportedTotal = res.exportedWorkloads + res.exportedLeaves + res.exportedOt;
             showToast(
               exportedTotal > 0
-                ? `ส่งออกข้อมูลขึ้น Google Sheet สำเร็จ! (ภาระงาน +${res.exportedWorkloads}, วันลา +${res.exportedLeaves}, OT +${res.exportedOt}, บุคลากร ${res.staffCount} คน)`
-                : `ซิงค์และส่งออกข้อมูลทั้งหมดไปยัง Google Sheet เรียบร้อยแล้ว! (บุคลากร ${res.staffCount} คน)`,
+                ? `ส่งออกสำรองข้อมูลขึ้น Google Sheet สำเร็จ! (ภาระงาน +${res.exportedWorkloads}, วันลา +${res.exportedLeaves}, OT +${res.exportedOt}, บุคลากร ${res.staffCount} คน)`
+                : `ซิงค์และส่งออกสำรองข้อมูลทั้งหมดไปยัง Google Sheet เรียบร้อยแล้ว! (บุคลากร ${res.staffCount} คน)`,
               'success'
             );
             return;
@@ -1873,11 +2172,27 @@ export default function App() {
           const token = await getPassiveGoogleToken();
           if (token && targetSheetId) {
             const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, exportSourceDb);
-            dbRef.current = oauthRes.mergedDb;
-            setDb(oauthRes.mergedDb);
+            const preserveSupabaseMeta =
+              exportSourceDb.settings.storageProvider === 'supabase'
+                ? {
+                    storageProvider: 'supabase' as const,
+                    supabaseUrl: exportSourceDb.settings.supabaseUrl,
+                    supabaseAnonKey: exportSourceDb.settings.supabaseAnonKey,
+                    supabaseLastSyncedAt: exportSourceDb.settings.supabaseLastSyncedAt,
+                  }
+                : {};
+            const finalOAuthDb: AppDatabase = {
+              ...oauthRes.mergedDb,
+              settings: {
+                ...oauthRes.mergedDb.settings,
+                ...preserveSupabaseMeta,
+              },
+            };
+            dbRef.current = finalOAuthDb;
+            setDb(finalOAuthDb);
             lastSyncEpochRef.current = Date.now();
             setLastSyncedAt(formatSyncTime());
-            await broadcastSyncedSnapshot(oauthRes.mergedDb);
+            await broadcastSyncedSnapshot(finalOAuthDb);
             setSheetConnectionStatus({
               checked: true,
               ok: true,
@@ -1887,7 +2202,7 @@ export default function App() {
               gasError: res.error,
             });
             showToast(
-              `ส่งออกข้อมูลขึ้น Google Sheet ผ่านบัญชี Google สำเร็จ! (ส่งขึ้น ${oauthRes.pushedWorkloads} รายการ)`,
+              `ส่งออกสำรองข้อมูลขึ้น Google Sheet ผ่านบัญชี Google สำเร็จ! (ส่งขึ้น ${oauthRes.pushedWorkloads} รายการ)`,
               'success'
             );
             return;
@@ -1909,11 +2224,27 @@ export default function App() {
           const token = await getPassiveGoogleToken();
           if (token) {
             const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, exportSourceDb);
-            dbRef.current = oauthRes.mergedDb;
-            setDb(oauthRes.mergedDb);
+            const preserveSupabaseMeta =
+              exportSourceDb.settings.storageProvider === 'supabase'
+                ? {
+                    storageProvider: 'supabase' as const,
+                    supabaseUrl: exportSourceDb.settings.supabaseUrl,
+                    supabaseAnonKey: exportSourceDb.settings.supabaseAnonKey,
+                    supabaseLastSyncedAt: exportSourceDb.settings.supabaseLastSyncedAt,
+                  }
+                : {};
+            const finalOAuthDb: AppDatabase = {
+              ...oauthRes.mergedDb,
+              settings: {
+                ...oauthRes.mergedDb.settings,
+                ...preserveSupabaseMeta,
+              },
+            };
+            dbRef.current = finalOAuthDb;
+            setDb(finalOAuthDb);
             lastSyncEpochRef.current = Date.now();
             setLastSyncedAt(formatSyncTime());
-            await broadcastSyncedSnapshot(oauthRes.mergedDb);
+            await broadcastSyncedSnapshot(finalOAuthDb);
             setSheetConnectionStatus({ checked: true, ok: true, via: 'oauth', sheetOk: true });
             showToast(
               `ส่งออกข้อมูลขึ้น Google Sheet สำเร็จ! (ส่งขึ้น ${oauthRes.pushedWorkloads} รายการ)`,
@@ -2044,12 +2375,14 @@ export default function App() {
     }
   };
 
-  // Copy shareable OPD link (auto-grants read access if signed in + includes ?sheetId= / ?gasUrl=)
+  // Copy shareable OPD link (auto-grants read access if signed in + includes ?sbUrl=&sbKey= or ?sheetId=&gasUrl=)
   const handleCopyShareLink = async () => {
     const targetSheetId = (db.settings.spreadsheetId || '').trim();
     const targetGasUrl = (db.settings.gasUrl || '').trim();
+    const sbActive = isSupabasePrimaryActive(db.settings);
+    const sbCfg = resolveSupabaseConfig(db.settings);
 
-    if (targetSheetId) {
+    if (!sbActive && targetSheetId) {
       const token = await getAccessToken();
       if (token) {
         await ensureSheetAnyoneReaderPermission(token, targetSheetId);
@@ -2058,6 +2391,11 @@ export default function App() {
 
     const baseUrl = `${window.location.origin}${window.location.pathname}`;
     const qp = new URLSearchParams();
+    if (sbCfg.url && sbCfg.anonKey) {
+      qp.set('sbUrl', sbCfg.url);
+      qp.set('sbKey', sbCfg.anonKey);
+      if (sbActive) qp.set('provider', 'supabase');
+    }
     if (targetSheetId) qp.set('sheetId', targetSheetId);
     if (targetGasUrl) qp.set('gasUrl', targetGasUrl);
     const qs = qp.toString();
@@ -2066,7 +2404,9 @@ export default function App() {
     try {
       await navigator.clipboard.writeText(shareUrl);
       showToast(
-        targetSheetId
+        sbActive
+          ? 'คัดลอกลิงก์พร้อมเชื่อม Supabase สำหรับส่งให้บุคลากร OPD แล้ว!'
+          : targetSheetId
           ? 'คัดลอกลิงก์พร้อมเชื่อม Google Sheet สำหรับส่งให้บุคลากร OPD แล้ว!'
           : 'คัดลอกลิงก์หน้าเว็บสำหรับแชร์ให้บุคลากร OPD แล้ว!',
         'success'
@@ -2082,6 +2422,279 @@ export default function App() {
       document.body.removeChild(textarea);
       showToast('คัดลอกลิงก์สำหรับแชร์ให้บุคลากร OPD เรียบร้อยแล้ว!', 'success');
     }
+  };
+
+  // Test Supabase connection & inspect all 6 tables
+  const handleTestSupabaseConnection = async (
+    overrideUrl?: string,
+    overrideAnonKey?: string
+  ): Promise<SupabaseConnectionStatus> => {
+    const currentSettings = dbRef.current.settings;
+    const cfg = resolveSupabaseConfig(
+      currentSettings,
+      overrideUrl !== undefined || overrideAnonKey !== undefined
+        ? {
+            url: overrideUrl ?? currentSettings.supabaseUrl ?? '',
+            anonKey: overrideAnonKey ?? currentSettings.supabaseAnonKey ?? '',
+          }
+        : undefined
+    );
+    const status = await testSupabaseConnection(cfg, currentSettings);
+    setSupabaseConnectionStatus(status);
+    if (status.ok) {
+      showToast(
+        `เชื่อมต่อ Supabase สำเร็จ! (บุคลากร ${status.rowCounts.staff_master} คน, ภาระงาน ${status.rowCounts.daily_workloads} รายการ)`,
+        'success'
+      );
+    } else if (status.configured) {
+      showToast(status.error || 'เชื่อมต่อ Supabase ไม่สำเร็จ', 'error');
+    }
+    return status;
+  };
+
+  // Save Supabase URL / Anon Key (and optionally switch active storage provider)
+  const handleSaveSupabaseConfig = async (
+    url: string,
+    anonKey: string,
+    activatePrimary?: boolean
+  ): Promise<SupabaseConnectionStatus> => {
+    if (!isAdmin) {
+      showToast('สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+      return supabaseConnectionStatus;
+    }
+    const cleanUrl = url.trim().replace(/\/+$/, '');
+    const cleanKey = anonKey.trim();
+    saveLocalSupabaseConfig({ url: cleanUrl, anonKey: cleanKey });
+
+    const baseDb = dbRef.current;
+    const status = await testSupabaseConnection({ url: cleanUrl, anonKey: cleanKey }, baseDb.settings);
+    setSupabaseConnectionStatus(status);
+
+    const nextProvider: 'sheets' | 'supabase' =
+      activatePrimary === true && status.ok
+        ? 'supabase'
+        : activatePrimary === false
+        ? 'sheets'
+        : baseDb.settings.storageProvider === 'supabase' && status.ok
+        ? 'supabase'
+        : baseDb.settings.storageProvider || 'sheets';
+
+    const nextSettings: SystemSettings = {
+      ...baseDb.settings,
+      supabaseUrl: cleanUrl || undefined,
+      supabaseAnonKey: cleanKey || undefined,
+      storageProvider: nextProvider,
+      ...(nextProvider === 'supabase' ? { supabaseLastSyncedAt: formatSyncTime() } : {}),
+    };
+    const nextDb: AppDatabase = { ...baseDb, settings: nextSettings };
+    dbRef.current = nextDb;
+    setDb(nextDb);
+
+    if (status.ok && nextProvider === 'supabase') {
+      await saveSupabaseSettings({ url: cleanUrl, anonKey: cleanKey }, nextSettings);
+    }
+    if (isServerBackendAvailable()) {
+      void propagateServerMutation('saveSettings', { settings: nextSettings });
+    }
+
+    if (status.ok) {
+      showToast(
+        nextProvider === 'supabase'
+          ? 'บันทึกและเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักแล้ว'
+          : 'บันทึกการตั้งค่า Supabase สำเร็จและเชื่อมต่อได้ปกติ',
+        'success'
+      );
+    } else {
+      showToast(
+        `บันทึกค่าการเชื่อมต่อแล้ว แต่ตรวจสอบตารางยังไม่ผ่าน: ${status.error || 'กรุณาตรวจสอบ URL/Key และ SQL'}`,
+        'info'
+      );
+    }
+    return status;
+  };
+
+  // Switch active storage provider between Supabase (PostgreSQL) and Google Sheets
+  const handleSwitchStorageProvider = async (provider: 'sheets' | 'supabase') => {
+    if (!isAdmin) {
+      showToast('สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+      return;
+    }
+    const baseDb = dbRef.current;
+    if (provider === 'supabase') {
+      const cfg = resolveSupabaseConfig(baseDb.settings);
+      if (!isSupabaseConfigured(baseDb.settings, cfg)) {
+        showToast('กรุณากรอก Supabase Project URL และ Anon Key ก่อนสลับโหมด', 'error');
+        return;
+      }
+      const status = await testSupabaseConnection(cfg, baseDb.settings);
+      setSupabaseConnectionStatus(status);
+      if (!status.ok) {
+        showToast(status.error || 'กรุณาสร้างตารางใน Supabase ให้ครบ 6 ตารางก่อนสลับโหมด', 'error');
+        return;
+      }
+      const nextSettings: SystemSettings = {
+        ...baseDb.settings,
+        storageProvider: 'supabase',
+        supabaseUrl: cfg.url,
+        supabaseAnonKey: cfg.anonKey,
+        supabaseLastSyncedAt: formatSyncTime(),
+      };
+      await saveSupabaseSettings(cfg, nextSettings);
+      const synced = await fetchAllFromSupabase(cfg, nextSettings);
+      if (synced.ok && synced.db) {
+        const finalDb: AppDatabase = {
+          ...synced.db,
+          settings: {
+            ...synced.db.settings,
+            ...nextSettings,
+          },
+        };
+        dbRef.current = finalDb;
+        setDb(finalDb);
+        lastSyncEpochRef.current = Date.now();
+        lastSupabaseSyncKeyRef.current = `${cfg.url}|${cfg.anonKey}`;
+        setLastSyncedAt(formatSyncTime());
+        await broadcastSyncedSnapshot(finalDb, 'supabase');
+      } else {
+        const nextDb = { ...baseDb, settings: nextSettings };
+        dbRef.current = nextDb;
+        setDb(nextDb);
+        if (isServerBackendAvailable()) {
+          void propagateServerMutation('saveSettings', { settings: nextSettings });
+        }
+      }
+      showToast('สลับฐานข้อมูลหลักเป็น Supabase (PostgreSQL) เรียบร้อยแล้ว', 'success');
+      return;
+    }
+
+    const nextSettings: SystemSettings = {
+      ...baseDb.settings,
+      storageProvider: 'sheets',
+    };
+    const nextDb = { ...baseDb, settings: nextSettings };
+    dbRef.current = nextDb;
+    setDb(nextDb);
+    if (isServerBackendAvailable()) {
+      void propagateServerMutation('saveSettings', { settings: nextSettings });
+    }
+    showToast('สลับกลับไปใช้ Google Sheets เป็นฐานข้อมูลหลักแล้ว', 'info');
+  };
+
+  // Pull live source snapshot from Google Sheets (or fall back to loaded DB) for the Migration Wizard
+  const handleFetchSourceDataForMigration = async (): Promise<{
+    db: AppDatabase;
+    sourceLabel: string;
+    fromSheets: boolean;
+    warning?: string;
+  }> => {
+    const currentDb = dbRef.current;
+    const targetGasUrl = (currentDb.settings.gasUrl || '').trim();
+    const targetSheetId = (currentDb.settings.spreadsheetId || '').trim();
+
+    if (targetGasUrl) {
+      try {
+        const res =
+          isAdmin && unlockedAdminPinRef.current
+            ? await syncAdminViaAppsScript(targetGasUrl, unlockedAdminPinRef.current, currentDb)
+            : await syncPublicViaAppsScript(targetGasUrl, currentDb);
+        if (res.accessible && res.mergedDb) {
+          return {
+            db: res.mergedDb,
+            sourceLabel: 'Google Sheets (Apps Script Web App)',
+            fromSheets: true,
+          };
+        }
+      } catch {
+        // continue to fallback
+      }
+    }
+
+    if (targetSheetId) {
+      try {
+        const token = await getPassiveGoogleToken();
+        if (token) {
+          const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, currentDb);
+          return {
+            db: oauthRes.mergedDb,
+            sourceLabel: 'Google Sheets (OAuth)',
+            fromSheets: true,
+          };
+        }
+      } catch {
+        // continue to public read fallback
+      }
+      try {
+        const pubRes = await readPublicGoogleSheet(targetSheetId, currentDb);
+        if (pubRes.accessible && pubRes.mergedDb) {
+          return {
+            db: pubRes.mergedDb,
+            sourceLabel: 'Google Sheets (Public Sheet)',
+            fromSheets: true,
+          };
+        }
+      } catch {
+        // fall through to local snapshot
+      }
+    }
+
+    return {
+      db: currentDb,
+      sourceLabel: 'ข้อมูลปัจจุบันบนหน้าเว็บ (Local Snapshot)',
+      fromSheets: false,
+      warning:
+        targetGasUrl || targetSheetId
+          ? 'ไม่สามารถดึงข้อมูลล่าสุดจาก Google Sheets ได้ จึงใช้ข้อมูลปัจจุบันในระบบแทน'
+          : 'ยังไม่ได้เชื่อม Google Sheets — ระบบจะย้ายข้อมูลที่มีอยู่ในหน้าเว็บปัจจุบันขึ้น Supabase',
+    };
+  };
+
+  // Activate Supabase primary immediately after completing the Migration Wizard
+  const handleActivateSupabaseAfterMigration = async (
+    cfg: SupabaseConfig,
+    migratedDb: AppDatabase
+  ): Promise<void> => {
+    saveLocalSupabaseConfig(cfg);
+    const nextSettings: SystemSettings = {
+      ...migratedDb.settings,
+      storageProvider: 'supabase',
+      supabaseUrl: cfg.url,
+      supabaseAnonKey: cfg.anonKey,
+      supabaseLastSyncedAt: formatSyncTime(),
+    };
+    await saveSupabaseSettings(cfg, nextSettings);
+    const fetched = await fetchAllFromSupabase(cfg, nextSettings);
+    const finalDb: AppDatabase =
+      fetched.ok && fetched.db
+        ? {
+            ...fetched.db,
+            settings: {
+              ...fetched.db.settings,
+              ...nextSettings,
+            },
+          }
+        : { ...migratedDb, settings: nextSettings };
+
+    dbRef.current = finalDb;
+    setDb(finalDb);
+    lastSyncEpochRef.current = Date.now();
+    lastSupabaseSyncKeyRef.current = `${cfg.url}|${cfg.anonKey}`;
+    setLastSyncedAt(formatSyncTime());
+    setSupabaseConnectionStatus({
+      checked: true,
+      ok: true,
+      configured: true,
+      missingTables: [],
+      rowCounts: {
+        staff_master: finalDb.staff.length,
+        daily_workloads: finalDb.workloads.length,
+        leave_records: finalDb.leaves.length,
+        ot_attendance: finalDb.ot.length,
+        system_settings: 1,
+        audit_logs: finalDb.auditLogs.length,
+      },
+    });
+    await broadcastSyncedSnapshot(finalDb, 'supabase');
+    showToast('ย้ายข้อมูลครบถ้วน และเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักแล้ว!', 'success');
   };
 
   // Handler: Save Daily Workload
@@ -2274,9 +2887,10 @@ export default function App() {
 
       const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
       const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+      const isSupabaseMode = isSupabasePrimaryActive(dbRef.current.settings);
 
-      // Pure offline/unlinked mode (no Sheet & no GAS configured)
-      if (!initialGasUrl && !initialSheetId) {
+      // Pure offline/unlinked mode (no Supabase & no Sheet & no GAS configured)
+      if (!isSupabaseMode && !initialGasUrl && !initialSheetId) {
         commitWorkloadLocally([entry], newLeaveEntries, newOtEntries);
         if (warningParts.length > 0) {
           showToast(`${baseSuccessMsg} (${warningParts.join(' • ')})`, 'info');
@@ -2284,6 +2898,104 @@ export default function App() {
           showToast(baseSuccessMsg, 'success');
         }
         return true;
+      }
+
+      if (isSupabaseMode) {
+        return await enqueueSheetOperation(async () => {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+          const wRes = await insertSupabaseWorkloads(sbCfg, [entry], premSubs);
+          if (!wRes.ok) {
+            if (wRes.duplicateConflict) {
+              await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+              showToast(
+                wRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: แผนก ${entry.clinic} วันที่ ${formatThaiShortDate(entry.date)} กะเวลา "${entry.shift}" มีข้อมูลใน Supabase แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกลง Supabase ไม่สำเร็จ: ${wRes.error || 'ตรวจสอบการเชื่อมต่อ'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
+            }
+            return false;
+          }
+
+          const sbWarnings = [...warningParts];
+          const confirmedLeaves: LeaveRecord[] = [];
+          if (newLeaveEntries.length > 0) {
+            const lRes = await insertSupabaseLeaves(sbCfg, newLeaveEntries);
+            if (lRes.ok) {
+              confirmedLeaves.push(...newLeaveEntries);
+            } else if (lRes.duplicateConflict) {
+              for (const lv of newLeaveEntries) {
+                const oneRes = await insertSupabaseLeaves(sbCfg, [lv]);
+                if (oneRes.ok) {
+                  confirmedLeaves.push(lv);
+                } else if (oneRes.duplicateConflict) {
+                  sbWarnings.push(`ข้ามวันลาซ้ำ: ${lv.staffName}`);
+                } else {
+                  sbWarnings.push(`บันทึกวันลาไม่สำเร็จ (${lv.staffName})`);
+                }
+              }
+            } else {
+              sbWarnings.push(`บันทึกวันลาแนบไม่สำเร็จ: ${lRes.error || ''}`.trim());
+            }
+          }
+
+          const confirmedOt: OTAttendance[] = [];
+          if (newOtEntries.length > 0) {
+            const oRes = await insertSupabaseOt(sbCfg, newOtEntries);
+            if (oRes.ok) {
+              confirmedOt.push(...newOtEntries);
+            } else if (oRes.duplicateConflict) {
+              for (const otItem of newOtEntries) {
+                const oneRes = await insertSupabaseOt(sbCfg, [otItem]);
+                if (oneRes.ok) {
+                  confirmedOt.push(otItem);
+                } else if (oneRes.duplicateConflict) {
+                  sbWarnings.push(`ข้ามช่วยงานซ้ำ: ${otItem.staffName}`);
+                } else {
+                  sbWarnings.push(`บันทึกรายการช่วยงานไม่สำเร็จ (${otItem.staffName})`);
+                }
+              }
+            } else {
+              sbWarnings.push(`บันทึกรายการช่วยงานแนบไม่สำเร็จ: ${oRes.error || ''}`.trim());
+            }
+          }
+
+          const localRecalc = commitWorkloadLocally([entry], confirmedLeaves, confirmedOt);
+          if (localRecalc.updatedWorkloads.length > 0) {
+            await syncSupabaseRecalcAndAudit({
+              cfg: sbCfg,
+              updatedWorkloads: localRecalc.updatedWorkloads,
+              premiumSubClinics: premSubs,
+            });
+          }
+
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addWorkloads', {
+              workloads: [entry],
+              leaves: confirmedLeaves,
+              ot: confirmedOt,
+            });
+          }
+
+          if (sbWarnings.length > 0) {
+            showToast(`${baseSuccessMsg} (${sbWarnings.join(' • ')})`, 'info');
+          } else {
+            showToast(`${baseSuccessMsg} (ยืนยันบันทึกลง Supabase แล้ว)`, 'success');
+          }
+          return true;
+        });
       }
 
       // Linked to Google Sheets: WAIT for Google Sheets confirmation before showing success or resetting the form
@@ -2658,8 +3370,9 @@ export default function App() {
 
       const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
       const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+      const isSupabaseMode = isSupabasePrimaryActive(dbRef.current.settings);
 
-      if (!initialGasUrl && !initialSheetId) {
+      if (!isSupabaseMode && !initialGasUrl && !initialSheetId) {
         commitBatchLocally(entries, newLeaveEntries, newOtEntries);
         if (warningParts.length > 0) {
           showToast(`${baseSuccessMsg} (${warningParts.join(' • ')})`, 'info');
@@ -2667,6 +3380,104 @@ export default function App() {
           showToast(baseSuccessMsg, 'success');
         }
         return true;
+      }
+
+      if (isSupabaseMode) {
+        return await enqueueSheetOperation(async () => {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+          const wRes = await insertSupabaseWorkloads(sbCfg, entries, premSubs);
+          if (!wRes.ok) {
+            if (wRes.duplicateConflict) {
+              await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+              showToast(
+                wRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: ข้อมูล ${PREMIUM_CLINIC_GROUP} วันที่ ${formatThaiShortDate(primaryEntry.date)} กะเวลา "${primaryEntry.shift}" มีใน Supabase แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกลง Supabase ไม่สำเร็จ: ${wRes.error || 'ตรวจสอบการเชื่อมต่อ'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
+            }
+            return false;
+          }
+
+          const sbWarnings = [...warningParts];
+          const confirmedLeaves: LeaveRecord[] = [];
+          if (newLeaveEntries.length > 0) {
+            const lRes = await insertSupabaseLeaves(sbCfg, newLeaveEntries);
+            if (lRes.ok) {
+              confirmedLeaves.push(...newLeaveEntries);
+            } else if (lRes.duplicateConflict) {
+              for (const lv of newLeaveEntries) {
+                const oneRes = await insertSupabaseLeaves(sbCfg, [lv]);
+                if (oneRes.ok) {
+                  confirmedLeaves.push(lv);
+                } else if (oneRes.duplicateConflict) {
+                  sbWarnings.push(`ข้ามวันลาซ้ำ: ${lv.staffName}`);
+                } else {
+                  sbWarnings.push(`บันทึกวันลาไม่สำเร็จ (${lv.staffName})`);
+                }
+              }
+            } else {
+              sbWarnings.push(`บันทึกวันลาแนบไม่สำเร็จ: ${lRes.error || ''}`.trim());
+            }
+          }
+
+          const confirmedOt: OTAttendance[] = [];
+          if (newOtEntries.length > 0) {
+            const oRes = await insertSupabaseOt(sbCfg, newOtEntries);
+            if (oRes.ok) {
+              confirmedOt.push(...newOtEntries);
+            } else if (oRes.duplicateConflict) {
+              for (const otItem of newOtEntries) {
+                const oneRes = await insertSupabaseOt(sbCfg, [otItem]);
+                if (oneRes.ok) {
+                  confirmedOt.push(otItem);
+                } else if (oneRes.duplicateConflict) {
+                  sbWarnings.push(`ข้ามช่วยงานซ้ำ: ${otItem.staffName}`);
+                } else {
+                  sbWarnings.push(`บันทึกรายการช่วยงานไม่สำเร็จ (${otItem.staffName})`);
+                }
+              }
+            } else {
+              sbWarnings.push(`บันทึกรายการช่วยงานแนบไม่สำเร็จ: ${oRes.error || ''}`.trim());
+            }
+          }
+
+          const localRecalc = commitBatchLocally(entries, confirmedLeaves, confirmedOt);
+          if (localRecalc.updatedWorkloads.length > 0) {
+            await syncSupabaseRecalcAndAudit({
+              cfg: sbCfg,
+              updatedWorkloads: localRecalc.updatedWorkloads,
+              premiumSubClinics: premSubs,
+            });
+          }
+
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addWorkloads', {
+              workloads: entries,
+              leaves: confirmedLeaves,
+              ot: confirmedOt,
+            });
+          }
+
+          if (sbWarnings.length > 0) {
+            showToast(`${baseSuccessMsg} (${sbWarnings.join(' • ')})`, 'info');
+          } else {
+            showToast(`${baseSuccessMsg} (ยืนยันบันทึกลง Supabase แล้ว)`, 'success');
+          }
+          return true;
+        });
       }
 
       return await enqueueSheetOperation(async () => {
@@ -3263,7 +4074,7 @@ export default function App() {
   };
 
   // Handler: Update Daily Workload (Admin, mandatory reason + timestamp)
-  const handleUpdateWorkload = (updated: DailyWorkload, reason: string) => {
+  const handleUpdateWorkload = async (updated: DailyWorkload, reason: string) => {
     if (!isAdmin) {
       showToast('การแก้ไขข้อมูลสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
@@ -3303,31 +4114,8 @@ export default function App() {
       reason: cleanReason,
       editedBy,
     };
-    enqueuePendingOutboxAuditLogs([auditEntry]);
 
     const nextWorkloads = baseDb.workloads.map(w => w.id === stamped.id ? stamped : w);
-    const prevWasInOutbox = prevItem
-      ? getPendingOutboxWorkloads().some(
-          (w) => w.id === prevItem.id || getWorkloadKey(w) === getWorkloadKey(prevItem)
-        )
-      : false;
-    if (prevItem) {
-      removeWorkloadRecentlySaved(prevItem);
-      if (prevWasInOutbox) {
-        markWorkloadOutboxSynced([prevItem]);
-      }
-      const oldKey = getWorkloadKey(prevItem);
-      const newKey = getWorkloadKey(stamped);
-      if (oldKey !== newKey && !nextWorkloads.some(w => getWorkloadKey(w) === oldKey)) {
-        recordDeletedWorkloadTombstone(prevItem);
-      }
-    }
-    clearWorkloadTombstone(stamped);
-    markWorkloadsRecentlySaved([stamped]);
-
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markWorkloadsDirty();
     const affectedDates = Array.from(
       new Set(
         [prevItem?.date, stamped.date]
@@ -3345,8 +4133,84 @@ export default function App() {
     );
     const recalculatedStamped =
       recalc.db.workloads.find((w) => w.id === stamped.id) || stamped;
-    dbRef.current = recalc.db;
-    setDb(recalc.db);
+
+    const finalizeLocalUpdate = () => {
+      const prevWasInOutbox = prevItem
+        ? getPendingOutboxWorkloads().some(
+            (w) => w.id === prevItem.id || getWorkloadKey(w) === getWorkloadKey(prevItem)
+          )
+        : false;
+      if (prevItem) {
+        removeWorkloadRecentlySaved(prevItem);
+        if (prevWasInOutbox) {
+          markWorkloadOutboxSynced([prevItem]);
+        }
+        const oldKey = getWorkloadKey(prevItem);
+        const newKey = getWorkloadKey(stamped);
+        if (oldKey !== newKey && !nextWorkloads.some(w => getWorkloadKey(w) === oldKey)) {
+          recordDeletedWorkloadTombstone(prevItem);
+        }
+      }
+      clearWorkloadTombstone(stamped);
+      markWorkloadsRecentlySaved([stamped]);
+      mutationSeqRef.current += 1;
+      const opSeq = mutationSeqRef.current;
+      dbRef.current = recalc.db;
+      setDb(recalc.db);
+      return opSeq;
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const toUpsert = recalc.updatedWorkloads.some((w) => w.id === recalculatedStamped.id)
+            ? recalc.updatedWorkloads
+            : [recalculatedStamped, ...recalc.updatedWorkloads];
+
+          const upRes = await upsertSupabaseWorkloadsById(sbCfg, toUpsert, premSubs);
+          if (!upRes.ok) {
+            if (upRes.duplicateConflict) {
+              await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+            }
+            showToast(
+              `แก้ไขข้อมูลใน Supabase ไม่สำเร็จ: ${upRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+
+          await appendSupabaseAuditLogs(sbCfg, [auditEntry]);
+          finalizeLocalUpdate();
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('updateWorkload', {
+              target: prevItem,
+              updated: recalculatedStamped,
+              auditEntry,
+            });
+          }
+          showToast(
+            `อัปเดตข้อมูลภาระงานห้องตรวจ ${updated.clinic} ใน Supabase พร้อมบันทึกเหตุผลแล้ว`,
+            'success'
+          );
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    enqueuePendingOutboxAuditLogs([auditEntry]);
+    const opSeq = finalizeLocalUpdate();
+    const dirtyVer = markWorkloadsDirty();
     void propagateServerMutation('updateWorkload', {
       target: prevItem,
       updated: recalculatedStamped,
@@ -3503,8 +4367,9 @@ export default function App() {
 
     const initialGasUrl = (baseDb.settings.gasUrl || '').trim();
     const initialSheetId = (baseDb.settings.spreadsheetId || '').trim();
+    const isSupabaseMode = isSupabasePrimaryActive(baseDb.settings);
 
-    if (!initialGasUrl && !initialSheetId) {
+    if (!isSupabaseMode && !initialGasUrl && !initialSheetId) {
       enqueuePendingOutboxAuditLogs([auditEntry]);
       applyCommittedAdjustment();
       if (isServerBackendAvailable()) {
@@ -3516,6 +4381,41 @@ export default function App() {
       }
       showToast(`ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) เรียบร้อยแล้ว`, 'success');
       return true;
+    }
+
+    if (isSupabaseMode) {
+      return await enqueueSheetOperation(async () => {
+        const latestDb = dbRef.current;
+        const sbCfg = resolveSupabaseConfig(latestDb.settings);
+        const premSubs =
+          latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+            ? latestDb.settings.premiumSubClinics
+            : [...DEFAULT_PREMIUM_SUB_CLINICS];
+        const upRes = await upsertSupabaseWorkloadsById(sbCfg, [stamped], premSubs);
+        if (!upRes.ok) {
+          showToast(
+            `ปรับยอดผู้ป่วยใน Supabase ไม่สำเร็จ: ${upRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+            'error'
+          );
+          return false;
+        }
+        await appendSupabaseAuditLogs(sbCfg, [auditEntry]);
+        applyCommittedAdjustment();
+        lastSyncEpochRef.current = Date.now();
+        setLastSyncedAt(formatSyncTime());
+        if (isServerBackendAvailable()) {
+          void propagateServerMutation('adjustWorkloadPatients', {
+            target: prevItem,
+            updated: stamped,
+            auditEntry,
+          });
+        }
+        showToast(
+          `ปรับยอดผู้ป่วย ${stamped.clinic} เป็น ${nextTotal} คน (${deltaLabel}) ใน Supabase แล้ว`,
+          'success'
+        );
+        return true;
+      });
     }
 
     return await enqueueSheetOperation(async () => {
@@ -3659,7 +4559,7 @@ export default function App() {
   };
 
   // Handler: Delete Daily Workload (Admin, mandatory reason + timestamp)
-  const handleDeleteWorkload = (id: string, reason: string) => {
+  const handleDeleteWorkload = async (id: string, reason: string) => {
     if (!isAdmin) {
       showToast('การลบข้อมูลสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
@@ -3682,28 +4582,64 @@ export default function App() {
       reason: cleanReason,
       editedBy,
     };
-    enqueuePendingOutboxAuditLogs([auditEntry]);
 
     const nextWorkloads = baseDb.workloads.filter(w => w.id !== id);
-    if (target) {
-      removeWorkloadRecentlySaved(target);
-      markWorkloadOutboxSynced([target]);
-      const targetKey = getWorkloadKey(target);
-      if (!nextWorkloads.some(w => getWorkloadKey(w) === targetKey)) {
-        recordDeletedWorkloadTombstone(target);
+    const finalizeLocalDelete = () => {
+      if (target) {
+        removeWorkloadRecentlySaved(target);
+        markWorkloadOutboxSynced([target]);
+        const targetKey = getWorkloadKey(target);
+        if (!nextWorkloads.some(w => getWorkloadKey(w) === targetKey)) {
+          recordDeletedWorkloadTombstone(target);
+        }
       }
+      mutationSeqRef.current += 1;
+      const opSeq = mutationSeqRef.current;
+      const nextDb = {
+        ...baseDb,
+        workloads: nextWorkloads,
+        auditLogs: [auditEntry, ...(baseDb.auditLogs || [])],
+      };
+      dbRef.current = nextDb;
+      setDb(nextDb);
+      return opSeq;
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+          const delRes = await deleteSupabaseWorkload(sbCfg, id);
+          if (!delRes.ok) {
+            showToast(
+              `ลบข้อมูลใน Supabase ไม่สำเร็จ: ${delRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          await appendSupabaseAuditLogs(sbCfg, [auditEntry]);
+          finalizeLocalDelete();
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('deleteWorkload', {
+              id,
+              target,
+              auditEntry,
+            });
+          }
+          showToast('ลบรายการภาระงานใน Supabase พร้อมบันทึกเหตุผลเรียบร้อยแล้ว', 'info');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
     }
 
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
+    enqueuePendingOutboxAuditLogs([auditEntry]);
+    const opSeq = finalizeLocalDelete();
     const dirtyVer = markWorkloadsDirty();
-    const nextDb = {
-      ...baseDb,
-      workloads: nextWorkloads,
-      auditLogs: [auditEntry, ...(baseDb.auditLogs || [])],
-    };
-    dbRef.current = nextDb;
-    setDb(nextDb);
     void propagateServerMutation('deleteWorkload', {
       id,
       target,
@@ -3775,14 +4711,61 @@ export default function App() {
 
       const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
       const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+      const isSupabaseMode = isSupabasePrimaryActive(dbRef.current.settings);
 
-      if (!initialGasUrl && !initialSheetId) {
+      if (!isSupabaseMode && !initialGasUrl && !initialSheetId) {
         commitLeaveLocally(normalizedLeave);
         if (isServerBackendAvailable()) {
           void propagateServerMutation('addLeave', { leave: normalizedLeave });
         }
         showToast(`บันทึกวันลา ${normalizedLeave.staffName} สำเร็จ!`, 'success');
         return true;
+      }
+
+      if (isSupabaseMode) {
+        return await enqueueSheetOperation(async () => {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+          const lRes = await insertSupabaseLeaves(sbCfg, [normalizedLeave]);
+          if (!lRes.ok) {
+            if (lRes.duplicateConflict) {
+              await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+              showToast(
+                lRes.error ||
+                  `ไม่สามารถบันทึกซ้ำได้: ${cleanName} มีประวัติการลาในวันที่ซ้ำซ้อนอยู่ใน Supabase แล้ว`,
+                'error'
+              );
+            } else {
+              showToast(
+                `บันทึกวันลาลง Supabase ไม่สำเร็จ: ${lRes.error || 'ตรวจสอบการเชื่อมต่อ'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+                'error'
+              );
+            }
+            return false;
+          }
+
+          const localRecalc = commitLeaveLocally(normalizedLeave);
+          if (localRecalc.updatedWorkloads.length > 0) {
+            await syncSupabaseRecalcAndAudit({
+              cfg: sbCfg,
+              updatedWorkloads: localRecalc.updatedWorkloads,
+              premiumSubClinics: premSubs,
+            });
+          }
+
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('addLeave', { leave: normalizedLeave });
+          }
+          showToast(`บันทึกวันลา ${normalizedLeave.staffName} ลง Supabase สำเร็จ!`, 'success');
+          return true;
+        });
       }
 
       return await enqueueSheetOperation(async () => {
@@ -3897,7 +4880,7 @@ export default function App() {
   };
 
   // Handler: Update Leave (Admin, mandatory reason + timestamp)
-  const handleUpdateLeave = (updated: LeaveRecord, reason: string) => {
+  const handleUpdateLeave = async (updated: LeaveRecord, reason: string) => {
     if (!isAdmin) {
       showToast('การแก้ไขวันลาสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
@@ -3955,31 +4938,7 @@ export default function App() {
       editedBy,
     };
 
-    enqueuePendingOutboxAuditLogs([auditEntry]);
-
     const nextLeaves = baseDb.leaves.map(l => l.id === stamped.id ? stamped : l);
-    const prevWasInOutbox = prevItem
-      ? getPendingOutboxLeaves().some(
-          (l) => l.id === prevItem.id || getLeaveKey(l) === getLeaveKey(prevItem)
-        )
-      : false;
-    if (prevItem) {
-      removeLeaveRecentlySaved(prevItem);
-      if (prevWasInOutbox) {
-        markLeaveOutboxSynced([prevItem]);
-      }
-      const oldKey = getLeaveKey(prevItem);
-      const newKey = getLeaveKey(stamped);
-      if (oldKey !== newKey && !nextLeaves.some(l => getLeaveKey(l) === oldKey)) {
-        recordDeletedLeaveTombstone(prevItem);
-      }
-    }
-    clearLeaveTombstone(stamped);
-    markLeavesRecentlySaved([stamped]);
-
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markLeavesDirty();
     const candidateDb: AppDatabase = {
       ...baseDb,
       leaves: deduplicateLeaves(nextLeaves),
@@ -3990,8 +4949,81 @@ export default function App() {
       stamped,
     ]);
     const recalc = applyLocalRecalculationToDb(candidateDb, affectedDates);
-    dbRef.current = recalc.db;
-    setDb(recalc.db);
+
+    const finalizeLocalUpdate = () => {
+      const prevWasInOutbox = prevItem
+        ? getPendingOutboxLeaves().some(
+            (l) => l.id === prevItem.id || getLeaveKey(l) === getLeaveKey(prevItem)
+          )
+        : false;
+      if (prevItem) {
+        removeLeaveRecentlySaved(prevItem);
+        if (prevWasInOutbox) {
+          markLeaveOutboxSynced([prevItem]);
+        }
+        const oldKey = getLeaveKey(prevItem);
+        const newKey = getLeaveKey(stamped);
+        if (oldKey !== newKey && !nextLeaves.some(l => getLeaveKey(l) === oldKey)) {
+          recordDeletedLeaveTombstone(prevItem);
+        }
+      }
+      clearLeaveTombstone(stamped);
+      markLeavesRecentlySaved([stamped]);
+      mutationSeqRef.current += 1;
+      const opSeq = mutationSeqRef.current;
+      dbRef.current = recalc.db;
+      setDb(recalc.db);
+      return opSeq;
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const upRes = await upsertSupabaseLeaveById(sbCfg, stamped);
+          if (!upRes.ok) {
+            if (upRes.duplicateConflict) {
+              await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+            }
+            showToast(
+              `แก้ไขวันลาใน Supabase ไม่สำเร็จ: ${upRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            auditEntries: [auditEntry],
+            premiumSubClinics: premSubs,
+          });
+          finalizeLocalUpdate();
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('updateLeave', {
+              target: prevItem,
+              updated: stamped,
+              auditEntry,
+            });
+          }
+          showToast(`อัปเดตประวัติการลา ${stamped.staffName} ใน Supabase พร้อมบันทึกเหตุผลแล้ว`, 'success');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    enqueuePendingOutboxAuditLogs([auditEntry]);
+    const opSeq = finalizeLocalUpdate();
+    const dirtyVer = markLeavesDirty();
     void propagateServerMutation('updateLeave', {
       target: prevItem,
       updated: stamped,
@@ -4016,7 +5048,7 @@ export default function App() {
   };
 
   // Handler: Delete Leave (Admin, mandatory reason + timestamp)
-  const handleDeleteLeave = (id: string, reason: string) => {
+  const handleDeleteLeave = async (id: string, reason: string) => {
     if (!isAdmin) {
       showToast('การลบวันลาสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
@@ -4039,21 +5071,8 @@ export default function App() {
       reason: cleanReason,
       editedBy,
     };
-    enqueuePendingOutboxAuditLogs([auditEntry]);
 
     const nextLeaves = baseDb.leaves.filter(l => l.id !== id);
-    if (target) {
-      removeLeaveRecentlySaved(target);
-      markLeaveOutboxSynced([target]);
-      const targetKey = getLeaveKey(target);
-      if (!nextLeaves.some(l => getLeaveKey(l) === targetKey)) {
-        recordDeletedLeaveTombstone(target);
-      }
-    }
-
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markLeavesDirty();
     const candidateDb: AppDatabase = {
       ...baseDb,
       leaves: nextLeaves,
@@ -4063,8 +5082,68 @@ export default function App() {
       ? collectAffectedDatesForLeaveRanges(candidateDb.workloads, [target])
       : [];
     const recalc = applyLocalRecalculationToDb(candidateDb, affectedDates);
-    dbRef.current = recalc.db;
-    setDb(recalc.db);
+
+    const finalizeLocalDelete = () => {
+      if (target) {
+        removeLeaveRecentlySaved(target);
+        markLeaveOutboxSynced([target]);
+        const targetKey = getLeaveKey(target);
+        if (!nextLeaves.some(l => getLeaveKey(l) === targetKey)) {
+          recordDeletedLeaveTombstone(target);
+        }
+      }
+      mutationSeqRef.current += 1;
+      const opSeq = mutationSeqRef.current;
+      dbRef.current = recalc.db;
+      setDb(recalc.db);
+      return opSeq;
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const delRes = await deleteSupabaseLeave(sbCfg, id);
+          if (!delRes.ok) {
+            showToast(
+              `ลบวันลาใน Supabase ไม่สำเร็จ: ${delRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            auditEntries: [auditEntry],
+            premiumSubClinics: premSubs,
+          });
+          finalizeLocalDelete();
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('deleteLeave', {
+              id,
+              target,
+              auditEntry,
+            });
+          }
+          showToast('ลบประวัติการลาใน Supabase พร้อมบันทึกเหตุผลเรียบร้อยแล้ว', 'info');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    enqueuePendingOutboxAuditLogs([auditEntry]);
+    const opSeq = finalizeLocalDelete();
+    const dirtyVer = markLeavesDirty();
     void propagateServerMutation('deleteLeave', {
       id,
       target,
@@ -4128,8 +5207,9 @@ export default function App() {
 
     const initialGasUrl = (dbRef.current.settings.gasUrl || '').trim();
     const initialSheetId = (dbRef.current.settings.spreadsheetId || '').trim();
+    const isSupabaseMode = isSupabasePrimaryActive(dbRef.current.settings);
 
-    if (!initialGasUrl && !initialSheetId) {
+    if (!isSupabaseMode && !initialGasUrl && !initialSheetId) {
       commitOtLocally(validRecords);
       if (isServerBackendAvailable()) {
         void propagateServerMutation('addOt', { records: validRecords });
@@ -4143,6 +5223,84 @@ export default function App() {
         showToast(`บันทึกเวรนอกเวลาจำนวน ${validRecords.length} คน เรียบร้อยแล้ว!`, 'success');
       }
       return true;
+    }
+
+    if (isSupabaseMode) {
+      return await enqueueSheetOperation(async () => {
+        const latestDb = dbRef.current;
+        const sbCfg = resolveSupabaseConfig(latestDb.settings);
+        const premSubs =
+          latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+            ? latestDb.settings.premiumSubClinics
+            : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+        const savedRecords: OTAttendance[] = [];
+        const dupRemoteNames: string[] = [];
+        let lastErr = '';
+
+        const batchRes = await insertSupabaseOt(sbCfg, validRecords);
+        if (batchRes.ok) {
+          savedRecords.push(...validRecords);
+        } else if (batchRes.duplicateConflict) {
+          for (const rec of validRecords) {
+            const oneRes = await insertSupabaseOt(sbCfg, [rec]);
+            if (oneRes.ok) {
+              savedRecords.push(rec);
+            } else if (oneRes.duplicateConflict) {
+              dupRemoteNames.push(rec.staffName);
+            } else if (oneRes.error) {
+              lastErr = oneRes.error;
+            }
+          }
+        } else {
+          lastErr = batchRes.error || 'ตรวจสอบการเชื่อมต่อ';
+        }
+
+        if (savedRecords.length === 0) {
+          if (dupRemoteNames.length > 0 || batchRes.duplicateConflict) {
+            await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+            showToast(
+              `ไม่สามารถบันทึก OT ซ้ำในวันและกะเวลาเดียวกันได้ (${(dupRemoteNames.length > 0 ? dupRemoteNames : validRecords.map((r) => r.staffName)).join(', ')})`,
+              'error'
+            );
+          } else {
+            showToast(
+              `บันทึกเวร OT ลง Supabase ไม่สำเร็จ: ${lastErr || 'ตรวจสอบการเชื่อมต่อ'} (ข้อมูลยังอยู่ในแบบฟอร์ม กรุณากดบันทึกใหม่)`,
+              'error'
+            );
+          }
+          return false;
+        }
+
+        const localRecalc = commitOtLocally(savedRecords);
+        if (localRecalc.updatedWorkloads.length > 0) {
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: localRecalc.updatedWorkloads,
+            premiumSubClinics: premSubs,
+          });
+        }
+
+        lastSyncEpochRef.current = Date.now();
+        setLastSyncedAt(formatSyncTime());
+        if (isServerBackendAvailable()) {
+          void propagateServerMutation('addOt', { records: savedRecords });
+        }
+
+        const allSkipped = [...duplicateNames, ...dupRemoteNames];
+        if (allSkipped.length > 0) {
+          showToast(
+            `บันทึกเวรนอกเวลาจำนวน ${savedRecords.length} คน ลง Supabase สำเร็จ (ข้ามรายชื่อซ้ำ: ${allSkipped.join(', ')})`,
+            'info'
+          );
+        } else {
+          showToast(
+            `บันทึกเวรนอกเวลาจำนวน ${savedRecords.length} คน ลง Supabase เรียบร้อยแล้ว!`,
+            'success'
+          );
+        }
+        return true;
+      });
     }
 
     return await enqueueSheetOperation(async () => {
@@ -4306,7 +5464,7 @@ export default function App() {
   };
 
   // Handler: Update OT (Admin, mandatory reason + timestamp)
-  const handleUpdateOT = (updated: OTAttendance, reason: string) => {
+  const handleUpdateOT = async (updated: OTAttendance, reason: string) => {
     if (!isAdmin) {
       showToast('การแก้ไขเวร OT สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
@@ -4338,34 +5496,12 @@ export default function App() {
       reason: cleanReason,
       editedBy,
     };
-    enqueuePendingOutboxAuditLogs([auditEntry]);
 
     const nextOt = baseDb.ot.map(o => o.id === stamped.id ? stamped : o);
-    const prevWasInOutbox = prevItem
-      ? getPendingOutboxOt().some(
-          (o) => o.id === prevItem.id || getOtKey(o) === getOtKey(prevItem)
-        )
-      : false;
-    if (prevItem) {
-      removeOtRecentlySaved(prevItem);
-      if (prevWasInOutbox) {
-        markOtOutboxSynced([prevItem]);
-      }
-      const oldKey = getOtKey(prevItem);
-      const newKey = getOtKey(stamped);
-      if (oldKey !== newKey && !nextOt.some(o => getOtKey(o) === oldKey)) {
-        recordDeletedOtTombstone(prevItem);
-      }
-    }
-    clearOtTombstone(stamped);
-    markOtRecentlySaved([stamped]);
-
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markOtDirty();
     const stampedEmpCode = (stamped.employeeCode || '').trim();
     let nextStaffList = baseDb.staff;
-    let promotedStaffDirtyVer: number | null = null;
+    let promotedStaff: StaffMember | undefined;
+    let promotedPrevTarget: StaffMember | undefined;
     if (!stamped.isExternal && isValidEmployeeCodeValue(stampedEmpCode)) {
       const targetName = stamped.staffName.trim();
       const matchedIdx = baseDb.staff.findIndex((s) => s.name.trim() === targetName);
@@ -4378,12 +5514,9 @@ export default function App() {
             (s.staffId === stampedEmpCode || getStaffEmployeeCode(s) === stampedEmpCode)
         );
         if (!existingCode && isLegacyGeneratedStaffId(matched.staffId) && !codeTakenByOther) {
-          promotedStaffDirtyVer = markStaffMasterDirty();
-          nextStaffList = baseDb.staff.map((s, i) =>
-            i === matchedIdx
-              ? { ...s, staffId: stampedEmpCode, employeeCode: stampedEmpCode }
-              : s
-          );
+          promotedPrevTarget = matched;
+          promotedStaff = { ...matched, staffId: stampedEmpCode, employeeCode: stampedEmpCode };
+          nextStaffList = baseDb.staff.map((s, i) => (i === matchedIdx ? promotedStaff! : s));
         }
       }
     }
@@ -4405,8 +5538,89 @@ export default function App() {
       )
     );
     const recalc = applyLocalRecalculationToDb(candidateDb, affectedDates);
-    dbRef.current = recalc.db;
-    setDb(recalc.db);
+
+    const finalizeLocalUpdate = () => {
+      const prevWasInOutbox = prevItem
+        ? getPendingOutboxOt().some(
+            (o) => o.id === prevItem.id || getOtKey(o) === getOtKey(prevItem)
+          )
+        : false;
+      if (prevItem) {
+        removeOtRecentlySaved(prevItem);
+        if (prevWasInOutbox) {
+          markOtOutboxSynced([prevItem]);
+        }
+        const oldKey = getOtKey(prevItem);
+        const newKey = getOtKey(stamped);
+        if (oldKey !== newKey && !nextOt.some(o => getOtKey(o) === oldKey)) {
+          recordDeletedOtTombstone(prevItem);
+        }
+      }
+      clearOtTombstone(stamped);
+      markOtRecentlySaved([stamped]);
+      mutationSeqRef.current += 1;
+      const opSeq = mutationSeqRef.current;
+      dbRef.current = recalc.db;
+      setDb(recalc.db);
+      return opSeq;
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const upRes = await upsertSupabaseOtById(sbCfg, stamped);
+          if (!upRes.ok) {
+            if (upRes.duplicateConflict) {
+              await syncFromSupabaseNow({ silent: true, ignoreSeqGuard: true });
+            }
+            showToast(
+              `แก้ไขเวร OT ใน Supabase ไม่สำเร็จ: ${upRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          if (promotedStaff && promotedPrevTarget) {
+            if (promotedPrevTarget.staffId !== promotedStaff.staffId) {
+              await deleteSupabaseStaff(sbCfg, promotedPrevTarget.staffId);
+            }
+            await upsertSupabaseStaff(sbCfg, [promotedStaff]);
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            auditEntries: [auditEntry],
+            premiumSubClinics: premSubs,
+          });
+          finalizeLocalUpdate();
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('updateOt', {
+              target: prevItem,
+              updated: stamped,
+              ...(promotedStaff ? { staffList: nextStaffList } : {}),
+              auditEntry,
+            });
+          }
+          showToast(`อัปเดตเวรนอกเวลา ${stamped.staffName} ใน Supabase พร้อมบันทึกเหตุผลแล้ว`, 'success');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    enqueuePendingOutboxAuditLogs([auditEntry]);
+    const opSeq = finalizeLocalUpdate();
+    const dirtyVer = markOtDirty();
+    const promotedStaffDirtyVer = promotedStaff ? markStaffMasterDirty() : null;
     void propagateServerMutation('updateOt', {
       target: prevItem,
       updated: stamped,
@@ -4414,14 +5628,6 @@ export default function App() {
       auditEntry,
     });
     showToast(`อัปเดตเวรนอกเวลา ${stamped.staffName} พร้อมบันทึกเหตุผลแล้ว`, 'success');
-    const promotedTarget =
-      promotedStaffDirtyVer !== null
-        ? baseDb.staff.find((s) => s.name.trim() === stamped.staffName.trim())
-        : undefined;
-    const promotedUpdated =
-      promotedStaffDirtyVer !== null && promotedTarget
-        ? { ...promotedTarget, staffId: stampedEmpCode, employeeCode: stampedEmpCode }
-        : undefined;
 
     enqueueAdminSync(
       'ot',
@@ -4438,13 +5644,13 @@ export default function App() {
         : undefined,
       { affectedDates, updatedWorkloads: recalc.updatedWorkloads }
     );
-    if (promotedStaffDirtyVer !== null && promotedTarget && promotedUpdated) {
+    if (promotedStaffDirtyVer !== null && promotedPrevTarget && promotedStaff) {
       enqueueAdminSync('staff', promotedStaffDirtyVer, undefined, {
         staff: {
           action: 'updateStaff',
-          target: promotedTarget,
-          updated: promotedUpdated,
-          previousStaffId: promotedTarget.staffId,
+          target: promotedPrevTarget,
+          updated: promotedStaff,
+          previousStaffId: promotedPrevTarget.staffId,
           insertIfMissing: true,
           opSeq,
         },
@@ -4453,7 +5659,7 @@ export default function App() {
   };
 
   // Handler: Delete OT (Admin, mandatory reason + timestamp)
-  const handleDeleteOT = (id: string, reason: string) => {
+  const handleDeleteOT = async (id: string, reason: string) => {
     if (!isAdmin) {
       showToast('การลบเวร OT สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
@@ -4476,21 +5682,8 @@ export default function App() {
       reason: cleanReason,
       editedBy,
     };
-    enqueuePendingOutboxAuditLogs([auditEntry]);
 
     const nextOt = baseDb.ot.filter(o => o.id !== id);
-    if (target) {
-      removeOtRecentlySaved(target);
-      markOtOutboxSynced([target]);
-      const targetKey = getOtKey(target);
-      if (!nextOt.some(o => getOtKey(o) === targetKey)) {
-        recordDeletedOtTombstone(target);
-      }
-    }
-
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markOtDirty();
     const candidateDb: AppDatabase = {
       ...baseDb,
       ot: nextOt,
@@ -4501,8 +5694,68 @@ export default function App() {
         ? [normalizeWorkloadDateStr(target.date)].filter(Boolean)
         : [];
     const recalc = applyLocalRecalculationToDb(candidateDb, affectedDates);
-    dbRef.current = recalc.db;
-    setDb(recalc.db);
+
+    const finalizeLocalDelete = () => {
+      if (target) {
+        removeOtRecentlySaved(target);
+        markOtOutboxSynced([target]);
+        const targetKey = getOtKey(target);
+        if (!nextOt.some(o => getOtKey(o) === targetKey)) {
+          recordDeletedOtTombstone(target);
+        }
+      }
+      mutationSeqRef.current += 1;
+      const opSeq = mutationSeqRef.current;
+      dbRef.current = recalc.db;
+      setDb(recalc.db);
+      return opSeq;
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const latestDb = dbRef.current;
+          const sbCfg = resolveSupabaseConfig(latestDb.settings);
+          const premSubs =
+            latestDb.settings.premiumSubClinics && latestDb.settings.premiumSubClinics.length > 0
+              ? latestDb.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const delRes = await deleteSupabaseOt(sbCfg, id);
+          if (!delRes.ok) {
+            showToast(
+              `ลบเวร OT ใน Supabase ไม่สำเร็จ: ${delRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            auditEntries: [auditEntry],
+            premiumSubClinics: premSubs,
+          });
+          finalizeLocalDelete();
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('deleteOt', {
+              id,
+              target,
+              auditEntry,
+            });
+          }
+          showToast('ลบรายการเวรนอกเวลาใน Supabase พร้อมบันทึกเหตุผลแล้ว', 'info');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    enqueuePendingOutboxAuditLogs([auditEntry]);
+    const opSeq = finalizeLocalDelete();
+    const dirtyVer = markOtDirty();
     void propagateServerMutation('deleteOt', {
       id,
       target,
@@ -4532,7 +5785,7 @@ export default function App() {
       employeeCode: resolvedCode || undefined,
     };
     const nextStaff = [...baseDb.staff, normalizedStaff];
-    let otChanged = false;
+    const changedOtItems: OTAttendance[] = [];
     const nextOt = resolvedCode
       ? baseDb.ot.map((o) => {
           if (
@@ -4540,22 +5793,69 @@ export default function App() {
             o.staffName.trim() === normalizedStaff.name.trim() &&
             (o.employeeCode || '').trim() !== resolvedCode
           ) {
-            otChanged = true;
-            return { ...o, employeeCode: resolvedCode };
+            const nextItem = { ...o, employeeCode: resolvedCode };
+            changedOtItems.push(nextItem);
+            return nextItem;
           }
           return o;
         })
       : baseDb.ot;
+    const otChanged = changedOtItems.length > 0;
 
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markStaffMasterDirty();
-    const otDirtyVer = otChanged ? markOtDirty() : null;
     const recalc = applyLocalRecalculationToDb({
       ...baseDb,
       staff: nextStaff,
       ot: nextOt,
     });
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+          const premSubs =
+            dbRef.current.settings.premiumSubClinics && dbRef.current.settings.premiumSubClinics.length > 0
+              ? dbRef.current.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const stRes = await upsertSupabaseStaff(sbCfg, [normalizedStaff]);
+          if (!stRes.ok) {
+            showToast(
+              `เพิ่มเจ้าหน้าที่ลง Supabase ไม่สำเร็จ: ${stRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          for (const otItem of changedOtItems) {
+            await upsertSupabaseOtById(sbCfg, otItem);
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            premiumSubClinics: premSubs,
+          });
+          mutationSeqRef.current += 1;
+          dbRef.current = recalc.db;
+          setDb(recalc.db);
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('syncStaff', {
+              staff: nextStaff,
+              ...(otChanged ? { ot: nextOt } : {}),
+            });
+          }
+          showToast(`เพิ่มเจ้าหน้าที่ ${normalizedStaff.name} เข้าสู่ Supabase แล้ว`, 'success');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    mutationSeqRef.current += 1;
+    const opSeq = mutationSeqRef.current;
+    const dirtyVer = markStaffMasterDirty();
+    const otDirtyVer = otChanged ? markOtDirty() : null;
     dbRef.current = recalc.db;
     setDb(recalc.db);
     void propagateServerMutation('syncStaff', {
@@ -4589,13 +5889,52 @@ export default function App() {
     const baseDb = dbRef.current;
     const target = baseDb.staff.find(s => s.staffId === staffId);
     const nextStaff = baseDb.staff.filter(s => s.staffId !== staffId);
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markStaffMasterDirty();
     const recalc = applyLocalRecalculationToDb({
       ...baseDb,
       staff: nextStaff,
     });
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+          const premSubs =
+            dbRef.current.settings.premiumSubClinics && dbRef.current.settings.premiumSubClinics.length > 0
+              ? dbRef.current.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const delRes = await deleteSupabaseStaff(sbCfg, staffId);
+          if (!delRes.ok) {
+            showToast(
+              `ลบบุคลากรใน Supabase ไม่สำเร็จ: ${delRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            premiumSubClinics: premSubs,
+          });
+          mutationSeqRef.current += 1;
+          dbRef.current = recalc.db;
+          setDb(recalc.db);
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('syncStaff', { staff: nextStaff });
+          }
+          showToast(`ลบบุคลากร ${target?.name || ''} ออกจาก Supabase แล้ว`, 'info');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    mutationSeqRef.current += 1;
+    const opSeq = mutationSeqRef.current;
+    const dirtyVer = markStaffMasterDirty();
     dbRef.current = recalc.db;
     setDb(recalc.db);
     void propagateServerMutation('syncStaff', { staff: nextStaff });
@@ -4644,7 +5983,7 @@ export default function App() {
 
     const prevNameTrimmed = prevStaff.name.trim();
     const nextNameTrimmed = normalizedStaff.name.trim();
-    let otChanged = false;
+    const changedOtItems: OTAttendance[] = [];
     const nextOt = resolvedCode
       ? baseDb.ot.map((o) => {
           if (o.isExternal) return o;
@@ -4653,24 +5992,81 @@ export default function App() {
           if ((o.employeeCode || '').trim() === resolvedCode && oName === nextNameTrimmed) {
             return o;
           }
-          otChanged = true;
-          return {
+          const nextItem = {
             ...o,
             staffName: nextNameTrimmed,
             employeeCode: resolvedCode,
           };
+          changedOtItems.push(nextItem);
+          return nextItem;
         })
       : baseDb.ot;
+    const otChanged = changedOtItems.length > 0;
 
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markStaffMasterDirty();
-    const otDirtyVer = otChanged ? markOtDirty() : null;
     const recalc = applyLocalRecalculationToDb({
       ...baseDb,
       staff: nextStaff,
       ot: nextOt,
     });
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+          const premSubs =
+            dbRef.current.settings.premiumSubClinics && dbRef.current.settings.premiumSubClinics.length > 0
+              ? dbRef.current.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          if (prevStaff.staffId !== normalizedStaff.staffId) {
+            const delOldRes = await deleteSupabaseStaff(sbCfg, prevStaff.staffId);
+            if (!delOldRes.ok) {
+              showToast(
+                `อัปเดตรหัสบุคลากรใน Supabase ไม่สำเร็จ: ${delOldRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+                'error'
+              );
+              return;
+            }
+          }
+          const stRes = await upsertSupabaseStaff(sbCfg, [normalizedStaff]);
+          if (!stRes.ok) {
+            showToast(
+              `อัปเดตข้อมูลบุคลากรใน Supabase ไม่สำเร็จ: ${stRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          for (const otItem of changedOtItems) {
+            await upsertSupabaseOtById(sbCfg, otItem);
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            premiumSubClinics: premSubs,
+          });
+          mutationSeqRef.current += 1;
+          dbRef.current = recalc.db;
+          setDb(recalc.db);
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('syncStaff', {
+              staff: nextStaff,
+              ...(otChanged ? { ot: nextOt } : {}),
+            });
+          }
+          showToast(`อัปเดตข้อมูลบุคลากร ${normalizedStaff.name} ใน Supabase เรียบร้อยแล้ว`, 'success');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    mutationSeqRef.current += 1;
+    const opSeq = mutationSeqRef.current;
+    const dirtyVer = markStaffMasterDirty();
+    const otDirtyVer = otChanged ? markOtDirty() : null;
     dbRef.current = recalc.db;
     setDb(recalc.db);
     void propagateServerMutation('syncStaff', {
@@ -4717,13 +6113,54 @@ export default function App() {
       updatedTarget = next;
       return next;
     });
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markStaffMasterDirty();
     const recalc = applyLocalRecalculationToDb({
       ...baseDb,
       staff: nextStaff,
     });
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+          const premSubs =
+            dbRef.current.settings.premiumSubClinics && dbRef.current.settings.premiumSubClinics.length > 0
+              ? dbRef.current.settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          if (updatedTarget) {
+            const stRes = await upsertSupabaseStaff(sbCfg, [updatedTarget]);
+            if (!stRes.ok) {
+              showToast(
+                `อัปเดตสถานะใน Supabase ไม่สำเร็จ: ${stRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+                'error'
+              );
+              return;
+            }
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            premiumSubClinics: premSubs,
+          });
+          mutationSeqRef.current += 1;
+          dbRef.current = recalc.db;
+          setDb(recalc.db);
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('syncStaff', { staff: nextStaff });
+          }
+          showToast(`อัปเดตสถานะเป็น ${status} ใน Supabase สำเร็จ`, 'info');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    mutationSeqRef.current += 1;
+    const opSeq = mutationSeqRef.current;
+    const dirtyVer = markStaffMasterDirty();
     dbRef.current = recalc.db;
     setDb(recalc.db);
     void propagateServerMutation('syncStaff', { staff: nextStaff });
@@ -4749,20 +6186,59 @@ export default function App() {
   };
 
   // Handler: Save Settings
-  const handleSaveSettings = (settings: SystemSettings) => {
+  const handleSaveSettings = async (settings: SystemSettings) => {
     if (!isAdmin) {
       showToast('สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
     }
     const baseDb = dbRef.current;
-    const changedEntries = computeChangedSettingsEntries(baseDb.settings, settings);
-    mutationSeqRef.current += 1;
-    const opSeq = mutationSeqRef.current;
-    const dirtyVer = markSettingsDirty();
     const recalc = applyLocalRecalculationToDb({
       ...baseDb,
       settings,
     });
+
+    if (isSupabasePrimaryActive(settings) || isSupabasePrimaryActive(baseDb.settings)) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const sbCfg = resolveSupabaseConfig(settings);
+          const premSubs =
+            settings.premiumSubClinics && settings.premiumSubClinics.length > 0
+              ? settings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+          const setRes = await saveSupabaseSettings(sbCfg, settings);
+          if (!setRes.ok) {
+            showToast(
+              `บันทึกการตั้งค่าลง Supabase ไม่สำเร็จ: ${setRes.error || 'ตรวจสอบการเชื่อมต่อ'}`,
+              'error'
+            );
+            return;
+          }
+          await syncSupabaseRecalcAndAudit({
+            cfg: sbCfg,
+            updatedWorkloads: recalc.updatedWorkloads,
+            premiumSubClinics: premSubs,
+          });
+          mutationSeqRef.current += 1;
+          dbRef.current = recalc.db;
+          setDb(recalc.db);
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('saveSettings', { settings });
+          }
+          showToast('บันทึกการตั้งค่าลง Supabase เรียบร้อยแล้ว', 'success');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
+    const changedEntries = computeChangedSettingsEntries(baseDb.settings, settings);
+    mutationSeqRef.current += 1;
+    const opSeq = mutationSeqRef.current;
+    const dirtyVer = markSettingsDirty();
     dbRef.current = recalc.db;
     setDb(recalc.db);
     void propagateServerMutation('saveSettings', { settings });
@@ -4779,22 +6255,46 @@ export default function App() {
   };
 
   // Handler: Toggle Auto Sync
-  const handleToggleAutoSync = (enabled: boolean) => {
+  const handleToggleAutoSync = async (enabled: boolean) => {
     if (!isAdmin) return;
     const baseDb = dbRef.current;
+    const nextSettings: SystemSettings = {
+      ...baseDb.settings,
+      autoSync: enabled,
+    };
+    const nextDb = {
+      ...baseDb,
+      settings: nextSettings,
+    };
+
+    if (isSupabasePrimaryActive(baseDb.settings)) {
+      const sbCfg = resolveSupabaseConfig(baseDb.settings);
+      const res = await saveSupabaseSettings(sbCfg, nextSettings);
+      if (!res.ok) {
+        showToast(`บันทึกการตั้งค่าซิงค์อัตโนมัติใน Supabase ไม่สำเร็จ: ${res.error || ''}`, 'error');
+        return;
+      }
+      mutationSeqRef.current += 1;
+      dbRef.current = nextDb;
+      setDb(nextDb);
+      if (isServerBackendAvailable()) {
+        void propagateServerMutation('saveSettings', { settings: nextSettings });
+      }
+      showToast(
+        enabled
+          ? 'เปิดซิงค์อัตโนมัติกับ Supabase แล้ว'
+          : 'ปิดการซิงค์อัตโนมัติเมื่อสลับหน้าต่างแล้ว (ทุกการกดบันทึกยังซิงค์ลง Supabase ทันที)',
+        'info'
+      );
+      return;
+    }
+
     mutationSeqRef.current += 1;
     const opSeq = mutationSeqRef.current;
     const dirtyVer = markSettingsDirty();
-    const nextDb = {
-      ...baseDb,
-      settings: {
-        ...baseDb.settings,
-        autoSync: enabled,
-      },
-    };
     dbRef.current = nextDb;
     setDb(nextDb);
-    void propagateServerMutation('saveSettings', { settings: nextDb.settings });
+    void propagateServerMutation('saveSettings', { settings: nextSettings });
     enqueueAdminSync('settings', dirtyVer, undefined, {
       settings: { changedEntries: [], opSeq },
     });
@@ -4860,6 +6360,25 @@ export default function App() {
         clinic: cleanClinic,
         costCenter: cleanCostCenter,
       });
+
+      if (isSupabasePrimaryActive(dbRef.current.settings)) {
+        const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+        const sbRes = await saveSupabaseSettings(sbCfg, nextSettings);
+        if (sbRes.ok) {
+          showToast(
+            cleanCostCenter
+              ? `บันทึก Cost Center "${cleanCostCenter}" สำหรับ ${cleanClinic === 'ALL' ? 'ทุกห้องตรวจ OPD' : cleanClinic} ลง Supabase แล้ว`
+              : `ล้างค่า Cost Center เฉพาะของ ${cleanClinic} ใน Supabase แล้ว`,
+            'success'
+          );
+          return { ok: true };
+        }
+        showToast(
+          `จำค่า Cost Center บนเครื่องแล้ว แต่บันทึกลง Supabase ไม่สำเร็จ (${sbRes.error || ''})`,
+          'info'
+        );
+        return { ok: true };
+      }
 
       const gasUrl = (dbRef.current.settings.gasUrl || '').trim();
       if (gasUrl) {
@@ -5060,17 +6579,21 @@ export default function App() {
       const nextDb: AppDatabase = { ...dbRef.current, settings: finalSettings };
       dbRef.current = nextDb;
       setDb(nextDb);
+      if (isSupabasePrimaryActive(finalSettings)) {
+        const sbCfg = resolveSupabaseConfig(finalSettings);
+        await saveSupabaseSettings(sbCfg, finalSettings);
+      }
       void propagateServerMutation('saveSettings', { settings: finalSettings });
 
       showToast(
         config.enabled
-          ? proxyRes.gasSynced
+          ? proxyRes.gasSynced || isSupabasePrimaryActive(finalSettings)
             ? `บันทึกและตั้งเวลาส่งรายงานเข้า LINE (${cleanSchedules.filter((s) => s.enabled).length} รอบ) สำเร็จ`
             : `บันทึกบนเซิร์ฟเวอร์แล้ว แต่ซิงค์ไปยัง Google Apps Script ไม่สำเร็จ${
                 proxyRes.gasError ? ` (${proxyRes.gasError})` : ''
               }`
           : 'บันทึกการปิดส่งรายงาน LINE อัตโนมัติแล้ว',
-        config.enabled && gasUrl && !proxyRes.gasSynced ? 'info' : 'success'
+        config.enabled && gasUrl && !proxyRes.gasSynced && !isSupabasePrimaryActive(finalSettings) ? 'info' : 'success'
       );
       return {
         ok: true,
@@ -5080,7 +6603,36 @@ export default function App() {
       };
     }
 
-    // 2. Static build fallback (direct GAS without Node backend)
+    // 2. Static build fallback when Supabase is active (persists LINE settings directly to Supabase)
+    if (isSupabasePrimaryActive(optimisticSettings)) {
+      const sbCfg = resolveSupabaseConfig(optimisticSettings);
+      const sbRes = await saveSupabaseSettings(sbCfg, optimisticSettings);
+      if (!sbRes.ok) {
+        showToast(`บันทึกการตั้งค่า LINE ลง Supabase ไม่สำเร็จ: ${sbRes.error || ''}`, 'error');
+        return { ok: false, error: sbRes.error };
+      }
+      clearSettingsDirty(dirtyVer);
+      showToast(
+        config.enabled
+          ? `บันทึกตั้งเวลาส่งรายงานเข้า LINE (${cleanSchedules.filter((s) => s.enabled).length} รอบ) ลง Supabase สำเร็จ`
+          : 'บันทึกการปิดส่งรายงาน LINE อัตโนมัติลง Supabase แล้ว',
+        'success'
+      );
+      return {
+        ok: true,
+        lineAutomation: {
+          enabled: config.enabled,
+          time: resolvedPrimaryTime,
+          triggerInstalled: false,
+          triggerCount: 0,
+          nextRunAt: '',
+          hasToken: Boolean(optimisticSettings.lineChannelTokenSet),
+          targetId: resolvedTargetId,
+        },
+      };
+    }
+
+    // 3. Static build fallback (direct GAS without Node backend)
     if (!gasUrl || !adminPin) {
       showToast('กรุณาเชื่อมต่อ Google Apps Script Web App URL และปลดล็อก Admin PIN ก่อน', 'error');
       return { ok: false, error: 'ไม่มี Web App URL หรือรหัส Admin PIN' };
@@ -5143,14 +6695,28 @@ export default function App() {
     return { ok: true, lineAutomation: res.lineAutomation };
   };
 
-  // Helper: Always fetch latest Google Sheets state before automated/manual LINE push so .jpeg matches Web App 100%
+  // Helper: Always fetch latest Supabase / Google Sheets state before automated/manual LINE push so .jpeg matches live data 100%
   const fetchLatestDbForLineSend = useCallback(async (seedDb: AppDatabase): Promise<AppDatabase> => {
     const gasUrl = (seedDb.settings.gasUrl || '').trim();
     const sheetId = (seedDb.settings.spreadsheetId || '').trim();
     const startSeq = mutationSeqRef.current;
     let latestDb = seedDb;
     try {
-      if (gasUrl) {
+      if (isSupabasePrimaryActive(seedDb.settings)) {
+        const sbCfg = resolveSupabaseConfig(seedDb.settings);
+        const sbRes = await fetchAllFromSupabase(sbCfg, seedDb.settings);
+        if (sbRes.ok && sbRes.db) {
+          latestDb = {
+            ...sbRes.db,
+            settings: {
+              ...sbRes.db.settings,
+              storageProvider: 'supabase',
+              supabaseUrl: sbCfg.url,
+              supabaseAnonKey: sbCfg.anonKey,
+            },
+          };
+        }
+      } else if (gasUrl) {
         const useAdmin = isAdminUnlockedRef.current && Boolean(unlockedAdminPinRef.current);
         const gasRes = useAdmin
           ? await syncAdminViaAppsScript(gasUrl, unlockedAdminPinRef.current, seedDb)
@@ -5807,11 +7373,15 @@ export default function App() {
   }, [propagateServerMutation]);
 
   // Handler: Reset to clean empty production data
-  const handleResetData = () => {
+  const handleResetData = async () => {
     if (!isAdmin) {
       showToast('สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
       return;
     }
+    const prevSettings = dbRef.current.settings;
+    const wasSupabasePrimary = isSupabasePrimaryActive(prevSettings);
+    const sbCfg = resolveSupabaseConfig(prevSettings);
+
     mutationSeqRef.current += 1;
     localStorage.removeItem('pcmc_opd_system_db_v1');
     clearAllTombstones();
@@ -5823,7 +7393,45 @@ export default function App() {
     clearSettingsDirty();
     clearStaffMasterDirty();
     markStaffMasterDirty();
-    const clean = loadLocalDatabase();
+    const cleanBase = loadLocalDatabase();
+    const clean: AppDatabase = wasSupabasePrimary
+      ? {
+          ...cleanBase,
+          settings: {
+            ...cleanBase.settings,
+            storageProvider: 'supabase',
+            supabaseUrl: sbCfg.url,
+            supabaseAnonKey: sbCfg.anonKey,
+          },
+        }
+      : cleanBase;
+
+    if (wasSupabasePrimary) {
+      await enqueueSheetOperation(async () => {
+        adminWriteInFlightRef.current = true;
+        try {
+          const clr = await clearAllSupabaseTables(sbCfg);
+          if (!clr.ok) {
+            showToast(`ล้างข้อมูลใน Supabase ไม่สำเร็จ: ${clr.error || ''}`, 'error');
+            return;
+          }
+          await saveSupabaseSettings(sbCfg, clean.settings);
+          await upsertSupabaseStaff(sbCfg, clean.staff);
+          dbRef.current = clean;
+          setDb(clean);
+          lastSyncEpochRef.current = Date.now();
+          setLastSyncedAt(formatSyncTime());
+          if (isServerBackendAvailable()) {
+            void propagateServerMutation('resetAll', { db: clean });
+          }
+          showToast('ล้างข้อมูลทั้งหมดใน Supabase เรียบร้อยแล้ว พร้อมเริ่มต้นใช้งานจริง', 'info');
+        } finally {
+          adminWriteInFlightRef.current = false;
+        }
+      });
+      return;
+    }
+
     dbRef.current = clean;
     setDb(clean);
     void propagateServerMutation('resetAll', { db: clean });
@@ -5898,7 +7506,11 @@ export default function App() {
         activeTabLabel={activeTabTitle}
         isSyncingSheet={isSyncingSheet}
         lastSyncedAt={lastSyncedAt}
-        sheetConnected={Boolean((db.settings.gasUrl || '').trim() || (db.settings.spreadsheetId || '').trim())}
+        storageProvider={isSupabasePrimaryActive(db.settings) ? 'supabase' : 'sheets'}
+        sheetConnected={
+          isSupabasePrimaryActive(db.settings) ||
+          Boolean((db.settings.gasUrl || '').trim() || (db.settings.spreadsheetId || '').trim())
+        }
         onManualSync={() => void handleSyncSpreadsheet()}
         onLockAdmin={handleLockAdmin}
         onOpenCqi={() => setShowCqiModal(true)}
@@ -5907,6 +7519,15 @@ export default function App() {
       <CqiReportModal
         isOpen={showCqiModal}
         onClose={() => setShowCqiModal(false)}
+      />
+
+      <SupabaseMigrationModal
+        isOpen={isSupabaseMigrationOpen}
+        onClose={() => setIsSupabaseMigrationOpen(false)}
+        settings={db.settings}
+        currentDb={db}
+        onFetchSourceData={handleFetchSourceDataForMigration}
+        onActivated={handleActivateSupabaseAfterMigration}
       />
 
       {/* Floating Toast Message (Mobile/Tablet: above dock; PC: top-right macOS Banner) */}
@@ -6152,6 +7773,11 @@ export default function App() {
                 onConfigureLineAutomation={handleConfigureLineAutomation}
                 onSendLineReportNow={handleSendLineReportNow}
                 onFetchLineStatus={handleFetchLineStatus}
+                supabaseConnectionStatus={supabaseConnectionStatus}
+                onTestSupabaseConnection={handleTestSupabaseConnection}
+                onSaveSupabaseConfig={handleSaveSupabaseConfig}
+                onSwitchStorageProvider={handleSwitchStorageProvider}
+                onOpenSupabaseMigration={() => setIsSupabaseMigrationOpen(true)}
               />
             )}
           </div>
@@ -6293,7 +7919,10 @@ export default function App() {
             © 2026 โรงพยาบาลศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน (PCMC) • กลุ่มงานการพยาบาลผู้ป่วยนอก
           </div>
           <div className="text-[11px] text-slate-400">
-            ระบบบริหารจัดการภาระงานและ Productivity OPD • เชื่อมต่อ Google Sheets
+            ระบบบริหารจัดการภาระงานและ Productivity OPD •{' '}
+            {isSupabasePrimaryActive(db.settings)
+              ? 'เชื่อมต่อ Supabase (PostgreSQL)'
+              : 'เชื่อมต่อ Google Sheets'}
           </div>
         </div>
       </footer>
