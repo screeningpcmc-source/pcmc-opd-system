@@ -69,6 +69,14 @@ import {
   DEFAULT_PRIMARY_ADMIN_OWNER,
   buildDefaultAdditionalAdminPins
 } from './adminSecurity';
+import {
+  isExplicitSheetsOverrideActive,
+  isValidSupabaseCredentials,
+  resolveAutoSupabaseSettings,
+  resolveSupabaseConfig,
+  saveLocalSupabaseConfig,
+  setExplicitSheetsOverrideFlag,
+} from './supabaseConfigStore';
 
 export interface AppDatabase {
   staff: StaffMember[];
@@ -366,6 +374,9 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['Booby_Owner_Name', (settings.boobyOwnerName || DEFAULT_BOOBY_OWNER_NAME).trim()],
     ['Booby_Owner_User_ID', (settings.boobyOwnerUserId || '').trim()],
     ['Booby_Group_Mention_Only', settings.boobyGroupMentionOnly !== false ? 'true' : 'false'],
+    ['Storage_Provider', settings.storageProvider === 'supabase' ? 'supabase' : 'sheets'],
+    ['Supabase_URL', (settings.supabaseUrl || '').trim()],
+    ['Supabase_Anon_Key', (settings.supabaseAnonKey || '').trim()],
   ];
   const codeMap = buildStaffEmployeeCodesMap(staffList || []);
   if (Object.keys(codeMap).length > 0) {
@@ -1076,6 +1087,7 @@ export const loadLocalDatabase = (): AppDatabase => {
         autoSync: parsed.settings?.autoSync !== undefined ? Boolean(parsed.settings.autoSync) : true,
       };
 
+      const resolvedSettings = resolveAutoSupabaseSettings(mergedSettings);
       const hydratedLocal = hydrateUnifiedStaffAndOt(migratedStaff, migratedOt);
 
       const cleanDb: AppDatabase = {
@@ -1084,7 +1096,7 @@ export const loadLocalDatabase = (): AppDatabase => {
         leaves: deduplicateLeaves(migratedLeaves),
         ot: hydratedLocal.ot,
         auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [],
-        settings: mergedSettings,
+        settings: resolvedSettings,
       };
 
       if (needsDemoPurge) {
@@ -1106,7 +1118,7 @@ export const loadLocalDatabase = (): AppDatabase => {
     leaves: INITIAL_LEAVES,
     ot: INITIAL_OT,
     auditLogs: [],
-    settings: INITIAL_SETTINGS,
+    settings: resolveAutoSupabaseSettings(INITIAL_SETTINGS),
   };
 };
 
@@ -1274,6 +1286,25 @@ export const normalizeIncomingServerDb = (
         : fallbackDb.settings.autoSync !== false,
   };
 
+  const finalNormalizedSettings = resolveAutoSupabaseSettings(mergedSettings, {
+    trustRemoteSheetsProvider: rawSettings.storageProvider === 'sheets',
+  });
+  if (
+    finalNormalizedSettings.storageProvider === 'supabase' &&
+    finalNormalizedSettings.supabaseUrl &&
+    finalNormalizedSettings.supabaseAnonKey
+  ) {
+    saveLocalSupabaseConfig({
+      url: finalNormalizedSettings.supabaseUrl,
+      anonKey: finalNormalizedSettings.supabaseAnonKey,
+    });
+    if (rawSettings.storageProvider === 'supabase') {
+      setExplicitSheetsOverrideFlag(false);
+    }
+  } else if (rawSettings.storageProvider === 'sheets') {
+    setExplicitSheetsOverrideFlag(true);
+  }
+
   const rawStaff = Array.isArray(src.staff) ? src.staff : fallbackDb.staff;
   const rawWorkloads = Array.isArray(src.workloads) ? src.workloads : fallbackDb.workloads;
   const rawLeaves = Array.isArray(src.leaves) ? src.leaves : fallbackDb.leaves;
@@ -1326,7 +1357,7 @@ export const normalizeIncomingServerDb = (
     leaves: deduplicateLeaves(migratedLeaves),
     ot: hydrated.ot,
     auditLogs: Array.isArray(src.auditLogs) ? src.auditLogs : fallbackDb.auditLogs || [],
-    settings: mergedSettings,
+    settings: finalNormalizedSettings,
   };
 };
 
@@ -1893,12 +1924,13 @@ export const syncAllWithGoogleSheet = async (
   accessToken: string,
   spreadsheetId: string,
   db: AppDatabase,
-  options?: { pushLocalStaff?: boolean }
+  options?: { pushLocalStaff?: boolean; backupFromPrimaryOnly?: boolean }
 ): Promise<{
   mergedDb: AppDatabase;
   pushedWorkloads: number;
   pulledWorkloads: number;
   staffCount: number;
+  switchedToSupabase?: boolean;
 }> => {
   await ensureSpreadsheetTabs(accessToken, spreadsheetId);
 
@@ -1934,6 +1966,189 @@ export const syncAllWithGoogleSheet = async (
   settingsRawRows.slice(1).forEach((r) => {
     if (r[0]) earlySettingsMap[String(r[0]).trim()] = String(r[1] || '').trim();
   });
+
+  // If Sheet Settings already switched to Supabase (and not doing backup export or explicit local override),
+  // abort any 2-way write back to Google Sheets and switch client to Supabase immediately.
+  if (
+    !options?.backupFromPrimaryOnly &&
+    !isExplicitSheetsOverrideActive() &&
+    String(earlySettingsMap['Storage_Provider'] || '').trim().toLowerCase() === 'supabase'
+  ) {
+    const discoveredSb = resolveSupabaseConfig({
+      ...db.settings,
+      supabaseUrl: earlySettingsMap['Supabase_URL'] || db.settings.supabaseUrl,
+      supabaseAnonKey: earlySettingsMap['Supabase_Anon_Key'] || db.settings.supabaseAnonKey,
+    });
+    if (isValidSupabaseCredentials(discoveredSb)) {
+      saveLocalSupabaseConfig(discoveredSb);
+      setExplicitSheetsOverrideFlag(false);
+      return {
+        mergedDb: {
+          ...db,
+          settings: {
+            ...db.settings,
+            storageProvider: 'supabase',
+            supabaseUrl: discoveredSb.url,
+            supabaseAnonKey: discoveredSb.anonKey,
+            gasUrl: db.settings.gasUrl || earlySettingsMap['Gas_Web_App_URL'] || undefined,
+          },
+        },
+        pushedWorkloads: 0,
+        pulledWorkloads: 0,
+        staffCount: db.staff.length,
+        switchedToSupabase: true,
+      };
+    }
+  }
+
+  // Strict 1-way Backup Export mode when Supabase is primary: overwrite backup tabs cleanly from db without merging old Sheet rows back.
+  if (options?.backupFromPrimaryOnly) {
+    const premSubs =
+      db.settings.premiumSubClinics && db.settings.premiumSubClinics.length > 0
+        ? db.settings.premiumSubClinics
+        : [...DEFAULT_PREMIUM_SUB_CLINICS];
+    const cleanWorkloads = deduplicateWorkloads(db.workloads, premSubs);
+    const cleanLeaves = deduplicateLeaves(db.leaves);
+    const cleanOt = db.ot;
+    const backupSettings: SystemSettings = {
+      ...db.settings,
+      spreadsheetId,
+      spreadsheetUrl:
+        db.settings.spreadsheetUrl || `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit`,
+      isUnlinked: false,
+    };
+    const clearTab = (range: string) =>
+      fetch(
+        `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(range)}:clear`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}` },
+        }
+      );
+    await Promise.all([
+      clearTab('Staff_Master!A:H'),
+      clearTab('Daily_Workload!A:R'),
+      clearTab('Leave_Records!A:H'),
+      clearTab('OT_Attendance!A:H'),
+      clearTab('Settings!A:B'),
+    ]);
+    const fullSettingsRows = buildSettingsSheetRows(backupSettings, db.staff);
+    const backupWriteData: { range: string; values: (string | number)[][] }[] = [
+      {
+        range: 'Staff_Master!A1:H',
+        values: [
+          ['Staff_ID', 'Name', 'Position', 'Home_Clinic', 'Status', 'Start_Date', 'End_Date', 'Employee_Code'],
+          ...db.staff.map(prepareStaffRowForSheet),
+        ],
+      },
+      {
+        range: 'Daily_Workload!A1:R',
+        values: [
+          [
+            'Date',
+            'Shift',
+            'Clinic',
+            'Total_Pt',
+            'Adult_Pt',
+            'Child_Pt',
+            'Admit',
+            'HN',
+            'RN',
+            'PN',
+            'NA',
+            'Clerk',
+            'Service_Worker',
+            'Note',
+            'Reporter',
+            'Clinic_Group',
+            'Pool_ID',
+            'Record_Type',
+          ],
+          ...cleanWorkloads.map((w) => [
+            w.date,
+            w.shift,
+            w.clinic,
+            getEffectiveTotalPt(w),
+            w.adultPt,
+            w.childPt,
+            w.admit,
+            w.hn,
+            w.rn,
+            w.pn,
+            w.na ?? w.pca ?? 0,
+            w.clerk,
+            w.serviceWorker,
+            encodeWorkloadNoteForSheet(w),
+            w.reporter,
+            w.clinicGroup || '',
+            w.poolId || '',
+            w.recordType || 'STANDARD',
+          ]),
+        ],
+      },
+      {
+        range: 'Leave_Records!A1:H',
+        values: [
+          ['Start_Date', 'End_Date', 'Staff_Name', 'Position', 'Clinic', 'Leave_Type', 'Days', 'Note'],
+          ...cleanLeaves.map((l) => [
+            l.startDate,
+            l.endDate,
+            l.staffName,
+            l.position,
+            l.clinic,
+            l.leaveType,
+            l.days,
+            l.note || '',
+          ]),
+        ],
+      },
+      {
+        range: 'OT_Attendance!A1:H',
+        values: [
+          ['Date', 'Shift', 'Staff_Name', 'Position', 'Home_Clinic', 'Work_Clinic', 'Hours', 'Employee_Code'],
+          ...cleanOt.map((o) => [
+            o.date,
+            o.shift,
+            o.staffName,
+            o.position,
+            o.homeClinic,
+            formatOtWorkClinicForSheet(o.workClinic, o.hours, o.shift),
+            getEffectiveOtHours(o),
+            o.employeeCode || '',
+          ]),
+        ],
+      },
+      {
+        range: `Settings!A1:B${fullSettingsRows.length}`,
+        values: fullSettingsRows,
+      },
+    ];
+    const batchWriteRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchUpdate`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          valueInputOption: 'USER_ENTERED',
+          data: backupWriteData,
+        }),
+      }
+    );
+    if (!batchWriteRes.ok) {
+      const errText = await batchWriteRes.text();
+      throw parseSheetsApiError(errText, 'ส่งออกสำรองข้อมูลไปยัง Google Sheets ไม่สำเร็จ');
+    }
+    return {
+      mergedDb: { ...db, settings: backupSettings },
+      pushedWorkloads: cleanWorkloads.length,
+      pulledWorkloads: 0,
+      staffCount: db.staff.length,
+    };
+  }
+
   const remoteStaffCodeMap = parseJsonRecordSafe<Record<string, string>>(
     earlySettingsMap['Staff_Employee_Codes']
   );
@@ -2455,6 +2670,34 @@ export const syncAllWithGoogleSheet = async (
       : settingsMap['Booby_Group_Mention_Only'] !== undefined
       ? settingsMap['Booby_Group_Mention_Only'].toLowerCase() !== 'false'
       : db.settings.boobyGroupMentionOnly !== false,
+    ...((): Partial<SystemSettings> => {
+      const remoteProv = (settingsMap['Storage_Provider'] || '').trim().toLowerCase();
+      const remoteSbUrl = (settingsMap['Supabase_URL'] || '').trim().replace(/\/+$/, '');
+      const remoteSbKey = (settingsMap['Supabase_Anon_Key'] || '').trim();
+      const resolvedCfg = resolveSupabaseConfig({
+        ...db.settings,
+        ...(remoteSbUrl ? { supabaseUrl: remoteSbUrl } : {}),
+        ...(remoteSbKey ? { supabaseAnonKey: remoteSbKey } : {}),
+      });
+      if (
+        !settingsDirty &&
+        !isExplicitSheetsOverrideActive() &&
+        remoteProv === 'supabase' &&
+        isValidSupabaseCredentials(resolvedCfg)
+      ) {
+        saveLocalSupabaseConfig(resolvedCfg);
+        return {
+          storageProvider: 'supabase',
+          supabaseUrl: resolvedCfg.url,
+          supabaseAnonKey: resolvedCfg.anonKey,
+        };
+      }
+      return {
+        ...(db.settings.storageProvider ? { storageProvider: db.settings.storageProvider } : {}),
+        ...(resolvedCfg.url ? { supabaseUrl: resolvedCfg.url } : {}),
+        ...(resolvedCfg.anonKey ? { supabaseAnonKey: resolvedCfg.anonKey } : {}),
+      };
+    })(),
   };
 
   // 6. Push headers + updated tabs back to Google Sheets cleanly
@@ -4080,6 +4323,34 @@ function mergeRemoteDataRows(
       : settingsMap['Booby_Group_Mention_Only'] !== undefined
       ? settingsMap['Booby_Group_Mention_Only'].toLowerCase() !== 'false'
       : db.settings.boobyGroupMentionOnly !== false,
+    ...((): Partial<SystemSettings> => {
+      const remoteProv = (settingsMap['Storage_Provider'] || '').trim().toLowerCase();
+      const remoteSbUrl = (settingsMap['Supabase_URL'] || '').trim().replace(/\/+$/, '');
+      const remoteSbKey = (settingsMap['Supabase_Anon_Key'] || '').trim();
+      const resolvedCfg = resolveSupabaseConfig({
+        ...db.settings,
+        ...(remoteSbUrl ? { supabaseUrl: remoteSbUrl } : {}),
+        ...(remoteSbKey ? { supabaseAnonKey: remoteSbKey } : {}),
+      });
+      if (
+        !settingsDirty &&
+        !isExplicitSheetsOverrideActive() &&
+        remoteProv === 'supabase' &&
+        isValidSupabaseCredentials(resolvedCfg)
+      ) {
+        saveLocalSupabaseConfig(resolvedCfg);
+        return {
+          storageProvider: 'supabase',
+          supabaseUrl: resolvedCfg.url,
+          supabaseAnonKey: resolvedCfg.anonKey,
+        };
+      }
+      return {
+        ...(db.settings.storageProvider ? { storageProvider: db.settings.storageProvider } : {}),
+        ...(resolvedCfg.url ? { supabaseUrl: resolvedCfg.url } : {}),
+        ...(resolvedCfg.anonKey ? { supabaseAnonKey: resolvedCfg.anonKey } : {}),
+      };
+    })(),
   };
 
   return {
@@ -4661,13 +4932,15 @@ export const hasPendingAdminDirtyFlags = (): boolean =>
  */
 export const syncPublicViaAppsScript = async (
   gasUrl: string,
-  db: AppDatabase
+  db: AppDatabase,
+  options?: { skipOutboxPushIfSupabase?: boolean }
 ): Promise<{
   accessible: boolean;
   mergedDb: AppDatabase;
   pushedCount: number;
   needsStaffIdUpgrade?: boolean;
   needsLeaveDedupWriteback?: boolean;
+  switchedToSupabase?: boolean;
   httpStatus?: number;
   error?: string;
 }> => {
@@ -4686,6 +4959,65 @@ export const syncPublicViaAppsScript = async (
       };
     }
     const data = gasRes.data;
+
+    const remoteSettingsMap: Record<string, string> = {};
+    if (Array.isArray(data.settingsRows)) {
+      data.settingsRows.forEach((r: any) => {
+        if (Array.isArray(r) && r[0]) {
+          remoteSettingsMap[String(r[0]).trim()] = String(r[1] || '').trim();
+        }
+      });
+    }
+    if (
+      options?.skipOutboxPushIfSupabase !== false &&
+      !isExplicitSheetsOverrideActive() &&
+      String(remoteSettingsMap['Storage_Provider'] || '').trim().toLowerCase() === 'supabase'
+    ) {
+      const discoveredSb = resolveSupabaseConfig({
+        ...db.settings,
+        supabaseUrl: remoteSettingsMap['Supabase_URL'] || db.settings.supabaseUrl,
+        supabaseAnonKey: remoteSettingsMap['Supabase_Anon_Key'] || db.settings.supabaseAnonKey,
+      });
+      if (isValidSupabaseCredentials(discoveredSb)) {
+        saveLocalSupabaseConfig(discoveredSb);
+        setExplicitSheetsOverrideFlag(false);
+        const switchedMerged = mergeRemoteDataRows(
+          {
+            staffRows: Array.isArray(data.staffRows) ? data.staffRows : [],
+            workloadRows: Array.isArray(data.workloadRows) ? data.workloadRows : [],
+            leaveRows: Array.isArray(data.leaveRows) ? data.leaveRows : [],
+            otRows: Array.isArray(data.otRows) ? data.otRows : [],
+            settingsRows: Array.isArray(data.settingsRows) ? data.settingsRows : [],
+            auditRows: Array.isArray(data.auditRows) ? data.auditRows : [],
+          },
+          db
+        );
+        const resolvedSheetId =
+          switchedMerged.settings.spreadsheetId || String(data.spreadsheetId || '').trim();
+        return {
+          accessible: true,
+          pushedCount: 0,
+          switchedToSupabase: true,
+          httpStatus: gasRes.httpStatus,
+          mergedDb: {
+            ...switchedMerged,
+            settings: {
+              ...switchedMerged.settings,
+              storageProvider: 'supabase',
+              supabaseUrl: discoveredSb.url,
+              supabaseAnonKey: discoveredSb.anonKey,
+              spreadsheetId: resolvedSheetId || undefined,
+              spreadsheetUrl:
+                switchedMerged.settings.spreadsheetUrl ||
+                (resolvedSheetId
+                  ? `https://docs.google.com/spreadsheets/d/${resolvedSheetId}/edit`
+                  : undefined),
+              gasUrl: switchedMerged.settings.gasUrl || String(data.gasUrl || gasUrl).trim(),
+            },
+          },
+        };
+      }
+    }
 
     const deletedWKeys = getDeletedWorkloadKeySet();
     const deletedLKeys = getDeletedLeaveKeySet();
@@ -5773,6 +6105,98 @@ export const pushTargetedSettingsKeysViaAppsScript = async (params: {
 };
 
 /**
+ * Publishes active storageProvider ('supabase' | 'sheets') and Supabase public connection pointers
+ * into the legacy Google Sheet Settings tab so other PCs & Chrome-installed web apps automatically switch over.
+ * Never mutates React state with stale Google Sheet rows.
+ */
+export const pushStoragePointersViaAppsScript = async (params: {
+  gasUrl: string;
+  adminPin: string;
+  settings: SystemSettings;
+}): Promise<{ ok: boolean; error?: string }> => {
+  const { gasUrl, adminPin, settings } = params;
+  if (!gasUrl.trim() || !adminPin.trim()) {
+    return { ok: false, error: 'ไม่มี Web App URL หรือ Admin PIN' };
+  }
+  const entries: Array<[string, string]> = [
+    ['Storage_Provider', settings.storageProvider === 'supabase' ? 'supabase' : 'sheets'],
+    ['Supabase_URL', (settings.supabaseUrl || '').trim()],
+    ['Supabase_Anon_Key', (settings.supabaseAnonKey || '').trim()],
+  ];
+  try {
+    const gasRes = await requestGasEndpoint(gasUrl.trim(), {
+      method: 'POST',
+      body: {
+        action: 'updateSettingsKeys',
+        adminPin: adminPin.trim(),
+        payload: { entries },
+      },
+    });
+    if (!gasRes.ok || gasRes.data?.success === false) {
+      return { ok: false, error: String(gasRes.error || gasRes.data?.error || 'อัปเดตตัวชี้ในชีทไม่สำเร็จ') };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || err || 'Network error') };
+  }
+};
+
+export const pushStoragePointersViaOAuth = async (params: {
+  accessToken: string;
+  spreadsheetId: string;
+  settings: SystemSettings;
+}): Promise<{ ok: boolean; error?: string }> => {
+  const { accessToken, spreadsheetId, settings } = params;
+  if (!accessToken || !spreadsheetId.trim()) {
+    return { ok: false, error: 'ไม่มีสิทธิ์ OAuth หรือ Spreadsheet ID' };
+  }
+  try {
+    await ensureSpreadsheetTabs(accessToken, spreadsheetId);
+    const getRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent('Settings!A:B')}`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (!getRes.ok) {
+      return { ok: false, error: 'อ่าน Settings ในชีทไม่สำเร็จ' };
+    }
+    const existingData = await getRes.json();
+    const existingRows: string[][] = Array.isArray(existingData?.values) ? existingData.values : [];
+    const header = existingRows.length > 0 ? existingRows[0] : ['Key', 'Value'];
+    const map = new Map<string, string>();
+    existingRows.slice(1).forEach((r) => {
+      const k = String(r[0] || '').trim();
+      if (k) map.set(k, String(r[1] || ''));
+    });
+    map.set('Storage_Provider', settings.storageProvider === 'supabase' ? 'supabase' : 'sheets');
+    if (settings.supabaseUrl !== undefined) map.set('Supabase_URL', (settings.supabaseUrl || '').trim());
+    if (settings.supabaseAnonKey !== undefined) map.set('Supabase_Anon_Key', (settings.supabaseAnonKey || '').trim());
+    const nextRows = [header, ...Array.from(map.entries())];
+
+    await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/Settings!A:B:clear`,
+      { method: 'POST', headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    const putRes = await fetch(
+      `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${encodeURIComponent(`Settings!A1:B${nextRows.length}`)}?valueInputOption=USER_ENTERED`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ values: nextRows }),
+      }
+    );
+    if (!putRes.ok) {
+      return { ok: false, error: 'เขียน Settings ลงชีทไม่สำเร็จ' };
+    }
+    return { ok: true };
+  } catch (err: any) {
+    return { ok: false, error: String(err?.message || err || 'OAuth settings write error') };
+  }
+};
+
+/**
  * Triggers automatic staffing recalculation for Daily_Workload rows in Google Sheets
  * (all dates or specific YYYY-MM-DD dates) via Apps Script Web App URL.
  */
@@ -6562,16 +6986,18 @@ export const updateSpecificWorkloadsViaOAuth = async (params: {
 export const syncAdminViaAppsScript = async (
   gasUrl: string,
   adminPin: string,
-  db: AppDatabase
+  db: AppDatabase,
+  options?: { skipOutboxPushIfSupabase?: boolean }
 ): Promise<{
   accessible: boolean;
   adminSynced: boolean;
   mergedDb: AppDatabase;
   pushedCount: number;
+  switchedToSupabase?: boolean;
   httpStatus?: number;
   error?: string;
 }> => {
-  const pubRes = await syncPublicViaAppsScript(gasUrl, db);
+  const pubRes = await syncPublicViaAppsScript(gasUrl, db, options);
   if (!pubRes.accessible) {
     return {
       accessible: false,
@@ -6580,6 +7006,16 @@ export const syncAdminViaAppsScript = async (
       pushedCount: 0,
       httpStatus: pubRes.httpStatus,
       error: pubRes.error,
+    };
+  }
+  if (pubRes.switchedToSupabase) {
+    return {
+      accessible: true,
+      adminSynced: true,
+      switchedToSupabase: true,
+      mergedDb: pubRes.mergedDb,
+      pushedCount: 0,
+      httpStatus: pubRes.httpStatus,
     };
   }
 
@@ -7372,6 +7808,7 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
   gasUrl: string;
   adminPin?: string;
   db: AppDatabase;
+  backupFromPrimaryOnly?: boolean;
 }): Promise<{
   ok: boolean;
   error?: string;
@@ -7383,7 +7820,7 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
   staffCount: number;
   adminSynced: boolean;
 }> => {
-  const { gasUrl, adminPin, db } = params;
+  const { gasUrl, adminPin, db, backupFromPrimaryOnly } = params;
   if (!gasUrl.trim()) {
     return {
       ok: false,
@@ -7399,7 +7836,7 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
 
   await waitForInFlightWorkloadAppends();
 
-  // 1. Read current remote sheet contents so we merge cleanly and count missing rows accurately
+  // 1. Read current remote sheet contents so we count deltas cleanly
   const readRes = await requestGasEndpoint(gasUrl, { method: 'GET', action: 'readAll' });
   if (!readRes.ok || !readRes.data) {
     return {
@@ -7453,15 +7890,20 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
     (o) => !deletedOKeys.has(otKey(o)) && !remoteOKeys.has(otKey(o))
   );
 
-  // 2. If Admin PIN is unlocked, perform full union + write Staff_Master, Settings & missing/dirty tables via syncAdminAll
+  // 2. If Admin PIN is unlocked, perform full export via syncAdminAll
+  // When backupFromPrimaryOnly=true (Supabase active), overwrite backup tabs strictly from Supabase db without pulling stale Sheet rows back.
   if (adminPin && adminPin.trim()) {
-    const unionWorkloads = isWorkloadsDirty()
+    const unionWorkloads = backupFromPrimaryOnly
+      ? deduplicateWorkloads(db.workloads, db.settings.premiumSubClinics)
+      : isWorkloadsDirty()
       ? db.workloads
       : deduplicateWorkloads([...missingWorkloads, ...remoteWorkloads], db.settings.premiumSubClinics);
-    const unionLeaves = isLeavesDirty()
+    const unionLeaves = backupFromPrimaryOnly
+      ? deduplicateLeaves(db.leaves)
+      : isLeavesDirty()
       ? deduplicateLeaves(db.leaves)
       : deduplicateLeaves([...missingLeaves, ...remoteLeaves]);
-    const unionOt = isOtDirty() ? db.ot : [...missingOt, ...remoteOt];
+    const unionOt = backupFromPrimaryOnly ? db.ot : isOtDirty() ? db.ot : [...missingOt, ...remoteOt];
 
     const resolvedSheetId =
       db.settings.spreadsheetId || String(data.spreadsheetId || '').trim() || undefined;
@@ -7476,7 +7918,7 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
     };
 
     const staffToPush =
-      db.staff.length > 0
+      db.staff.length > 0 || backupFromPrimaryOnly
         ? db.staff
         : mergeRemoteDataRows(
             {
@@ -7508,9 +7950,21 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
           dirty: {
             staff: true,
             settings: true,
-            workloads: missingWorkloads.length > 0 || isWorkloadsDirty() || unionWorkloads.length > 0,
-            leaves: missingLeaves.length > 0 || isLeavesDirty() || unionLeaves.length > 0,
-            ot: missingOt.length > 0 || isOtDirty() || unionOt.length > 0,
+            workloads:
+              Boolean(backupFromPrimaryOnly) ||
+              missingWorkloads.length > 0 ||
+              isWorkloadsDirty() ||
+              unionWorkloads.length > 0,
+            leaves:
+              Boolean(backupFromPrimaryOnly) ||
+              missingLeaves.length > 0 ||
+              isLeavesDirty() ||
+              unionLeaves.length > 0,
+            ot:
+              Boolean(backupFromPrimaryOnly) ||
+              missingOt.length > 0 ||
+              isOtDirty() ||
+              unionOt.length > 0,
           },
           staff: staffToPush.map(prepareStaffForRemote),
           workloads: unionWorkloads.map(prepareWorkloadForRemote),
@@ -7548,6 +8002,25 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
     if (missingLeaves.length > 0) markLeaveOutboxSynced(missingLeaves);
     if (missingOt.length > 0) markOtOutboxSynced(missingOt);
     if (auditsToPush.length > 0) markAuditOutboxSynced(auditsToPush);
+
+    if (backupFromPrimaryOnly) {
+      return {
+        ok: true,
+        mergedDb: {
+          ...db,
+          staff: staffToPush,
+          workloads: unionWorkloads,
+          leaves: unionLeaves,
+          ot: unionOt,
+          settings: settingsToPush,
+        },
+        exportedWorkloads: missingWorkloads.length,
+        exportedLeaves: missingLeaves.length,
+        exportedOt: missingOt.length,
+        staffCount: staffToPush.length,
+        adminSynced: true,
+      };
+    }
 
     const wData = writeRes.data;
     const refreshed = mergeRemoteDataRows(
@@ -7636,6 +8109,18 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
       };
     }
     markOtOutboxSynced(missingOt);
+  }
+
+  if (backupFromPrimaryOnly) {
+    return {
+      ok: true,
+      mergedDb: db,
+      exportedWorkloads: missingWorkloads.length,
+      exportedLeaves: missingLeaves.length,
+      exportedOt: missingOt.length,
+      staffCount: db.staff.length,
+      adminSynced: false,
+    };
   }
 
   const mergedDb = mergeRemoteDataRows(

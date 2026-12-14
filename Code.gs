@@ -1672,6 +1672,25 @@ function writeSettingsToSheet_(settings) {
   entries.push(['Booby_Owner_User_ID', boobyOwnerUserIdVal]);
   entries.push(['Booby_Group_Mention_Only', boobyGroupMentionOnlyVal]);
 
+  var resolvedStorageProvider = String(
+    settings.storageProvider !== undefined && settings.storageProvider !== ''
+      ? settings.storageProvider
+      : (existingMap['Storage_Provider'] || 'sheets')
+  ).trim();
+  var resolvedSupabaseUrl = String(
+    settings.supabaseUrl !== undefined
+      ? settings.supabaseUrl
+      : (existingMap['Supabase_URL'] || '')
+  ).trim();
+  var resolvedSupabaseAnonKey = String(
+    settings.supabaseAnonKey !== undefined
+      ? settings.supabaseAnonKey
+      : (existingMap['Supabase_Anon_Key'] || '')
+  ).trim();
+  entries.push(['Storage_Provider', resolvedStorageProvider]);
+  if (resolvedSupabaseUrl) entries.push(['Supabase_URL', resolvedSupabaseUrl]);
+  if (resolvedSupabaseAnonKey) entries.push(['Supabase_Anon_Key', resolvedSupabaseAnonKey]);
+
   if (existingMap['Line_Last_Sent_At']) entries.push(['Line_Last_Sent_At', existingMap['Line_Last_Sent_At']]);
   if (existingMap['Line_Last_Sent_Report_Date']) entries.push(['Line_Last_Sent_Report_Date', existingMap['Line_Last_Sent_Report_Date']]);
   if (existingMap['Line_Last_Status']) entries.push(['Line_Last_Status', existingMap['Line_Last_Status']]);

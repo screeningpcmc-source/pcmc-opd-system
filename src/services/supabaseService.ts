@@ -35,10 +35,31 @@ import {
   SupabaseTableName,
 } from './supabaseSchemaSql';
 
-export interface SupabaseConfig {
-  url: string;
-  anonKey: string;
-}
+import {
+  SupabaseConfig,
+  getEnvSupabaseConfig,
+  isExplicitSheetsOverrideActive,
+  isSupabaseConfigured,
+  isSupabasePrimaryActive,
+  isValidSupabaseCredentials,
+  loadLocalSupabaseConfig,
+  resolveSupabaseConfig,
+  saveLocalSupabaseConfig,
+  setExplicitSheetsOverrideFlag,
+} from './supabaseConfigStore';
+
+export type { SupabaseConfig };
+export {
+  getEnvSupabaseConfig,
+  isExplicitSheetsOverrideActive,
+  isSupabaseConfigured,
+  isSupabasePrimaryActive,
+  isValidSupabaseCredentials,
+  loadLocalSupabaseConfig,
+  resolveSupabaseConfig,
+  saveLocalSupabaseConfig,
+  setExplicitSheetsOverrideFlag,
+};
 
 export interface SupabaseConnectionStatus {
   checked: boolean;
@@ -81,86 +102,11 @@ export interface SupabaseMigrationReport {
   error?: string;
 }
 
-const LOCAL_SUPABASE_CONFIG_KEY = 'pcmc_supabase_config_v1';
 const SETTINGS_ROW_KEY = 'app_settings';
 const MIGRATION_CHUNK_SIZE = 100;
 const FETCH_PAGE_SIZE = 1000;
 
 const clientCache = new Map<string, SupabaseClient>();
-
-export function getEnvSupabaseConfig(): SupabaseConfig {
-  const envUrl = String((import.meta as any).env?.VITE_SUPABASE_URL || '').trim();
-  const envAnonKey = String((import.meta as any).env?.VITE_SUPABASE_ANON_KEY || '').trim();
-  return { url: envUrl, anonKey: envAnonKey };
-}
-
-export function loadLocalSupabaseConfig(): SupabaseConfig {
-  try {
-    const raw = localStorage.getItem(LOCAL_SUPABASE_CONFIG_KEY);
-    if (!raw) return { url: '', anonKey: '' };
-    const parsed = JSON.parse(raw);
-    return {
-      url: String(parsed?.url || '').trim(),
-      anonKey: String(parsed?.anonKey || '').trim(),
-    };
-  } catch {
-    return { url: '', anonKey: '' };
-  }
-}
-
-export function saveLocalSupabaseConfig(config: Partial<SupabaseConfig>): void {
-  try {
-    const cleanUrl = String(config.url || '').trim();
-    const cleanKey = String(config.anonKey || '').trim();
-    if (!cleanUrl && !cleanKey) {
-      localStorage.removeItem(LOCAL_SUPABASE_CONFIG_KEY);
-      return;
-    }
-    localStorage.setItem(
-      LOCAL_SUPABASE_CONFIG_KEY,
-      JSON.stringify({ url: cleanUrl, anonKey: cleanKey })
-    );
-  } catch {
-    // ignore storage quota errors
-  }
-}
-
-export function resolveSupabaseConfig(
-  settings?: Partial<SystemSettings> | null,
-  override?: Partial<SupabaseConfig> | null
-): SupabaseConfig {
-  const localCfg = loadLocalSupabaseConfig();
-  const envCfg = getEnvSupabaseConfig();
-  const url = (
-    override?.url ||
-    settings?.supabaseUrl ||
-    localCfg.url ||
-    envCfg.url ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  const anonKey = (
-    override?.anonKey ||
-    settings?.supabaseAnonKey ||
-    localCfg.anonKey ||
-    envCfg.anonKey ||
-    ''
-  ).trim();
-  return { url, anonKey };
-}
-
-export function isSupabaseConfigured(
-  settings?: Partial<SystemSettings> | null,
-  override?: Partial<SupabaseConfig> | null
-): boolean {
-  const cfg = resolveSupabaseConfig(settings, override);
-  return /^https?:\/\/.+/i.test(cfg.url) && cfg.anonKey.length > 20;
-}
-
-export function isSupabasePrimaryActive(settings?: Partial<SystemSettings> | null): boolean {
-  return settings?.storageProvider === 'supabase' && isSupabaseConfigured(settings);
-}
 
 export function getSupabaseClient(config: SupabaseConfig): SupabaseClient | null {
   const url = String(config.url || '').trim().replace(/\/+$/, '');

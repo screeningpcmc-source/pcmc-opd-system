@@ -1629,12 +1629,20 @@ async function createAppServer(): Promise<void> {
           ? appSettingsRow.value
           : {};
 
+      const publicAnonKey = String(
+        remoteSettings.supabaseAnonKey ||
+          baseSeed.settings?.supabaseAnonKey ||
+          process.env.SUPABASE_ANON_KEY ||
+          process.env.VITE_SUPABASE_ANON_KEY ||
+          ''
+      ).trim();
+
       const mergedSettings = {
         ...(baseSeed.settings || {}),
         ...remoteSettings,
         storageProvider: 'supabase',
         supabaseUrl: creds.url,
-        ...(baseSeed.settings?.supabaseAnonKey ? { supabaseAnonKey: baseSeed.settings.supabaseAnonKey } : {}),
+        ...(publicAnonKey ? { supabaseAnonKey: publicAnonKey } : {}),
       };
 
       return {
@@ -1816,6 +1824,32 @@ async function createAppServer(): Promise<void> {
     });
   }
 
+  let serverSupabaseLiveCache: { ts: number; db: AuthoritativeServerDb } | null = null;
+
+  async function getAuthoritativeOrLiveSupabaseDb(): Promise<AuthoritativeServerDb> {
+    const cur = getAuthoritativeServerDb();
+    if (!isServerSupabaseActive(cur.settings)) {
+      return cur;
+    }
+    if (serverSupabaseLiveCache && Date.now() - serverSupabaseLiveCache.ts < 2000) {
+      return serverSupabaseLiveCache.db;
+    }
+    const live = await fetchLiveDbFromSupabaseForServer(cur);
+    const hydrated: AuthoritativeServerDb = {
+      ...cur,
+      version: Math.max(cur.version || 0, 1),
+      updatedAt: cur.updatedAt || new Date().toISOString(),
+      staff: Array.isArray(live.staff) ? live.staff : cur.staff,
+      workloads: Array.isArray(live.workloads) ? live.workloads : cur.workloads,
+      leaves: Array.isArray(live.leaves) ? live.leaves : cur.leaves,
+      ot: Array.isArray(live.ot) ? live.ot : cur.ot,
+      auditLogs: Array.isArray(live.auditLogs) ? live.auditLogs : cur.auditLogs,
+      settings: live.settings && typeof live.settings === 'object' ? live.settings : cur.settings,
+    };
+    serverSupabaseLiveCache = { ts: Date.now(), db: hydrated };
+    return hydrated;
+  }
+
   // Real-Time WebSocket Server on /ws (same port 3000 as HTTP)
   const wsAliveMap = new WeakMap<WebSocket, boolean>();
   wss.on('connection', (ws) => {
@@ -1827,15 +1861,18 @@ async function createAppServer(): Promise<void> {
         if (parsed?.type === 'ping') {
           ws.send(JSON.stringify({ type: 'pong', ts: Date.now() }));
         } else if (parsed?.type === 'sync:request') {
-          const cur = getAuthoritativeServerDb();
-          ws.send(
-            JSON.stringify({
-              type: 'db:state',
-              reason: 'sync_request',
-              senderClientId: '',
-              ...buildPublicDbResponse(cur),
-            })
-          );
+          void getAuthoritativeOrLiveSupabaseDb().then((cur) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: 'db:state',
+                  reason: 'sync_request',
+                  senderClientId: '',
+                  ...buildPublicDbResponse(cur),
+                })
+              );
+            }
+          });
         }
       } catch {
         // ignore malformed client socket message
@@ -1843,21 +1880,22 @@ async function createAppServer(): Promise<void> {
     });
 
     // Immediately send current authoritative state on connection
-    try {
-      const current = getAuthoritativeServerDb();
-      if (current.version > 0) {
-        ws.send(
-          JSON.stringify({
-            type: 'db:state',
-            reason: 'init',
-            senderClientId: '',
-            ...buildPublicDbResponse(current),
-          })
-        );
-      }
-    } catch {
-      // ignore send failure
-    }
+    void getAuthoritativeOrLiveSupabaseDb()
+      .then((current) => {
+        if (current.version > 0 && ws.readyState === WebSocket.OPEN) {
+          ws.send(
+            JSON.stringify({
+              type: 'db:state',
+              reason: 'init',
+              senderClientId: '',
+              ...buildPublicDbResponse(current),
+            })
+          );
+        }
+      })
+      .catch(() => {
+        // ignore send failure
+      });
   });
 
   const wsHeartbeatTimer = setInterval(() => {
@@ -1881,9 +1919,9 @@ async function createAppServer(): Promise<void> {
   wss.on('close', () => clearInterval(wsHeartbeatTimer));
 
   // GET authoritative DB snapshot (used on initial mount & WebSocket reconnect catch-up)
-  app.get('/api/db', (_req: Request, res: Response) => {
+  app.get('/api/db', async (_req: Request, res: Response) => {
     try {
-      const current = getAuthoritativeServerDb();
+      const current = await getAuthoritativeOrLiveSupabaseDb();
       res.json({ ok: true, ...buildPublicDbResponse(current) });
     } catch (err) {
       res.status(500).json({ ok: false, error: String(err instanceof Error ? err.message : err) });
@@ -2506,6 +2544,7 @@ async function createAppServer(): Promise<void> {
       next.tombstones = pruneServerTombstones(next.tombstones);
       next.pendingSheetAck = prunePendingSheetAck(ack);
       writeServerDb(next);
+      serverSupabaseLiveCache = null;
       broadcastServerDbState(next, clientId, action);
       res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(next) });
     } catch (err) {
@@ -2534,6 +2573,22 @@ async function createAppServer(): Promise<void> {
       const cur = getAuthoritativeServerDb();
       const mergedTombstones = mergeServerTombstones(cur.tombstones, incomingTombstones);
       const nextAck = prunePendingSheetAck(cur.pendingSheetAck);
+
+      // Guard: once server is running on Supabase, never let legacy Google Sheets sync clients overwrite it
+      if (
+        !forceOverwrite &&
+        isServerSupabaseActive(cur.settings) &&
+        syncSource !== 'supabase'
+      ) {
+        void getAuthoritativeOrLiveSupabaseDb().then((liveCur) => {
+          res.json({
+            ok: true,
+            staleRejected: true,
+            ...buildPublicDbResponse(liveCur),
+          });
+        });
+        return;
+      }
 
       // Guard: if server already has newer state (version > 0) and client has stale/missing baseVersion without forceOverwrite,
       // reject blind overwrite and return authoritative server snapshot instead!
@@ -2695,6 +2750,7 @@ async function createAppServer(): Promise<void> {
 
       syncServerLineStateFromSettings(next.settings);
       writeServerDb(next);
+      serverSupabaseLiveCache = null;
       broadcastServerDbState(next, clientId, mergeFromRemote ? 'sheets_sync' : 'seed_sync');
       res.json({ ok: true, ...buildPublicDbResponse(next) });
     } catch (err) {

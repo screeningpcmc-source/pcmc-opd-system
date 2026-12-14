@@ -291,6 +291,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const [showSupabaseKey, setShowSupabaseKey] = useState<boolean>(false);
   const [showSupabaseSql, setShowSupabaseSql] = useState<boolean>(false);
   const [copiedSupabaseSql, setCopiedSupabaseSql] = useState<boolean>(false);
+  const [copiedEnvVars, setCopiedEnvVars] = useState<boolean>(false);
   const [isSavingSupabase, setIsSavingSupabase] = useState<boolean>(false);
   const [isTestingSupabase, setIsTestingSupabase] = useState<boolean>(false);
   const [isSwitchingProvider, setIsSwitchingProvider] = useState<boolean>(false);
@@ -1237,6 +1238,27 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     setTimeout(() => setCopiedSupabaseSql(false), 3000);
   };
 
+  const handleCopyEnvVars = async () => {
+    const cleanUrl = (supabaseUrlInput.trim() || envSbConfig.url || '').replace(/\/+$/, '');
+    const cleanKey = supabaseAnonKeyInput.trim() || envSbConfig.anonKey || '';
+    if (!cleanUrl || !cleanKey) return;
+    const payload = `VITE_SUPABASE_URL=${cleanUrl}\nVITE_SUPABASE_ANON_KEY=${cleanKey}`;
+    try {
+      await navigator.clipboard.writeText(payload);
+    } catch {
+      const textarea = document.createElement('textarea');
+      textarea.value = payload;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand('copy');
+      document.body.removeChild(textarea);
+    }
+    setCopiedEnvVars(true);
+    setTimeout(() => setCopiedEnvVars(false), 3000);
+  };
+
   // Leave Type Management Handlers (Admin Add / Remove)
   const handleAddLeaveType = (e: React.FormEvent) => {
     e.preventDefault();
@@ -1591,14 +1613,39 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
           </div>
         </div>
 
-        {/* Supabase Credentials */}
+        {/* Supabase Credentials & Multi-PC / Chrome-App Deployment Readiness */}
         <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-          {envSbConfig.url && envSbConfig.anonKey && (
-            <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-1.5 flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-              <span>
-                ตรวจพบค่าเริ่มต้นจาก Build Environment (`VITE_SUPABASE_URL`) พร้อมใช้งานสำหรับ GitHub Pages แล้ว
-              </span>
+          {envSbConfig.url && envSbConfig.anonKey ? (
+            <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex items-start sm:items-center justify-between gap-2">
+              <div className="flex items-start sm:items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  ฝังค่าเริ่มต้นใน Build (`VITE_SUPABASE_URL`) แล้ว — ทุกเครื่องรวมถึงแอปที่ Install ผ่าน Google Chrome จะเชื่อมต่อ Supabase อัตโนมัติโดยไม่กลับไปเขียน Google Sheet
+                </span>
+              </div>
+            </div>
+          ) : (
+            <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                <span>
+                  แอปบน GitHub Pages / เครื่องที่ Install ผ่าน Chrome ยังไม่พบ `VITE_SUPABASE_URL` ใน Build — กรุณาเพิ่มค่าลงใน GitHub Secrets/Variables (หรือกดบันทึกเพื่อส่งต่อตัวชี้ผ่าน Google Sheet ให้อัตโนมัติ)
+                </span>
+              </div>
+              {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyEnvVars()}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border shrink-0 cursor-pointer transition-colors ${
+                    copiedEnvVars
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white hover:bg-amber-100 text-amber-950 border-amber-300'
+                  }`}
+                >
+                  {copiedEnvVars ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedEnvVars ? 'คัดลอกค่า ENV แล้ว!' : 'คัดลอก VITE_SUPABASE_*'}</span>
+                </button>
+              )}
             </div>
           )}
 
@@ -1771,13 +1818,13 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               <FileSpreadsheet className="w-5 h-5 text-emerald-300" />
               <span>
                 {settings.storageProvider === 'supabase'
-                  ? 'ส่งออกสำรองข้อมูลลง Google Sheets (Backup Export) และแชร์ลิงก์ให้บุคลากร OPD'
+                  ? 'สำรองข้อมูลจาก Supabase ลง Google Sheets (Backup Only) และแชร์ลิงก์'
                   : 'การเชื่อมต่อ Google Sheets, ส่งออกข้อมูล และแชร์ลิงก์ให้บุคลากร OPD'}
               </span>
             </h3>
             <p className="text-xs text-emerald-100/85">
               {settings.storageProvider === 'supabase'
-                ? 'ขณะนี้ระบบใช้ Supabase เป็นฐานข้อมูลหลัก — คุณยังสามารถกด "ส่งออกข้อมูลขึ้น Google Sheet" เพื่อสำรองข้อมูลทั้งหมดลงชีทได้ทุกเมื่อ'
+                ? 'ระบบทุกเครื่องบันทึกและอัปเดตผ่าน Supabase โดยตรงแล้ว — Google Sheets ใช้สำหรับกด "สำรองข้อมูลขึ้น Google Sheet" ทางเดียวเท่านั้น (ไม่ดึงข้อมูลเก่ามาทับระบบ)'
                 : !(settings.spreadsheetId || settings.gasUrl)
                 ? 'เชื่อมต่อฐานข้อมูล Google Sheets ผ่านลิงก์ชีท และ Apps Script Web App URL (/exec) โดยไม่ต้อง Sign in Google'
                 : sheetConnectionStatus?.checked && !sheetConnectionStatus.ok
@@ -1811,14 +1858,26 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                     onClick={onExportAllToGoogleSheet}
                     disabled={isExportingToSheet || isSyncingSheet}
                     className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-emerald-950 rounded-xl shadow-sm transition-colors cursor-pointer disabled:opacity-50"
-                    title="ส่งออกข้อมูลทั้งหมดในระบบ (ภาระงาน วันลา OT บุคลากร และตั้งค่า) ขึ้น Google Sheet ทันที"
+                    title={
+                      settings.storageProvider === 'supabase'
+                        ? 'สำรองข้อมูลล่าสุดทั้งหมดจาก Supabase ทับลง Google Sheet (Backup 1-Way เท่านั้น)'
+                        : 'ส่งออกข้อมูลทั้งหมดในระบบ (ภาระงาน วันลา OT บุคลากร และตั้งค่า) ขึ้น Google Sheet ทันที'
+                    }
                   >
                     {isExportingToSheet ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     ) : (
                       <Upload className="w-3.5 h-3.5" />
                     )}
-                    <span>{isExportingToSheet ? 'กำลังส่งออก...' : 'ส่งออกข้อมูลขึ้น Google Sheet'}</span>
+                    <span>
+                      {isExportingToSheet
+                        ? settings.storageProvider === 'supabase'
+                          ? 'กำลังสำรองข้อมูล...'
+                          : 'กำลังส่งออก...'
+                        : settings.storageProvider === 'supabase'
+                        ? 'สำรองข้อมูลขึ้น Google Sheet'
+                        : 'ส่งออกข้อมูลขึ้น Google Sheet'}
+                    </span>
                   </button>
                 )}
                 <button
@@ -1826,10 +1885,20 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                   onClick={onSyncSpreadsheet}
                   disabled={isSyncingSheet || isExportingToSheet}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-teal-600 hover:bg-teal-500 text-white border border-teal-400/40 rounded-xl shadow-sm transition-colors cursor-pointer disabled:opacity-50"
-                  title="ซิงค์ข้อมูลไป-กลับระหว่างหน้าเว็บกับ Google Sheet ปัจจุบันโดยไม่ต้อง Sign in Google"
+                  title={
+                    settings.storageProvider === 'supabase'
+                      ? 'ดึงข้อมูลล่าสุดจากฐานข้อมูลหลัก Supabase'
+                      : 'ซิงค์ข้อมูลไป-กลับระหว่างหน้าเว็บกับ Google Sheet ปัจจุบันโดยไม่ต้อง Sign in Google'
+                  }
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSheet ? 'animate-spin' : ''}`} />
-                  <span>{isSyncingSheet ? 'กำลังซิงค์...' : 'ซิงค์ข้อมูล'}</span>
+                  <span>
+                    {isSyncingSheet
+                      ? 'กำลังซิงค์...'
+                      : settings.storageProvider === 'supabase'
+                      ? 'ซิงค์ข้อมูล Supabase'
+                      : 'ซิงค์ข้อมูล'}
+                  </span>
                 </button>
                 {onTestSheetConnection && (
                   <button
@@ -1949,7 +2018,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               sheetConnectionStatus.ok && sheetConnectionStatus.gasOk ? (
                 <div className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 rounded-xl">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-300" />
-                  <span>พร้อมส่งออก (2-Way)</span>
+                  <span>
+                    {settings.storageProvider === 'supabase'
+                      ? 'พร้อมสำรองข้อมูล (Backup Only)'
+                      : 'พร้อมส่งออก (2-Way)'}
+                  </span>
                 </div>
               ) : sheetConnectionStatus.ok ? (
                 <div className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold bg-amber-500/20 text-amber-200 border border-amber-400/40 rounded-xl">
@@ -1965,7 +2038,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             ) : (
               <div className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold bg-black/25 text-emerald-200 border border-emerald-400/30 rounded-xl">
                 <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                <span>ซิงค์ไม่ต้อง Sign in</span>
+                <span>
+                  {settings.storageProvider === 'supabase'
+                    ? 'โหมดสำรองข้อมูล 1-Way'
+                    : 'ซิงค์ไม่ต้อง Sign in'}
+                </span>
               </div>
             )}
           </div>

@@ -130,6 +130,8 @@ import {
   appendBundleViaAppsScriptDetailed,
   syncPublicViaAppsScript,
   syncAdminViaAppsScript,
+  pushStoragePointersViaAppsScript,
+  pushStoragePointersViaOAuth,
   appendAuditViaAppsScript,
   testGoogleSheetConnection,
   exportAllToGoogleSheetViaAppsScript,
@@ -173,11 +175,13 @@ import {
   insertSupabaseLeaves,
   insertSupabaseOt,
   insertSupabaseWorkloads,
+  isExplicitSheetsOverrideActive,
   isSupabaseConfigured,
   isSupabasePrimaryActive,
   resolveSupabaseConfig,
   saveLocalSupabaseConfig,
   saveSupabaseSettings,
+  setExplicitSheetsOverrideFlag,
   subscribeSupabaseRealtime,
   testSupabaseConnection,
   upsertSupabaseLeaveById,
@@ -694,6 +698,9 @@ export default function App() {
 
       if (sharedSbUrl && sharedSbKey) {
         saveLocalSupabaseConfig({ url: sharedSbUrl, anonKey: sharedSbKey });
+        setExplicitSheetsOverrideFlag(false);
+      } else if (sharedProvider === 'supabase') {
+        setExplicitSheetsOverrideFlag(false);
       }
 
       if (sharedSheetParam || sharedGasParam || (sharedSbUrl && sharedSbKey) || sharedProvider === 'supabase') {
@@ -813,9 +820,10 @@ export default function App() {
       setIsAdminUnlocked(true);
       setAdminOwnerName(match.ownerName);
       showToast(`ปลดล็อกสิทธิ์ผู้ดูแลระบบ (${match.ownerName}) สำเร็จ!`, 'success');
-      if (hasPendingAdminDirtyFlags()) {
+      if (!isSupabasePrimaryActive(dbRef.current.settings) && hasPendingAdminDirtyFlags()) {
         void enqueueSheetOperation(async () => {
           const latestDb = dbRef.current;
+          if (isSupabasePrimaryActive(latestDb.settings)) return;
           const targetGasUrl = (latestDb.settings.gasUrl || '').trim();
           if (targetGasUrl && unlockedAdminPinRef.current) {
             adminWriteInFlightRef.current = true;
@@ -1153,14 +1161,16 @@ export default function App() {
   );
 
   // Core serialized Google Sheets 2-way sync (safe to call inside an existing sheetOpQueue task or directly)
+  // Auto-redirects to Supabase whenever Supabase is active or discovered in Sheet Settings.
   const executeSheetSyncNow = useCallback(
     async (options?: {
       reason?: 'initial' | 'focus' | 'tab' | 'save' | 'manual';
       overrideSheetId?: string;
       ignoreSeqGuard?: boolean;
+      allowWhenSupabase?: boolean;
     }): Promise<{
       accessible: boolean;
-      via?: 'gas' | 'oauth' | 'public';
+      via?: 'gas' | 'oauth' | 'public' | 'supabase';
       pushedCount?: number;
       staffCount?: number;
       pulledWorkloads?: number;
@@ -1168,6 +1178,20 @@ export default function App() {
       error?: string;
     }> => {
       const currentDb = dbRef.current;
+
+      if (!options?.allowWhenSupabase && isSupabasePrimaryActive(currentDb.settings)) {
+        const sbRes = await syncFromSupabaseNow({
+          silent: options?.reason !== 'manual',
+          ignoreSeqGuard: options?.ignoreSeqGuard,
+        });
+        return {
+          accessible: sbRes.ok,
+          via: 'supabase',
+          staffCount: dbRef.current.staff.length,
+          error: sbRes.error,
+        };
+      }
+
       const targetSheetId = (options?.overrideSheetId || currentDb.settings.spreadsheetId || '').trim();
       let targetGasUrl = (currentDb.settings.gasUrl || '').trim();
 
@@ -1217,8 +1241,127 @@ export default function App() {
           }
         };
 
+        const adoptDiscoveredSupabaseAndSync = async (discoveredSettings: SystemSettings) => {
+          const sbCfg = resolveSupabaseConfig(discoveredSettings);
+          saveLocalSupabaseConfig(sbCfg);
+          setExplicitSheetsOverrideFlag(false);
+          const switchedSettings: SystemSettings = {
+            ...dbRef.current.settings,
+            ...(discoveredSettings.gasUrl ? { gasUrl: discoveredSettings.gasUrl } : {}),
+            ...(discoveredSettings.spreadsheetId ? { spreadsheetId: discoveredSettings.spreadsheetId } : {}),
+            ...(discoveredSettings.spreadsheetUrl ? { spreadsheetUrl: discoveredSettings.spreadsheetUrl } : {}),
+            storageProvider: 'supabase',
+            supabaseUrl: sbCfg.url,
+            supabaseAnonKey: sbCfg.anonKey,
+          };
+          const switchedLocalDb: AppDatabase = { ...dbRef.current, settings: switchedSettings };
+          dbRef.current = switchedLocalDb;
+          setDb(switchedLocalDb);
+
+          const premSubs =
+            switchedSettings.premiumSubClinics && switchedSettings.premiumSubClinics.length > 0
+              ? switchedSettings.premiumSubClinics
+              : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+          // Replay any genuine unsent local PendingOutbox entries straight into Supabase (never Google Sheets)
+          const pendingW = getPendingOutboxWorkloads();
+          const pendingL = getPendingOutboxLeaves();
+          const pendingO = getPendingOutboxOt();
+          if (pendingW.length > 0 || pendingL.length > 0 || pendingO.length > 0) {
+            const preSnap = await fetchAllFromSupabase(sbCfg, switchedSettings);
+            if (preSnap.ok && preSnap.db) {
+              const sbWSlots = new Set(preSnap.db.workloads.map(getWorkloadSlotKey));
+              const sbLKeys = new Set(preSnap.db.leaves.map(getLeaveKey));
+              const sbOKeys = new Set(preSnap.db.ot.map(getOtKey));
+
+              const newW = pendingW.filter((w) => !sbWSlots.has(getWorkloadSlotKey(w)));
+              const newL = pendingL.filter(
+                (l) => !sbLKeys.has(getLeaveKey(l)) && !preSnap.db!.leaves.some((rl) => isLeaveDuplicateConflict(rl, l))
+              );
+              const newO = pendingO.filter(
+                (o) => !sbOKeys.has(getOtKey(o)) && !preSnap.db!.ot.some((ro) => isOtDuplicateConflict(ro, o))
+              );
+
+              if (newW.length > 0) {
+                for (const w of newW) {
+                  await insertSupabaseWorkloads(sbCfg, [w], premSubs);
+                }
+              }
+              if (newL.length > 0) {
+                for (const l of newL) {
+                  await insertSupabaseLeaves(sbCfg, [l]);
+                }
+              }
+              if (newO.length > 0) {
+                for (const o of newO) {
+                  await insertSupabaseOt(sbCfg, [o]);
+                }
+              }
+              if (pendingW.length > 0) markWorkloadOutboxSynced(pendingW);
+              if (pendingL.length > 0) markLeaveOutboxSynced(pendingL);
+              if (pendingO.length > 0) markOtOutboxSynced(pendingO);
+            }
+          }
+
+          const liveSbRes = await fetchAllFromSupabase(sbCfg, switchedSettings);
+          if (liveSbRes.ok && liveSbRes.db) {
+            const syncedTimeLabel = formatSyncTime();
+            const liveFinalDb: AppDatabase = {
+              ...liveSbRes.db,
+              settings: {
+                ...liveSbRes.db.settings,
+                storageProvider: 'supabase',
+                supabaseUrl: sbCfg.url,
+                supabaseAnonKey: sbCfg.anonKey,
+                supabaseLastSyncedAt: syncedTimeLabel,
+              },
+            };
+            dbRef.current = liveFinalDb;
+            setDb(liveFinalDb);
+            lastSyncEpochRef.current = Date.now();
+            lastSupabaseSyncKeyRef.current = `${sbCfg.url}|${sbCfg.anonKey}`;
+            setLastSyncedAt(syncedTimeLabel);
+            setSupabaseConnectionStatus({
+              checked: true,
+              ok: true,
+              configured: true,
+              missingTables: [],
+              rowCounts: {
+                staff_master: liveFinalDb.staff.length,
+                daily_workloads: liveFinalDb.workloads.length,
+                leave_records: liveFinalDb.leaves.length,
+                ot_attendance: liveFinalDb.ot.length,
+                system_settings: 1,
+                audit_logs: liveFinalDb.auditLogs.length,
+              },
+            });
+            await broadcastSyncedSnapshot(liveFinalDb, 'supabase');
+            notifyPendingUrlLinkIfNeeded(true);
+            return {
+              accessible: true,
+              via: 'supabase' as const,
+              staffCount: liveFinalDb.staff.length,
+            };
+          }
+
+          return {
+            accessible: false,
+            via: 'supabase' as const,
+            error: liveSbRes.error || 'พบการเปลี่ยนฐานข้อมูลหลักเป็น Supabase แต่เชื่อมต่อไม่สำเร็จ',
+          };
+        };
+
         if (!targetGasUrl && targetSheetId) {
           publicFallbackRes = await readPublicGoogleSheet(targetSheetId, currentDb);
+          if (
+            publicFallbackRes.accessible &&
+            !options?.allowWhenSupabase &&
+            !isExplicitSheetsOverrideActive() &&
+            publicFallbackRes.mergedDb.settings.storageProvider === 'supabase' &&
+            isSupabaseConfigured(publicFallbackRes.mergedDb.settings)
+          ) {
+            return await adoptDiscoveredSupabaseAndSync(publicFallbackRes.mergedDb.settings);
+          }
           if (publicFallbackRes.accessible && publicFallbackRes.mergedDb.settings.gasUrl) {
             targetGasUrl = publicFallbackRes.mergedDb.settings.gasUrl.trim();
           }
@@ -1232,6 +1375,16 @@ export default function App() {
             : await syncPublicViaAppsScript(targetGasUrl, workingDb);
 
           if (gasRes.accessible) {
+            if (
+              !options?.allowWhenSupabase &&
+              !isExplicitSheetsOverrideActive() &&
+              (gasRes.switchedToSupabase ||
+                (gasRes.mergedDb.settings.storageProvider === 'supabase' &&
+                  isSupabaseConfigured(gasRes.mergedDb.settings)))
+            ) {
+              return await adoptDiscoveredSupabaseAndSync(gasRes.mergedDb.settings);
+            }
+
             const finalSheetId = targetSheetId || gasRes.mergedDb.settings.spreadsheetId || '';
             await applySyncedDb(
               {
@@ -1285,6 +1438,15 @@ export default function App() {
           }
           if (token) {
             const result = await syncAllWithGoogleSheet(token, targetSheetId, dbRef.current);
+            if (
+              !options?.allowWhenSupabase &&
+              !isExplicitSheetsOverrideActive() &&
+              (result.switchedToSupabase ||
+                (result.mergedDb.settings.storageProvider === 'supabase' &&
+                  isSupabaseConfigured(result.mergedDb.settings)))
+            ) {
+              return await adoptDiscoveredSupabaseAndSync(result.mergedDb.settings);
+            }
             await applySyncedDb(
               {
                 ...result.mergedDb,
@@ -1320,12 +1482,31 @@ export default function App() {
 
           const pubRes = publicFallbackRes || (await readPublicGoogleSheet(targetSheetId, dbRef.current));
           if (pubRes.accessible) {
+            if (
+              !options?.allowWhenSupabase &&
+              !isExplicitSheetsOverrideActive() &&
+              pubRes.mergedDb.settings.storageProvider === 'supabase' &&
+              isSupabaseConfigured(pubRes.mergedDb.settings)
+            ) {
+              return await adoptDiscoveredSupabaseAndSync(pubRes.mergedDb.settings);
+            }
+
             const discoveredGas = (pubRes.mergedDb.settings.gasUrl || '').trim();
             if (discoveredGas && discoveredGas !== targetGasUrl) {
               const gasRes =
                 isAdminUnlockedRef.current && unlockedAdminPinRef.current
                   ? await syncAdminViaAppsScript(discoveredGas, unlockedAdminPinRef.current, pubRes.mergedDb)
                   : await syncPublicViaAppsScript(discoveredGas, pubRes.mergedDb);
+              if (
+                gasRes.accessible &&
+                !options?.allowWhenSupabase &&
+                !isExplicitSheetsOverrideActive() &&
+                (gasRes.switchedToSupabase ||
+                  (gasRes.mergedDb.settings.storageProvider === 'supabase' &&
+                    isSupabaseConfigured(gasRes.mergedDb.settings)))
+              ) {
+                return await adoptDiscoveredSupabaseAndSync(gasRes.mergedDb.settings);
+              }
               const finalDb = gasRes.accessible ? gasRes.mergedDb : pubRes.mergedDb;
               await applySyncedDb(
                 {
@@ -1440,7 +1621,7 @@ export default function App() {
         setIsSyncingSheet(false);
       }
     },
-    [broadcastSyncedSnapshot]
+    [broadcastSyncedSnapshot, syncFromSupabaseNow]
   );
 
   // Serialized background sync (Supabase when active, otherwise legacy Google Sheets)
@@ -1614,7 +1795,12 @@ export default function App() {
         );
         return;
       }
-      if (res.via === 'gas') {
+      if (res.via === 'supabase') {
+        showToast(
+          `ตรวจพบการเปิดใช้ Supabase เป็นฐานข้อมูลหลักแล้ว — สลับและซิงค์ข้อมูลล่าสุดจาก Supabase สำเร็จ! (${res.staffCount || 0} คน)`,
+          'success'
+        );
+      } else if (res.via === 'gas') {
         if (res.adminSynced === false) {
           showToast(
             `ดึงข้อมูลสำเร็จ แต่เขียนทับ Google Sheet ในสิทธิ์ Admin ไม่สำเร็จ: ${res.error || 'กรุณาตรวจสอบ Code.gs'}`,
@@ -2095,8 +2281,10 @@ export default function App() {
   };
 
   // Full export of ALL local records (workloads, leaves, OT, staff, settings) to Google Sheet
+  // When Supabase is primary, strictly runs as a 1-way Backup Export from live Supabase data without pulling stale Sheet rows back.
   const handleExportAllToGoogleSheet = async (overrideGasUrl?: string, overrideSheetId?: string) => {
     const currentDb = dbRef.current;
+    const sbPrimary = isSupabasePrimaryActive(currentDb.settings);
     const targetSheetId = (overrideSheetId || currentDb.settings.spreadsheetId || '').trim();
     let targetGasUrl = (overrideGasUrl !== undefined ? overrideGasUrl : currentDb.settings.gasUrl || '').trim();
 
@@ -2111,7 +2299,27 @@ export default function App() {
           }
         }
 
-        const preExportRecalc = applyLocalRecalculationToDb(dbRef.current);
+        let authoritativeBaseDb = dbRef.current;
+        if (sbPrimary) {
+          const sbCfg = resolveSupabaseConfig(authoritativeBaseDb.settings);
+          const freshSb = await fetchAllFromSupabase(sbCfg, authoritativeBaseDb.settings);
+          if (freshSb.ok && freshSb.db) {
+            authoritativeBaseDb = {
+              ...freshSb.db,
+              settings: {
+                ...freshSb.db.settings,
+                storageProvider: 'supabase',
+                supabaseUrl: sbCfg.url,
+                supabaseAnonKey: sbCfg.anonKey,
+                spreadsheetId: authoritativeBaseDb.settings.spreadsheetId || freshSb.db.settings.spreadsheetId,
+                spreadsheetUrl: authoritativeBaseDb.settings.spreadsheetUrl || freshSb.db.settings.spreadsheetUrl,
+                gasUrl: authoritativeBaseDb.settings.gasUrl || freshSb.db.settings.gasUrl,
+              },
+            };
+          }
+        }
+
+        const preExportRecalc = applyLocalRecalculationToDb(authoritativeBaseDb);
         const exportSourceDb = preExportRecalc.db;
 
         if (targetGasUrl) {
@@ -2119,10 +2327,11 @@ export default function App() {
             gasUrl: targetGasUrl,
             adminPin: isAdminUnlockedRef.current ? unlockedAdminPinRef.current : undefined,
             db: exportSourceDb,
+            backupFromPrimaryOnly: sbPrimary,
           });
           if (res.ok) {
             const preserveSupabaseMeta =
-              exportSourceDb.settings.storageProvider === 'supabase'
+              sbPrimary || exportSourceDb.settings.storageProvider === 'supabase'
                 ? {
                     storageProvider: 'supabase' as const,
                     supabaseUrl: exportSourceDb.settings.supabaseUrl,
@@ -2130,17 +2339,22 @@ export default function App() {
                     supabaseLastSyncedAt: exportSourceDb.settings.supabaseLastSyncedAt,
                   }
                 : {};
+            const baseResultDb = sbPrimary ? exportSourceDb : res.mergedDb;
             const finalMergedDb: AppDatabase = {
-              ...res.mergedDb,
+              ...baseResultDb,
               settings: {
-                ...res.mergedDb.settings,
+                ...baseResultDb.settings,
+                spreadsheetId: baseResultDb.settings.spreadsheetId || targetSheetId || undefined,
+                gasUrl: targetGasUrl,
                 ...preserveSupabaseMeta,
               },
             };
             dbRef.current = finalMergedDb;
             setDb(finalMergedDb);
             lastSyncEpochRef.current = Date.now();
-            lastSyncedKeyRef.current = `${finalMergedDb.settings.spreadsheetId || targetSheetId}|${targetGasUrl}`;
+            if (!sbPrimary) {
+              lastSyncedKeyRef.current = `${finalMergedDb.settings.spreadsheetId || targetSheetId}|${targetGasUrl}`;
+            }
             setLastSyncedAt(formatSyncTime());
             setSheetConnectionStatus({
               checked: true,
@@ -2157,10 +2371,12 @@ export default function App() {
                 ot: finalMergedDb.ot.length,
               },
             });
-            await broadcastSyncedSnapshot(finalMergedDb);
+            await broadcastSyncedSnapshot(finalMergedDb, sbPrimary ? 'supabase' : 'gas');
             const exportedTotal = res.exportedWorkloads + res.exportedLeaves + res.exportedOt;
             showToast(
-              exportedTotal > 0
+              sbPrimary
+                ? `สำรองข้อมูลจาก Supabase ลง Google Sheet (Backup Only) สำเร็จ! (บุคลากร ${res.staffCount} คน, ภาระงาน ${finalMergedDb.workloads.length} รายการ)`
+                : exportedTotal > 0
                 ? `ส่งออกสำรองข้อมูลขึ้น Google Sheet สำเร็จ! (ภาระงาน +${res.exportedWorkloads}, วันลา +${res.exportedLeaves}, OT +${res.exportedOt}, บุคลากร ${res.staffCount} คน)`
                 : `ซิงค์และส่งออกสำรองข้อมูลทั้งหมดไปยัง Google Sheet เรียบร้อยแล้ว! (บุคลากร ${res.staffCount} คน)`,
               'success'
@@ -2171,9 +2387,11 @@ export default function App() {
           // Fallback to OAuth if logged in
           const token = await getPassiveGoogleToken();
           if (token && targetSheetId) {
-            const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, exportSourceDb);
+            const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, exportSourceDb, {
+              backupFromPrimaryOnly: sbPrimary,
+            });
             const preserveSupabaseMeta =
-              exportSourceDb.settings.storageProvider === 'supabase'
+              sbPrimary || exportSourceDb.settings.storageProvider === 'supabase'
                 ? {
                     storageProvider: 'supabase' as const,
                     supabaseUrl: exportSourceDb.settings.supabaseUrl,
@@ -2181,10 +2399,11 @@ export default function App() {
                     supabaseLastSyncedAt: exportSourceDb.settings.supabaseLastSyncedAt,
                   }
                 : {};
+            const baseOAuthDb = sbPrimary ? exportSourceDb : oauthRes.mergedDb;
             const finalOAuthDb: AppDatabase = {
-              ...oauthRes.mergedDb,
+              ...baseOAuthDb,
               settings: {
-                ...oauthRes.mergedDb.settings,
+                ...baseOAuthDb.settings,
                 ...preserveSupabaseMeta,
               },
             };
@@ -2192,7 +2411,7 @@ export default function App() {
             setDb(finalOAuthDb);
             lastSyncEpochRef.current = Date.now();
             setLastSyncedAt(formatSyncTime());
-            await broadcastSyncedSnapshot(finalOAuthDb);
+            await broadcastSyncedSnapshot(finalOAuthDb, sbPrimary ? 'supabase' : 'oauth');
             setSheetConnectionStatus({
               checked: true,
               ok: true,
@@ -2223,9 +2442,11 @@ export default function App() {
         if (targetSheetId) {
           const token = await getPassiveGoogleToken();
           if (token) {
-            const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, exportSourceDb);
+            const oauthRes = await syncAllWithGoogleSheet(token, targetSheetId, exportSourceDb, {
+              backupFromPrimaryOnly: sbPrimary,
+            });
             const preserveSupabaseMeta =
-              exportSourceDb.settings.storageProvider === 'supabase'
+              sbPrimary || exportSourceDb.settings.storageProvider === 'supabase'
                 ? {
                     storageProvider: 'supabase' as const,
                     supabaseUrl: exportSourceDb.settings.supabaseUrl,
@@ -2233,10 +2454,11 @@ export default function App() {
                     supabaseLastSyncedAt: exportSourceDb.settings.supabaseLastSyncedAt,
                   }
                 : {};
+            const baseOAuthDb = sbPrimary ? exportSourceDb : oauthRes.mergedDb;
             const finalOAuthDb: AppDatabase = {
-              ...oauthRes.mergedDb,
+              ...baseOAuthDb,
               settings: {
-                ...oauthRes.mergedDb.settings,
+                ...baseOAuthDb.settings,
                 ...preserveSupabaseMeta,
               },
             };
@@ -2244,7 +2466,7 @@ export default function App() {
             setDb(finalOAuthDb);
             lastSyncEpochRef.current = Date.now();
             setLastSyncedAt(formatSyncTime());
-            await broadcastSyncedSnapshot(finalOAuthDb);
+            await broadcastSyncedSnapshot(finalOAuthDb, sbPrimary ? 'supabase' : 'oauth');
             setSheetConnectionStatus({ checked: true, ok: true, via: 'oauth', sheetOk: true });
             showToast(
               `ส่งออกข้อมูลขึ้น Google Sheet สำเร็จ! (ส่งขึ้น ${oauthRes.pushedWorkloads} รายการ)`,
@@ -2452,6 +2674,35 @@ export default function App() {
     return status;
   };
 
+  // Propagate storageProvider & public Supabase pointers to legacy Google Sheet Settings + server
+  // so other PCs & Chrome-installed apps automatically migrate over on next boot/sync.
+  const propagateStoragePointersToLegacySheetAndServer = async (nextSettings: SystemSettings) => {
+    if (isServerBackendAvailable()) {
+      void propagateServerMutation('saveSettings', { settings: nextSettings });
+    }
+    const gasUrl = (nextSettings.gasUrl || '').trim();
+    const sheetId = (nextSettings.spreadsheetId || '').trim();
+    const pin = unlockedAdminPinRef.current;
+    if (gasUrl && pin) {
+      const res = await pushStoragePointersViaAppsScript({
+        gasUrl,
+        adminPin: pin,
+        settings: nextSettings,
+      });
+      if (res.ok) return;
+    }
+    if (sheetId) {
+      const token = await getPassiveGoogleToken();
+      if (token) {
+        await pushStoragePointersViaOAuth({
+          accessToken: token,
+          spreadsheetId: sheetId,
+          settings: nextSettings,
+        });
+      }
+    }
+  };
+
   // Save Supabase URL / Anon Key (and optionally switch active storage provider)
   const handleSaveSupabaseConfig = async (
     url: string,
@@ -2470,20 +2721,25 @@ export default function App() {
     const status = await testSupabaseConnection({ url: cleanUrl, anonKey: cleanKey }, baseDb.settings);
     setSupabaseConnectionStatus(status);
 
-    const nextProvider: 'sheets' | 'supabase' =
-      activatePrimary === true && status.ok
-        ? 'supabase'
-        : activatePrimary === false
-        ? 'sheets'
-        : baseDb.settings.storageProvider === 'supabase' && status.ok
-        ? 'supabase'
-        : baseDb.settings.storageProvider || 'sheets';
+    let nextProvider: 'sheets' | 'supabase' | undefined;
+    if (activatePrimary === true && status.ok) {
+      nextProvider = 'supabase';
+      setExplicitSheetsOverrideFlag(false);
+    } else if (activatePrimary === false) {
+      nextProvider = 'sheets';
+      setExplicitSheetsOverrideFlag(true);
+    } else if (baseDb.settings.storageProvider === 'supabase' && status.ok) {
+      nextProvider = 'supabase';
+      setExplicitSheetsOverrideFlag(false);
+    } else if (baseDb.settings.storageProvider) {
+      nextProvider = baseDb.settings.storageProvider;
+    }
 
     const nextSettings: SystemSettings = {
       ...baseDb.settings,
       supabaseUrl: cleanUrl || undefined,
       supabaseAnonKey: cleanKey || undefined,
-      storageProvider: nextProvider,
+      ...(nextProvider ? { storageProvider: nextProvider } : {}),
       ...(nextProvider === 'supabase' ? { supabaseLastSyncedAt: formatSyncTime() } : {}),
     };
     const nextDb: AppDatabase = { ...baseDb, settings: nextSettings };
@@ -2493,14 +2749,12 @@ export default function App() {
     if (status.ok && nextProvider === 'supabase') {
       await saveSupabaseSettings({ url: cleanUrl, anonKey: cleanKey }, nextSettings);
     }
-    if (isServerBackendAvailable()) {
-      void propagateServerMutation('saveSettings', { settings: nextSettings });
-    }
+    await propagateStoragePointersToLegacySheetAndServer(nextSettings);
 
     if (status.ok) {
       showToast(
         nextProvider === 'supabase'
-          ? 'บันทึกและเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักแล้ว'
+          ? 'บันทึกและเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักแล้ว (พร้อมแจ้งให้เครื่องอื่นสลับตามอัตโนมัติ)'
           : 'บันทึกการตั้งค่า Supabase สำเร็จและเชื่อมต่อได้ปกติ',
         'success'
       );
@@ -2532,6 +2786,8 @@ export default function App() {
         showToast(status.error || 'กรุณาสร้างตารางใน Supabase ให้ครบ 6 ตารางก่อนสลับโหมด', 'error');
         return;
       }
+      setExplicitSheetsOverrideFlag(false);
+      saveLocalSupabaseConfig(cfg);
       const nextSettings: SystemSettings = {
         ...baseDb.settings,
         storageProvider: 'supabase',
@@ -2555,18 +2811,18 @@ export default function App() {
         lastSupabaseSyncKeyRef.current = `${cfg.url}|${cfg.anonKey}`;
         setLastSyncedAt(formatSyncTime());
         await broadcastSyncedSnapshot(finalDb, 'supabase');
+        await propagateStoragePointersToLegacySheetAndServer(finalDb.settings);
       } else {
         const nextDb = { ...baseDb, settings: nextSettings };
         dbRef.current = nextDb;
         setDb(nextDb);
-        if (isServerBackendAvailable()) {
-          void propagateServerMutation('saveSettings', { settings: nextSettings });
-        }
+        await propagateStoragePointersToLegacySheetAndServer(nextSettings);
       }
-      showToast('สลับฐานข้อมูลหลักเป็น Supabase (PostgreSQL) เรียบร้อยแล้ว', 'success');
+      showToast('สลับฐานข้อมูลหลักเป็น Supabase (PostgreSQL) และอัปเดตตัวชี้ให้เครื่องอื่นเรียบร้อยแล้ว', 'success');
       return;
     }
 
+    setExplicitSheetsOverrideFlag(true);
     const nextSettings: SystemSettings = {
       ...baseDb.settings,
       storageProvider: 'sheets',
@@ -2574,9 +2830,7 @@ export default function App() {
     const nextDb = { ...baseDb, settings: nextSettings };
     dbRef.current = nextDb;
     setDb(nextDb);
-    if (isServerBackendAvailable()) {
-      void propagateServerMutation('saveSettings', { settings: nextSettings });
-    }
+    await propagateStoragePointersToLegacySheetAndServer(nextSettings);
     showToast('สลับกลับไปใช้ Google Sheets เป็นฐานข้อมูลหลักแล้ว', 'info');
   };
 
@@ -2654,6 +2908,7 @@ export default function App() {
     migratedDb: AppDatabase
   ): Promise<void> => {
     saveLocalSupabaseConfig(cfg);
+    setExplicitSheetsOverrideFlag(false);
     const nextSettings: SystemSettings = {
       ...migratedDb.settings,
       storageProvider: 'supabase',
@@ -2694,7 +2949,8 @@ export default function App() {
       },
     });
     await broadcastSyncedSnapshot(finalDb, 'supabase');
-    showToast('ย้ายข้อมูลครบถ้วน และเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักแล้ว!', 'success');
+    await propagateStoragePointersToLegacySheetAndServer(finalDb.settings);
+    showToast('ย้ายข้อมูลครบถ้วน และเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักทุกเครื่องแล้ว!', 'success');
   };
 
   // Handler: Save Daily Workload
