@@ -40,6 +40,7 @@ import {
   LineAutoReportDayMode,
   LineTargetGroup,
   LineReportSchedule,
+  LineReportDayRule,
   DEFAULT_LINE_TARGET_GROUPS,
   DEFAULT_LINE_SCHEDULES,
   normalizeLineTimeString,
@@ -7377,6 +7378,7 @@ export const configureLineViaServerProxy = async (params: {
   boobyOwnerName?: string;
   boobyOwnerUserId?: string;
   boobyGroupMentionOnly?: boolean;
+  clearQuotaPause?: boolean;
   gasUrl?: string;
   adminPin?: string;
 }): Promise<{
@@ -7443,6 +7445,7 @@ export const configureLineAutomationViaAppsScript = async (params: {
     boobyOwnerName?: string;
     boobyOwnerUserId?: string;
     boobyGroupMentionOnly?: boolean;
+    clearQuotaPause?: boolean;
   };
   db: AppDatabase;
   expectedDirtyVersion?: number;
@@ -7569,6 +7572,7 @@ export const sendLineDailyCensusNowViaAppsScript = async (params: {
   targetIds?: string[];
   date?: string;
   shift?: string;
+  dayRule?: LineReportDayRule;
   reportDayMode?: LineAutoReportDayMode;
   message?: string;
   missingNoticeText?: string;
@@ -7595,6 +7599,7 @@ export const sendLineDailyCensusNowViaAppsScript = async (params: {
     targetIds,
     date,
     shift,
+    dayRule,
     reportDayMode,
     message,
     missingNoticeText,
@@ -7620,6 +7625,7 @@ export const sendLineDailyCensusNowViaAppsScript = async (params: {
           ...(targetIds && targetIds.length > 0 ? { targetIds } : {}),
           ...(date ? { date } : {}),
           ...(shift ? { shift } : {}),
+          ...(dayRule ? { dayRule } : {}),
           ...(reportDayMode ? { reportDayMode } : {}),
           ...(message ? { message } : {}),
           ...(missingNoticeText ? { missingNoticeText } : {}),

@@ -176,10 +176,10 @@ function setupOpdDatabase() {
         ['Line_Auto_Report_Day', 'TODAY'],
         ['Line_Auto_Shift', 'ในเวลา 08:00-16:00'],
         ['Line_Target_Id', DEFAULT_LINE_GROUP_ID],
-        ['Line_Target_Groups', JSON.stringify([{ id: DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true }])],
+        ['Line_Target_Groups', JSON.stringify([{ id: DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true, reportScope: 'ALL_SHIFTS' }])],
         ['Line_Schedules', JSON.stringify(DEFAULT_LINE_SCHEDULES)],
         ['Line_Send_As_Image', 'true'],
-        ['Line_Send_Format', 'BOTH'],
+        ['Line_Send_Format', 'IMAGE_ONLY'],
         ['Booby_Owner_Name', 'คุณทรงยศ'],
         ['Booby_Owner_User_ID', ''],
         ['Booby_Group_Mention_Only', 'true']
@@ -1613,7 +1613,7 @@ function writeSettingsToSheet_(settings) {
     : String(existingMap['Line_Target_Id'] || DEFAULT_LINE_GROUP_ID).trim();
   var lineTargetGroupsVal = Array.isArray(settings.lineTargetGroups)
     ? JSON.stringify(settings.lineTargetGroups)
-    : (existingMap['Line_Target_Groups'] || JSON.stringify([{ id: lineTargetIdVal || DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true }]));
+    : (existingMap['Line_Target_Groups'] || JSON.stringify([{ id: lineTargetIdVal || DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true, reportScope: 'ALL_SHIFTS' }]));
   var lineSchedulesVal = Array.isArray(settings.lineSchedules)
     ? JSON.stringify(settings.lineSchedules)
     : (existingMap['Line_Schedules'] || JSON.stringify(DEFAULT_LINE_SCHEDULES));
@@ -3676,7 +3676,56 @@ function getLineSchedulesFromSettingsMap_(settingsMap) {
   });
 }
 
-function resolveLineTargetIdsGas_(settingsMap, explicitTargetIds, explicitTargetId) {
+function normalizeLineGroupReportScopeGas_(rawScope, groupName) {
+  var s = String(rawScope || '').trim().toUpperCase();
+  if (s === 'AFTER_HOURS_AND_HOLIDAYS' || s === 'AFTER_HOURS' || s === 'OT_AND_HOLIDAY') {
+    return 'AFTER_HOURS_AND_HOLIDAYS';
+  }
+  if (s === 'IN_TIME_ONLY' || s === 'IN_TIME') {
+    return 'IN_TIME_ONLY';
+  }
+  if (s === 'ALL_SHIFTS' || s === 'ALL') {
+    return 'ALL_SHIFTS';
+  }
+  if (String(groupName || '').indexOf('เวรตรวจการ') !== -1) {
+    return 'AFTER_HOURS_AND_HOLIDAYS';
+  }
+  return 'ALL_SHIFTS';
+}
+
+function isAfterHoursOrHolidayScheduleGas_(scheduleOrShift) {
+  var dayRule = '';
+  var shiftStr = '';
+  if (scheduleOrShift && typeof scheduleOrShift === 'object') {
+    dayRule = String(scheduleOrShift.dayRule || '').trim().toUpperCase();
+    shiftStr = String(scheduleOrShift.shift || '');
+  } else {
+    shiftStr = String(scheduleOrShift || '');
+  }
+  if (dayRule === 'WEEKENDS_AND_HOLIDAYS') return true;
+  var shiftNorm = shiftStr.replace(/\s+/g, ' ').trim();
+  if (
+    shiftNorm.indexOf('นอกเวลา') !== -1 ||
+    shiftNorm.indexOf('16:00-20:00') !== -1 ||
+    shiftNorm.indexOf('08:00-12:00') !== -1 ||
+    shiftNorm.indexOf('วันหยุด') !== -1 ||
+    /^OT\b/i.test(shiftNorm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function doesLineGroupMatchScheduleGas_(group, scheduleOrShift) {
+  if (!group || group.enabled === false) return false;
+  var scope = normalizeLineGroupReportScopeGas_(group.reportScope, group.name);
+  if (scope === 'ALL_SHIFTS') return true;
+  var isAfterHours = isAfterHoursOrHolidayScheduleGas_(scheduleOrShift);
+  if (scope === 'AFTER_HOURS_AND_HOLIDAYS') return isAfterHours;
+  return !isAfterHours;
+}
+
+function resolveLineTargetIdsGas_(settingsMap, explicitTargetIds, explicitTargetId, scheduleOrShift) {
   var seen = {};
   var out = [];
   var add = function(id) {
@@ -3688,17 +3737,24 @@ function resolveLineTargetIdsGas_(settingsMap, explicitTargetIds, explicitTarget
   };
   if (Array.isArray(explicitTargetIds) && explicitTargetIds.length > 0) {
     explicitTargetIds.forEach(add);
+    return out;
   }
-  if (out.length === 0 && explicitTargetId) {
+  if (explicitTargetId) {
     add(explicitTargetId);
+    return out;
   }
-  if (out.length === 0 && settingsMap && settingsMap['Line_Target_Groups']) {
+  if (settingsMap && settingsMap['Line_Target_Groups']) {
     try {
       var groups = JSON.parse(settingsMap['Line_Target_Groups']);
-      if (Array.isArray(groups)) {
+      if (Array.isArray(groups) && groups.length > 0) {
         groups.forEach(function(g) {
-          if (g && g.enabled !== false && g.id) add(g.id);
+          if (g && g.id) {
+            if (!scheduleOrShift || doesLineGroupMatchScheduleGas_(g, scheduleOrShift)) {
+              if (g.enabled !== false) add(g.id);
+            }
+          }
         });
+        return out;
       }
     } catch (e) {}
   }
@@ -4164,7 +4220,7 @@ function normalizeLineSendFormatGas_(rawFmt, legacySendAsImage) {
   if (s === 'TEXT_ONLY' || s === 'TEXT') return 'TEXT_ONLY';
   if (s === 'BOTH') return 'BOTH';
   if (legacySendAsImage === false) return 'TEXT_ONLY';
-  return 'BOTH';
+  return 'IMAGE_ONLY';
 }
 
 function pushLineMessageGas_(channelAccessToken, targetIdsInput, text, imageUrl, previewImageUrl, sendFormat, allowTextFallbackOnMissingImg, missingNoticeText) {
@@ -4192,13 +4248,7 @@ function pushLineMessageGas_(channelAccessToken, targetIdsInput, text, imageUrl,
     if (messages.length === 0) {
       return { ok: false, error: 'เลือกส่งเฉพาะรูปภาพ (.jpeg) แต่ไม่สามารถสร้างหรืออัปโหลดภาพขึ้น Google Drive ได้' };
     }
-    var cleanMissingNotice = String(missingNoticeText || '').trim();
-    if (cleanMissingNotice) {
-      messages.push({
-        type: 'text',
-        text: cleanMissingNotice.length > 4950 ? cleanMissingNotice.slice(0, 4900) : cleanMissingNotice
-      });
-    }
+    // Strict 1-message quota saver: never append an extra text bubble in IMAGE_ONLY mode
   } else if ((fmt !== 'IMAGE_ONLY' || (allowTextFallbackOnMissingImg && messages.length === 0)) && String(text || '').trim()) {
     messages.push({ type: 'text', text: String(text || '') });
   }
@@ -6602,11 +6652,6 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
   }
 
   var token = String(PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN') || '').trim();
-  var targetIds = resolveLineTargetIdsGas_(
-    settingsMap,
-    extraPayload && extraPayload.targetIds,
-    extraPayload && extraPayload.targetId
-  );
   var reportDayMode = String(
     (specificSchedule && specificSchedule.reportDayMode) ||
     (extraPayload && extraPayload.reportDayMode) ||
@@ -6619,6 +6664,20 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
     settingsMap['Line_Auto_Shift'] ||
     'ในเวลา 08:00-16:00'
   ).trim() || 'ในเวลา 08:00-16:00';
+  var dayRuleFilter = String(
+    (specificSchedule && specificSchedule.dayRule) ||
+    (extraPayload && extraPayload.dayRule) ||
+    ''
+  ).trim();
+  var targetIds = resolveLineTargetIdsGas_(
+    settingsMap,
+    extraPayload && extraPayload.targetIds,
+    extraPayload && extraPayload.targetId,
+    { shift: shiftFilter, dayRule: dayRuleFilter }
+  );
+  if (targetIds.length === 0) {
+    return { success: true, skipped: true, reason: 'No enabled LINE groups match schedule scope (' + shiftFilter + ')' };
+  }
 
   var bkk = getBangkokDatePartsGas_(new Date());
   var bkkMonth = bkk.ymd.slice(0, 7);
@@ -6690,10 +6749,7 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
     extraMsg.indexOf('0 คลินิก') !== -1
   );
 
-  var isInTimeShiftGas = (shiftFilter.replace(/\s+/g, ' ').trim() === 'ในเวลา 08:00-16:00');
-  var missingNoticeText = (resolvedSendFormat === 'IMAGE_ONLY' && isInTimeShiftGas)
-    ? (buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) || String((extraPayload && extraPayload.missingNoticeText) || '').trim())
-    : '';
+  var missingNoticeText = '';
 
   var imageUrl = '';
   var previewImageUrl = '';
@@ -6957,8 +7013,15 @@ function configureLineAutomationFromApi_(payload) {
   var shift = String(payload.shift || 'ในเวลา 08:00-16:00').trim() || 'ในเวลา 08:00-16:00';
   var targetId = String(payload.targetId || DEFAULT_LINE_GROUP_ID).trim();
   var targetGroups = Array.isArray(payload.targetGroups) && payload.targetGroups.length > 0
-    ? payload.targetGroups
-    : [{ id: targetId || DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true }];
+    ? payload.targetGroups.map(function(g) {
+        return {
+          id: String((g && g.id) || '').trim(),
+          name: g && g.name ? String(g.name).trim() : '',
+          enabled: !g || g.enabled !== false,
+          reportScope: normalizeLineGroupReportScopeGas_(g && g.reportScope, g && g.name)
+        };
+      }).filter(function(g) { return g.id; })
+    : [{ id: targetId || DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true, reportScope: 'ALL_SHIFTS' }];
   var schedules = Array.isArray(payload.schedules) && payload.schedules.length > 0
     ? payload.schedules
     : DEFAULT_LINE_SCHEDULES;
@@ -6973,6 +7036,9 @@ function configureLineAutomationFromApi_(payload) {
     PropertiesService.getScriptProperties().deleteProperty('LINE_CHANNEL_ACCESS_TOKEN');
   } else if (incomingToken) {
     PropertiesService.getScriptProperties().setProperty('LINE_CHANNEL_ACCESS_TOKEN', incomingToken);
+  }
+  if (payload.clearQuotaPause) {
+    PropertiesService.getScriptProperties().deleteProperty('LINE_QUOTA_EXCEEDED_MONTH');
   }
 
   var hasToken = Boolean(String(PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN') || '').trim());
@@ -7046,7 +7112,10 @@ function sendDailyCensusToLineNowFromApi_(payload) {
   var settingsMap = readSettingsMapGas_();
   var token = String(payload.channelAccessToken || '').trim() ||
     String(PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN') || '').trim();
-  var targetIds = resolveLineTargetIdsGas_(settingsMap, payload.targetIds, payload.targetId);
+  var targetIds = resolveLineTargetIdsGas_(settingsMap, payload.targetIds, payload.targetId, {
+    shift: String(payload.shift || settingsMap['Line_Auto_Shift'] || 'ในเวลา 08:00-16:00').trim(),
+    dayRule: String(payload.dayRule || '').trim()
+  });
 
   if (payload.channelAccessToken) {
     PropertiesService.getScriptProperties().setProperty('LINE_CHANNEL_ACCESS_TOKEN', String(payload.channelAccessToken).trim());
@@ -7073,10 +7142,7 @@ function sendDailyCensusToLineNowFromApi_(payload) {
     legacyImgPref
   );
 
-  var isInTimeNow = (shiftFilter.replace(/\s+/g, ' ').trim() === 'ในเวลา 08:00-16:00');
-  var missingNoticeText = (sendFormat === 'IMAGE_ONLY' && isInTimeNow)
-    ? (buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) || String(payload.missingNoticeText || '').trim())
-    : '';
+  var missingNoticeText = '';
 
   var imageUrl = '';
   var previewImageUrl = '';
@@ -7268,7 +7334,7 @@ function setupLineDailyTrigger0359Ui() {
     ['Line_Target_Id', targetId],
     ['Line_Schedules', schedulesJson],
     ['Line_Send_As_Image', 'true'],
-    ['Line_Send_Format', settingsMap['Line_Send_Format'] || 'BOTH'],
+    ['Line_Send_Format', settingsMap['Line_Send_Format'] || 'IMAGE_ONLY'],
     ['Line_Channel_Token_Set', 'true']
   ]);
   var updatedMap = readSettingsMapGas_();

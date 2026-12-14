@@ -69,7 +69,14 @@ export const INITIAL_SETTINGS: SystemSettings = {
   lineAutoReportDayMode: 'TODAY',
   lineAutoShift: 'ในเวลา 08:00-16:00',
   lineTargetId: DEFAULT_LINE_GROUP_ID,
-  lineTargetGroups: [{ id: DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true }],
+  lineTargetGroups: [
+    {
+      id: DEFAULT_LINE_GROUP_ID,
+      name: 'หัวหน้าห้องตรวจ OPD',
+      enabled: true,
+      reportScope: 'ALL_SHIFTS',
+    },
+  ],
   lineSchedules: [
     {
       id: 'sch-regular',
@@ -103,6 +110,7 @@ export const INITIAL_SETTINGS: SystemSettings = {
     },
   ],
   lineSendAsImage: true,
+  lineSendFormat: 'IMAGE_ONLY',
   lineChannelTokenSet: false,
 };
 

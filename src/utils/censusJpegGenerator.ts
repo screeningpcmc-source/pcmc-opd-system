@@ -25,6 +25,9 @@ export interface RenderCensusJpegOptions {
   date: string;
   shiftFilter?: 'ALL' | WorkShift | string;
   premiumSubClinics?: string[];
+  missingInTimeClinics?: string[];
+  reportedInTimeCount?: number;
+  expectedInTimeCount?: number;
 }
 
 interface TableRowVisual {
@@ -303,6 +306,27 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
   const thaiDate = formatThaiFullDate(options.date);
   const printedAt = formatThaiDateTime(new Date().toISOString());
 
+  const missingList = Array.isArray(options.missingInTimeClinics)
+    ? options.missingInTimeClinics.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  const missingJoinedLines: string[] = [];
+  if (missingList.length > 0) {
+    const items = missingList.map((c, idx) => `${idx + 1}. ${c}`);
+    let curLine = '';
+    items.forEach((it) => {
+      const candidate = curLine ? `${curLine}   •   ${it}` : it;
+      if (candidate.length > 135 && curLine) {
+        missingJoinedLines.push(curLine);
+        curLine = it;
+      } else {
+        curLine = candidate;
+      }
+    });
+    if (curLine) missingJoinedLines.push(curLine);
+  }
+  const missingBannerH =
+    missingJoinedLines.length > 0 ? 34 + missingJoinedLines.length * 20 + 14 : 0;
+
   const width = 1600;
   const padX = 28;
   const tableWidth = width - padX * 2; // 1544
@@ -312,7 +336,7 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
   const totalH = 40;
   const footerH = 100;
   const bodyRowsCount = Math.max(1, rows.length);
-  const height = headerH + colHeaderH + bodyRowsCount * rowH + totalH + footerH + 24;
+  const height = headerH + colHeaderH + bodyRowsCount * rowH + totalH + missingBannerH + footerH + 24;
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
@@ -592,8 +616,39 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
     tx += col.w;
   });
 
+  let postTableY = curY + totalH;
+  if (missingJoinedLines.length > 0) {
+    const boxTop = postTableY + 10;
+    const boxH = 30 + missingJoinedLines.length * 20;
+    ctx.fillStyle = '#fffbeb';
+    ctx.fillRect(padX, boxTop, tableWidth, boxH);
+    ctx.strokeStyle = '#f59e0b';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padX, boxTop, tableWidth, boxH);
+
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.font = fontBold;
+    ctx.fillStyle = '#92400e';
+    const completenessNote =
+      typeof options.expectedInTimeCount === 'number' && options.expectedInTimeCount > 0
+        ? ` (รายงานแล้ว ${options.reportedInTimeCount ?? 0}/${options.expectedInTimeCount} แผนก)`
+        : '';
+    ctx.fillText(
+      `⏳ แจ้งเตือนแผนกในเวลาราชการที่ยังไม่รายงาน (${missingList.length} แผนก)${completenessNote}:`,
+      padX + 12,
+      boxTop + 15
+    );
+    ctx.font = '13px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
+    ctx.fillStyle = '#78350f';
+    missingJoinedLines.forEach((lineTxt, lIdx) => {
+      ctx.fillText(truncateText(ctx, lineTxt, tableWidth - 24), padX + 12, boxTop + 36 + lIdx * 20);
+    });
+    postTableY = boxTop + boxH;
+  }
+
   // Signature lines matching Image 4
-  const sigY = curY + totalH + 54;
+  const sigY = postTableY + 54;
   ctx.strokeStyle = '#64748b';
   ctx.lineWidth = 1;
   ctx.font = fontRegular;

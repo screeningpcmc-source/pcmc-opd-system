@@ -36,8 +36,11 @@ import {
   LineReportSchedule,
   LineReportDayRule,
   LineSendFormat,
+  LineGroupReportScope,
   resolveLineSendFormat,
   normalizeLineTimeString,
+  normalizeLineGroupReportScope,
+  filterLineTargetsForSchedule,
   DEFAULT_BOOBY_OWNER_NAME
 } from '../types';
 import {
@@ -59,7 +62,11 @@ import {
   SUPABASE_TABLE_LABELS,
 } from '../services/supabaseSchemaSql';
 import { formatThaiShortDate, getLocalTodayIso } from '../utils/thaiDate';
-import { buildDailyCensusLineMessage, resolveLineAutoReportDate } from '../utils/lineReport';
+import {
+  buildDailyCensusLineMessage,
+  estimateMonthlyLineQuotaUsage,
+  resolveLineAutoReportDate,
+} from '../utils/lineReport';
 import { getHolidaysForYear } from '../utils/thaiHolidays';
 import {
   verifyAdminPinWithOwner,
@@ -157,6 +164,7 @@ interface AdminPanelTabProps {
     boobyOwnerName?: string;
     boobyOwnerUserId?: string;
     boobyGroupMentionOnly?: boolean;
+    clearQuotaPause?: boolean;
   }) => Promise<{
     ok: boolean;
     error?: string;
@@ -169,6 +177,7 @@ interface AdminPanelTabProps {
     targetIds?: string[];
     date?: string;
     shift?: string;
+    dayRule?: LineReportDayRule;
     reportDayMode?: LineAutoReportDayMode;
     message?: string;
     imageDataUrl?: string;
@@ -387,14 +396,19 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     settings.lineTargetId || DEFAULT_LINE_GROUP_ID
   );
   const [lineTargetGroups, setLineTargetGroups] = useState<LineTargetGroup[]>(() =>
-    settings.lineTargetGroups && settings.lineTargetGroups.length > 0
+    (settings.lineTargetGroups && settings.lineTargetGroups.length > 0
       ? settings.lineTargetGroups
       : settings.lineTargetId && settings.lineTargetId.trim() !== DEFAULT_LINE_GROUP_ID
-      ? [{ id: settings.lineTargetId.trim(), name: 'กลุ่ม LINE หลัก', enabled: true }]
-      : DEFAULT_LINE_TARGET_GROUPS.map((g) => ({ ...g }))
+      ? [{ id: settings.lineTargetId.trim(), name: 'กลุ่ม LINE หลัก', enabled: true, reportScope: 'ALL_SHIFTS' as LineGroupReportScope }]
+      : DEFAULT_LINE_TARGET_GROUPS
+    ).map((g) => ({
+      ...g,
+      reportScope: normalizeLineGroupReportScope(g.reportScope, g.name),
+    }))
   );
   const [newLineGroupId, setNewLineGroupId] = useState<string>('');
   const [newLineGroupName, setNewLineGroupName] = useState<string>('');
+  const [newLineGroupScope, setNewLineGroupScope] = useState<LineGroupReportScope>('ALL_SHIFTS');
   const [lineSchedules, setLineSchedules] = useState<LineReportSchedule[]>(() =>
     settings.lineSchedules && settings.lineSchedules.length > 0
       ? settings.lineSchedules.map((s) => ({
@@ -458,9 +472,16 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     setLineAutoShift(settings.lineAutoShift || 'ในเวลา 08:00-16:00');
     setLineTargetId(settings.lineTargetId || DEFAULT_LINE_GROUP_ID);
     if (settings.lineTargetGroups && settings.lineTargetGroups.length > 0) {
-      setLineTargetGroups(settings.lineTargetGroups);
+      setLineTargetGroups(
+        settings.lineTargetGroups.map((g) => ({
+          ...g,
+          reportScope: normalizeLineGroupReportScope(g.reportScope, g.name),
+        }))
+      );
     } else if (settings.lineTargetId && settings.lineTargetId.trim() !== DEFAULT_LINE_GROUP_ID) {
-      setLineTargetGroups([{ id: settings.lineTargetId.trim(), name: 'กลุ่ม LINE หลัก', enabled: true }]);
+      setLineTargetGroups([
+        { id: settings.lineTargetId.trim(), name: 'กลุ่ม LINE หลัก', enabled: true, reportScope: 'ALL_SHIFTS' },
+      ]);
     } else {
       setLineTargetGroups(DEFAULT_LINE_TARGET_GROUPS.map((g) => ({ ...g })));
     }
@@ -533,6 +554,38 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     return single ? [single] : [DEFAULT_LINE_GROUP_ID];
   }, [lineTargetGroups, lineTargetId]);
 
+  const monthlyQuotaEstimate = useMemo(
+    () =>
+      estimateMonthlyLineQuotaUsage({
+        schedules: lineSchedules,
+        groups: lineTargetGroups,
+        sendFormat: lineSendFormat,
+        customHolidays: settings.customHolidays || [],
+      }),
+    [lineSchedules, lineTargetGroups, lineSendFormat, settings.customHolidays]
+  );
+
+  const handleApplyFreeTierQuotaPreset = () => {
+    setLineAutoEnabled(true);
+    setLineSchedules(DEFAULT_LINE_SCHEDULES.map((s) => ({ ...s, sendAsImage: true })));
+    setLineAutoTime('15:55');
+    setLineAutoReportDayMode('TODAY');
+    setLineAutoShift('ในเวลา 08:00-16:00');
+    setLineSendFormat('IMAGE_ONLY');
+    setLineTargetGroups((prev) =>
+      prev.map((g) => ({
+        ...g,
+        reportScope: (g.name || '').includes('เวรตรวจการ')
+          ? 'AFTER_HOURS_AND_HOLIDAYS'
+          : normalizeLineGroupReportScope(g.reportScope, g.name),
+      }))
+    );
+    setLineActionFeedback({
+      type: 'success',
+      text: 'ปรับค่าแนะนำโหมดประหยัดโควต้า (ส่งเฉพาะภาพ .JPEG 1 ข้อความ/รอบ) เรียบร้อยแล้ว — กด "บันทึกและตั้งเวลาอัตโนมัติ" เพื่อใช้งานจริง',
+    });
+  };
+
   const handleSaveLineAutomation = async () => {
     setLineActionFeedback(null);
     const cleanedGroups: LineTargetGroup[] = (
@@ -544,6 +597,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
         id: (g.id || '').trim(),
         name: (g.name || '').trim() || undefined,
         enabled: Boolean(g.enabled),
+        reportScope: normalizeLineGroupReportScope(g.reportScope, g.name),
       }))
       .filter((g) => g.id);
 
@@ -665,12 +719,18 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
 
   const handleTestSendLineNow = async (overrideSched?: LineReportSchedule) => {
     setLineActionFeedback(null);
-    const targetIds = activeLineTargetIds;
+    const targetDayMode = overrideSched?.reportDayMode || lineAutoReportDayMode;
+    const targetShift = overrideSched?.shift || lineAutoShift;
+    const targetIds = overrideSched
+      ? filterLineTargetsForSchedule(lineTargetGroups, lineTargetId, overrideSched)
+      : filterLineTargetsForSchedule(lineTargetGroups, lineTargetId, { shift: targetShift });
     const cleanTargetId = targetIds[0] || DEFAULT_LINE_GROUP_ID;
     if (targetIds.length === 0) {
       setLineActionFeedback({
-        type: 'error',
-        text: 'กรุณาระบุและเปิดใช้งาน LINE Group ID อย่างน้อย 1 กลุ่มก่อนทดสอบส่ง',
+        type: 'info',
+        text: overrideSched
+          ? `รอบ "${overrideSched.label}" ไม่มีกลุ่ม LINE ที่เปิดรับรายงานในช่วงเวลานี้ (ระบบจึงข้ามการส่งอัตโนมัติเพื่อประหยัดโควต้า)`
+          : 'กรุณาระบุและเปิดใช้งาน LINE Group ID อย่างน้อย 1 กลุ่มก่อนทดสอบส่ง',
       });
       return;
     }
@@ -696,8 +756,6 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       return;
     }
     if (!onSendLineReportNow) return;
-    const targetDayMode = overrideSched?.reportDayMode || lineAutoReportDayMode;
-    const targetShift = overrideSched?.shift || lineAutoShift;
     const targetDate = resolveLineAutoReportDate(workloads, targetDayMode);
     const msgText =
       lineSendFormat === 'IMAGE_ONLY'
@@ -720,6 +778,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
         targetIds,
         date: targetDate,
         shift: targetShift,
+        ...(overrideSched?.dayRule ? { dayRule: overrideSched.dayRule } : {}),
         reportDayMode: targetDayMode,
         message: msgText,
         sendAsImage: lineSendAsImage,
@@ -3711,16 +3770,28 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             /429|monthly limit|โควต้าส่งข้อความ Push รายเดือน/i.test(lastSt);
           if (!isQuotaFull) return null;
           return (
-            <div className="p-3 rounded-xl bg-red-50 border border-red-200 flex items-start gap-2.5 text-xs text-red-900">
-              <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-              <div className="space-y-0.5">
-                <div className="font-bold">
-                  โควต้าส่งข้อความ Push รายเดือนของ LINE OA เต็มแล้ว (HTTP 429)
-                  {qLimit !== null && qUsed !== null ? ` — ใช้ครบ ${qUsed}/${qLimit} ข้อความ` : ''}
+            <div className="p-3.5 rounded-xl bg-red-50 border border-red-200 flex flex-col gap-2 text-xs text-red-900">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="space-y-1 flex-1">
+                  <div className="font-bold">
+                    โควต้าส่งข้อความ Push รายเดือนของ LINE OA เต็มแล้ว (HTTP 429)
+                    {qLimit !== null && qUsed !== null ? ` — ใช้ครบ ${qUsed}/${qLimit} ข้อความ` : ''}
+                  </div>
+                  <p className="text-[11px] text-red-800/90 leading-relaxed">
+                    LINE OA แพ็กเกจฟรีจำกัด Push ได้สูงสุด {qLimit !== null ? qLimit.toLocaleString() : '200'} ข้อความ/เดือน (สาเหตุหลักที่เต็มเร็วเกิดจากการส่ง &quot;รูป + ข้อความ&quot; = 2 ข้อความ/รอบ และส่งทุกรอบเข้าทุกกลุ่ม)
+                    ระบบได้พักการส่งอัตโนมัติในเดือนนี้และจะ<strong>เริ่มส่งใหม่อัตโนมัติวันที่ 1 เดือนถัดไป</strong> • <strong>การพิมพ์ถาม-ตอบกับ @บูบี้ ในกลุ่มยังใช้งานได้ฟรีไม่จำกัด</strong>
+                  </p>
                 </div>
-                <p className="text-[11px] text-red-800/90">
-                  แพ็กเกจฟรีของ LINE Official Account ส่งข้อความแบบ Push ได้สูงสุด 200 ข้อความ/เดือน ระบบได้พักการส่งอัตโนมัติชั่วคราวในเดือนนี้เพื่อป้องกันการยิงซ้ำ โควต้าจะรีเซ็ตในวันที่ 1 เดือนถัดไป (หรืออัปเกรดแพ็กเกจใน LINE OA Manager) • <strong>การพิมพ์ถาม-ตอบกับ @บูบี้ ในกลุ่มยังใช้งานได้ฟรีตามปกติ</strong>
-                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 pl-6">
+                <button
+                  type="button"
+                  onClick={handleApplyFreeTierQuotaPreset}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] font-bold cursor-pointer"
+                >
+                  ปรับเป็นโหมดประหยัดโควต้า (~{monthlyQuotaEstimate.totalMessages <= 100 ? monthlyQuotaEstimate.totalMessages : 85} ข้อความ/เดือน — ไม่เกินลิมิตฟรี)
+                </button>
               </div>
             </div>
           );
@@ -3760,10 +3831,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                     'กลุ่ม LINE ใหม่'
                   ).trim();
                   if (!detectedId) return;
+                  const inferredScope = normalizeLineGroupReportScope(undefined, detectedName);
                   setLineTargetId(detectedId);
                   setLineTargetGroups((prev) => [
                     ...prev,
-                    { id: detectedId, name: detectedName, enabled: true },
+                    { id: detectedId, name: detectedName, enabled: true, reportScope: inferredScope },
                   ]);
                 }}
                 className="px-3 py-1 rounded-lg bg-cyan-700 hover:bg-cyan-800 text-white text-[11px] font-bold cursor-pointer"
@@ -3808,17 +3880,10 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             </label>
             <button
               type="button"
-              onClick={() => {
-                setLineAutoEnabled(true);
-                setLineSchedules(DEFAULT_LINE_SCHEDULES.map((s) => ({ ...s })));
-                setLineAutoTime('15:55');
-                setLineAutoReportDayMode('TODAY');
-                setLineAutoShift('ในเวลา 08:00-16:00');
-                setLineSendFormat('BOTH');
-              }}
+              onClick={handleApplyFreeTierQuotaPreset}
               className="px-3 py-1 rounded-lg bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-50 text-[11px] font-bold cursor-pointer"
             >
-              ตั้งค่าแนะนำ 3 รอบ (15:55 / 20:00 / 12:30 น.)
+              ตั้งค่าประหยัดโควต้าฟรี 3 รอบ (15:55 / 20:00 / 12:30 น.)
             </button>
           </div>
 
@@ -3982,84 +4047,148 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
           {/* Multi-Group Target Manager */}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 pt-2 border-t border-emerald-100">
             <div className="md:col-span-7 space-y-2">
-              <label className="block text-[11px] font-bold text-gray-800">
-                กลุ่ม LINE ปลายทาง (ส่งพร้อมกันได้หลายกลุ่ม — เลือกติ๊กกลุ่มที่ต้องการส่ง) *
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="block text-[11px] font-bold text-gray-800">
+                  กลุ่ม LINE ปลายทาง &amp; ช่วงเวลาที่ให้ส่งเข้าแต่ละกลุ่ม *
+                </label>
+                {!lineTargetGroups.some((g) => (g.name || '').includes('เวรตรวจการ')) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewLineGroupName('พยาบาลเวรตรวจการ');
+                      setNewLineGroupScope('AFTER_HOURS_AND_HOLIDAYS');
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-[10.5px] font-bold cursor-pointer"
+                  >
+                    + เตรียมเพิ่มกลุ่ม &quot;พยาบาลเวรตรวจการ&quot; (เฉพาะนอกเวลา/วันหยุด)
+                  </button>
+                )}
+              </div>
 
               <div className="space-y-1.5">
-                {lineTargetGroups.map((grp, gIdx) => (
-                  <div
-                    key={`${grp.id}-${gIdx}`}
-                    className="flex items-center gap-2 bg-white rounded-lg border border-emerald-200/80 px-2.5 py-1.5"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={grp.enabled}
-                      onChange={(e) =>
-                        setLineTargetGroups((prev) =>
-                          prev.map((item, i) =>
-                            i === gIdx ? { ...item, enabled: e.target.checked } : item
+                {lineTargetGroups.map((grp, gIdx) => {
+                  const scopeVal = normalizeLineGroupReportScope(grp.reportScope, grp.name);
+                  return (
+                    <div
+                      key={`${grp.id}-${gIdx}`}
+                      className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 bg-white rounded-lg border border-emerald-200/80 px-2.5 py-1.5"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={grp.enabled}
+                        onChange={(e) =>
+                          setLineTargetGroups((prev) =>
+                            prev.map((item, i) =>
+                              i === gIdx ? { ...item, enabled: e.target.checked } : item
+                            )
                           )
-                        )
-                      }
-                      className="w-4 h-4 rounded border-emerald-400 text-emerald-600 cursor-pointer shrink-0"
-                    />
-                    <input
-                      type="text"
-                      value={grp.name || ''}
-                      onChange={(e) =>
-                        setLineTargetGroups((prev) =>
-                          prev.map((item, i) =>
-                            i === gIdx ? { ...item, name: e.target.value } : item
-                          )
-                        )
-                      }
-                      placeholder="ชื่อเรียกกลุ่ม"
-                      className="w-36 sm:w-44 text-[11px] rounded border border-gray-200 px-2 py-1 font-semibold text-gray-900 bg-slate-50/70"
-                    />
-                    <input
-                      type="text"
-                      value={grp.id}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setLineTargetGroups((prev) =>
-                          prev.map((item, i) => (i === gIdx ? { ...item, id: val } : item))
-                        );
-                        if (gIdx === 0) setLineTargetId(val);
-                      }}
-                      placeholder="Group ID (C...)"
-                      className="flex-1 min-w-0 text-[11px] rounded border border-gray-200 px-2 py-1 font-mono text-gray-800 bg-white"
-                    />
-                    {lineTargetGroups.length > 1 && grp.id !== DEFAULT_LINE_GROUP_ID && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setLineTargetGroups((prev) => prev.filter((_, i) => i !== gIdx))
                         }
-                        title="นำกลุ่มนี้ออก"
-                        className="text-red-500 hover:text-red-700 p-1 cursor-pointer shrink-0"
+                        className="w-4 h-4 rounded border-emerald-400 text-emerald-600 cursor-pointer shrink-0"
+                      />
+                      <input
+                        type="text"
+                        value={grp.name || ''}
+                        onChange={(e) => {
+                          const nextName = e.target.value;
+                          setLineTargetGroups((prev) =>
+                            prev.map((item, i) =>
+                              i === gIdx
+                                ? {
+                                    ...item,
+                                    name: nextName,
+                                    ...(nextName.includes('เวรตรวจการ') && !item.reportScope
+                                      ? { reportScope: 'AFTER_HOURS_AND_HOLIDAYS' }
+                                      : {}),
+                                  }
+                                : item
+                            )
+                          );
+                        }}
+                        placeholder="ชื่อเรียกกลุ่ม"
+                        className="w-36 sm:w-40 text-[11px] rounded border border-gray-200 px-2 py-1 font-semibold text-gray-900 bg-slate-50/70"
+                      />
+                      <select
+                        value={scopeVal}
+                        onChange={(e) => {
+                          const nextScope = e.target.value as LineGroupReportScope;
+                          setLineTargetGroups((prev) =>
+                            prev.map((item, i) =>
+                              i === gIdx ? { ...item, reportScope: nextScope } : item
+                            )
+                          );
+                        }}
+                        title="เลือกช่วงเวลาที่ให้รายงานอัตโนมัติส่งเข้ากลุ่มนี้"
+                        className={`text-[10.5px] rounded border px-1.5 py-1 font-bold shrink-0 ${
+                          scopeVal === 'AFTER_HOURS_AND_HOLIDAYS'
+                            ? 'border-amber-300 bg-amber-50 text-amber-900'
+                            : scopeVal === 'IN_TIME_ONLY'
+                            ? 'border-sky-300 bg-sky-50 text-sky-900'
+                            : 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                        }`}
                       >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    )}
-                  </div>
-                ))}
+                        <option value="ALL_SHIFTS">ทุกรอบเวลา (ในเวลา + นอกเวลา/วันหยุด)</option>
+                        <option value="AFTER_HOURS_AND_HOLIDAYS">เฉพาะนอกเวลา (16:00-20:00) &amp; วันหยุด</option>
+                        <option value="IN_TIME_ONLY">เฉพาะในเวลา จ.–ศ. (08:00-16:00)</option>
+                      </select>
+                      <input
+                        type="text"
+                        value={grp.id}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setLineTargetGroups((prev) =>
+                            prev.map((item, i) => (i === gIdx ? { ...item, id: val } : item))
+                          );
+                          if (gIdx === 0) setLineTargetId(val);
+                        }}
+                        placeholder="Group ID (C...)"
+                        className="flex-1 min-w-[120px] text-[11px] rounded border border-gray-200 px-2 py-1 font-mono text-gray-800 bg-white"
+                      />
+                      {lineTargetGroups.length > 1 && grp.id !== DEFAULT_LINE_GROUP_ID && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setLineTargetGroups((prev) => prev.filter((_, i) => i !== gIdx))
+                          }
+                          title="นำกลุ่มนี้ออก"
+                          className="text-red-500 hover:text-red-700 p-1 cursor-pointer shrink-0"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 pt-1">
                 <input
                   type="text"
                   value={newLineGroupName}
-                  onChange={(e) => setNewLineGroupName(e.target.value)}
-                  placeholder="ชื่อกลุ่มใหม่ (เช่น OPD All)"
-                  className="w-36 sm:w-44 text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 bg-white"
+                  onChange={(e) => {
+                    const nm = e.target.value;
+                    setNewLineGroupName(nm);
+                    if (nm.includes('เวรตรวจการ')) {
+                      setNewLineGroupScope('AFTER_HOURS_AND_HOLIDAYS');
+                    }
+                  }}
+                  placeholder="ชื่อกลุ่มใหม่ (เช่น พยาบาลเวรตรวจการ)"
+                  className="w-40 sm:w-44 text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 bg-white"
                 />
+                <select
+                  value={newLineGroupScope}
+                  onChange={(e) => setNewLineGroupScope(e.target.value as LineGroupReportScope)}
+                  className="text-[11px] rounded-lg border border-gray-300 py-1.5 px-2 bg-white font-semibold text-gray-800"
+                >
+                  <option value="ALL_SHIFTS">ส่งทุกรอบเวลา</option>
+                  <option value="AFTER_HOURS_AND_HOLIDAYS">เฉพาะนอกเวลา &amp; วันหยุด</option>
+                  <option value="IN_TIME_ONLY">เฉพาะในเวลา จ.–ศ.</option>
+                </select>
                 <input
                   type="text"
                   value={newLineGroupId}
                   onChange={(e) => setNewLineGroupId(e.target.value)}
                   placeholder="ใส่ Group ID (ขึ้นต้น C...)"
-                  className="flex-1 min-w-[160px] text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-mono bg-white"
+                  className="flex-1 min-w-[150px] text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-mono bg-white"
                 />
                 <button
                   type="button"
@@ -4073,16 +4202,19 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                       });
                       return;
                     }
+                    const nm = newLineGroupName.trim() || `กลุ่มที่ ${lineTargetGroups.length + 1}`;
                     setLineTargetGroups((prev) => [
                       ...prev,
                       {
                         id: gid,
-                        name: newLineGroupName.trim() || `กลุ่มที่ ${prev.length + 1}`,
+                        name: nm,
                         enabled: true,
+                        reportScope: normalizeLineGroupReportScope(newLineGroupScope, nm),
                       },
                     ]);
                     setNewLineGroupId('');
                     setNewLineGroupName('');
+                    setNewLineGroupScope('ALL_SHIFTS');
                   }}
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer"
                 >
@@ -4091,8 +4223,43 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                 </button>
               </div>
               <span className="block text-[10px] text-gray-500">
-                กลุ่มหลัก: <code className="bg-slate-100 px-1 rounded font-mono">{DEFAULT_LINE_GROUP_ID}</code> (หัวหน้าห้องตรวจ OPD — อย่าลืมเชิญบอท &quot;บูบี้ ผู้ช่วย AI&quot; เข้ากลุ่มใหม่ด้วยก่อนส่ง)
+                กลุ่มหลัก: <code className="bg-slate-100 px-1 rounded font-mono">{DEFAULT_LINE_GROUP_ID}</code> (หัวหน้าห้องตรวจ OPD • แนะนำเชิญบอท &quot;บูบี้&quot; เข้ากลุ่มใหม่ แล้วพิมพ์คำสั่ง <code className="bg-slate-100 px-1 rounded font-mono">@บูบี้ /id</code> เพื่อให้ Webhook แจ้ง Group ID ขึ้นมาให้อัตโนมัติ)
               </span>
+
+              {/* Monthly LINE Push Quota Estimator */}
+              <div
+                className={`mt-2 rounded-xl border p-3 text-xs space-y-1.5 ${
+                  monthlyQuotaEstimate.totalMessages <= 160
+                    ? 'bg-emerald-50/80 border-emerald-200 text-emerald-950'
+                    : monthlyQuotaEstimate.totalMessages <= 200
+                    ? 'bg-amber-50/80 border-amber-200 text-amber-950'
+                    : 'bg-red-50/80 border-red-200 text-red-950'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold">
+                    ประมาณการโควต้า Push ต่อเดือน ({monthlyQuotaEstimate.totalDaysInMonth} วัน: ราชการ {monthlyQuotaEstimate.workdaysCount} วัน / วันหยุด {monthlyQuotaEstimate.weekendHolidayCount} วัน)
+                  </span>
+                  <span className="font-mono font-bold text-sm">
+                    ~{monthlyQuotaEstimate.totalMessages} / 200 ข้อความ/เดือน
+                  </span>
+                </div>
+                <div className="text-[10.5px] opacity-90 space-y-0.5">
+                  {monthlyQuotaEstimate.breakdown.map((b) => (
+                    <div key={b.scheduleId} className="flex items-center justify-between gap-2">
+                      <span className="truncate">
+                        • {b.label}: {b.runsPerMonth} วัน × {b.matchedGroupCount} กลุ่ม × {b.bubblesPerSend} ข้อความ
+                      </span>
+                      <span className="font-mono font-semibold shrink-0">{b.messagesPerMonth} ข้อความ</span>
+                    </div>
+                  ))}
+                </div>
+                <div className="text-[10.5px] font-semibold pt-1 border-t border-black/10">
+                  {monthlyQuotaEstimate.totalMessages <= 200
+                    ? `✓ อยู่ในลิมิตแพ็กเกจฟรี 200 ข้อความ/เดือน (เหลือสำรองอีกประมาณ ${Math.max(0, 200 - monthlyQuotaEstimate.totalMessages)} ข้อความสำหรับทดสอบส่ง) • การแชตถาม @บูบี้ ในกลุ่มไม่เสียโควต้า`
+                    : `⚠️ เกินลิมิตแพ็กเกจฟรี 200 ข้อความ/เดือน — แนะนำเลือก "ส่งเฉพาะรูปภาพ (.JPEG)" (1 ข้อความ/รอบ) และตั้งกลุ่มเวรตรวจการเป็น "เฉพาะนอกเวลา & วันหยุด"`}
+                </div>
+              </div>
             </div>
 
             <div className="md:col-span-5 space-y-2.5">
@@ -4103,19 +4270,19 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                 <div className="space-y-1.5">
                   {[
                     {
-                      value: 'BOTH' as LineSendFormat,
-                      title: 'ส่งทั้งรูปภาพ .JPEG + ข้อความ (แนะนำ)',
-                      desc: 'ส่งภาพตารางสรุปผู้ป่วย (.jpeg) คู่กับข้อความสรุปแยกคลินิก',
-                    },
-                    {
                       value: 'IMAGE_ONLY' as LineSendFormat,
-                      title: 'ส่งเฉพาะรูปภาพ (.JPEG เท่านั้น)',
-                      desc: 'ส่งเฉพาะภาพตารางสรุป ไม่มีข้อความยาว (เฉพาะรอบในเวลา 08:00-16:00 น. จะแจ้งเฉพาะรายชื่อแผนกที่ยังไม่รายงาน ยกเว้น หัวหน้าหน่วย OPD)',
+                      title: 'ส่งเฉพาะรูปภาพ .JPEG (แนะนำ — ประหยัดโควต้า 50%)',
+                      desc: 'ใช้ 1 ข้อความ/รอบ (รวมตารางสรุปและแจ้งเตือนแผนกที่ยังไม่รายงานไว้ในภาพเดียว) ส่งได้ทั้งเดือนไม่เกินลิมิตฟรี 200 ข้อความ',
                     },
                     {
                       value: 'TEXT_ONLY' as LineSendFormat,
-                      title: 'ส่งเฉพาะข้อความ (Text เท่านั้น)',
-                      desc: 'ส่งเฉพาะข้อความสรุปยอดผู้ป่วยและกำลังคน (ไม่สร้างและไม่ส่งรูปภาพ)',
+                      title: 'ส่งเฉพาะข้อความ (Text เท่านั้น — 1 ข้อความ/รอบ)',
+                      desc: 'ใช้ 1 ข้อความ/รอบ ส่งเฉพาะข้อความสรุปยอดผู้ป่วยและกำลังคน (ไม่สร้างและไม่ส่งรูปภาพ)',
+                    },
+                    {
+                      value: 'BOTH' as LineSendFormat,
+                      title: 'ส่งทั้งรูปภาพ .JPEG + ข้อความ (ใช้โควต้า 2 เท่า)',
+                      desc: 'ใช้ 2 ข้อความ/รอบ — หากส่งเข้า 2 กลุ่มตลอดทั้งเดือนจะกินโควต้าเกือบ 180-250+ ข้อความและอาจเต็มก่อนสิ้นเดือน',
                     },
                   ].map((opt) => {
                     const active = lineSendFormat === opt.value;

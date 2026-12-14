@@ -63,6 +63,8 @@ import {
   stripAllWorkloadTagsFromNote,
   recalculateWorkloadsForRoster,
   collectAffectedDatesForLeaveRanges,
+  filterLineTargetsForSchedule,
+  LineReportDayRule,
 } from './types';
 import type { AdjustPatientPatch } from './components/AdjustPatientModal';
 import { 
@@ -191,7 +193,7 @@ import {
 } from './services/supabaseService';
 import {
   buildDailyCensusLineMessage,
-  buildInTimeMissingClinicsAlert,
+  getMissingInTimeClinicsForDate,
   resolveLineAutoReportDate,
 } from './utils/lineReport';
 import { renderDailyCensusReportJpegDataUrl } from './utils/censusJpegGenerator';
@@ -6733,6 +6735,7 @@ export default function App() {
     boobyOwnerName?: string;
     boobyOwnerUserId?: string;
     boobyGroupMentionOnly?: boolean;
+    clearQuotaPause?: boolean;
   }): Promise<{
     ok: boolean;
     error?: string;
@@ -6832,6 +6835,7 @@ export default function App() {
       boobyOwnerName: resolvedBoobyOwnerName,
       boobyOwnerUserId: resolvedBoobyOwnerUserId,
       boobyGroupMentionOnly: resolvedBoobyGroupMentionOnly,
+      ...(config.clearQuotaPause ? { clearQuotaPause: true } : {}),
       ...(gasUrl ? { gasUrl } : {}),
       ...(adminPin ? { adminPin } : {}),
     });
@@ -6957,6 +6961,7 @@ export default function App() {
         boobyOwnerName: resolvedBoobyOwnerName,
         boobyOwnerUserId: resolvedBoobyOwnerUserId,
         boobyGroupMentionOnly: resolvedBoobyGroupMentionOnly,
+        ...(config.clearQuotaPause ? { clearQuotaPause: true } : {}),
       },
       db: optimisticDb,
       expectedDirtyVersion: dirtyVer,
@@ -7060,6 +7065,7 @@ export default function App() {
     targetIds?: string[];
     date?: string;
     shift?: string;
+    dayRule?: LineReportDayRule;
     reportDayMode?: LineAutoReportDayMode;
     message?: string;
     imageDataUrl?: string;
@@ -7074,23 +7080,6 @@ export default function App() {
     const baseDb = !params.imageDataUrl
       ? await fetchLatestDbForLineSend(dbRef.current)
       : dbRef.current;
-    const configuredGroups = (baseDb.settings.lineTargetGroups || []).filter(
-      (g) => g.enabled && (g.id || '').trim()
-    );
-    const resolvedTargetIds = Array.from(
-      new Set(
-        (params.targetIds && params.targetIds.length > 0
-          ? params.targetIds
-          : configuredGroups.length > 0
-          ? configuredGroups.map((g) => g.id)
-          : [params.targetId || baseDb.settings.lineTargetId || DEFAULT_LINE_GROUP_ID]
-        )
-          .map((id) => (id || '').trim())
-          .filter(Boolean)
-      )
-    );
-    const resolvedTargetId = resolvedTargetIds[0] || DEFAULT_LINE_GROUP_ID;
-
     const resolvedDate =
       params.date ||
       resolveLineAutoReportDate(
@@ -7099,21 +7088,48 @@ export default function App() {
       );
     const resolvedShift = params.shift || baseDb.settings.lineAutoShift || 'ในเวลา 08:00-16:00';
     const premSubs = baseDb.settings.premiumSubClinics || [...DEFAULT_PREMIUM_SUB_CLINICS];
+    const configuredAllGroups = baseDb.settings.lineTargetGroups || [];
+    const scopedFromGroups =
+      configuredAllGroups.length > 0
+        ? filterLineTargetsForSchedule(configuredAllGroups, baseDb.settings.lineTargetId, {
+            shift: resolvedShift,
+            dayRule: params.dayRule,
+          })
+        : [];
+    const resolvedTargetIds = Array.from(
+      new Set(
+        (params.targetIds && params.targetIds.length > 0
+          ? params.targetIds
+          : configuredAllGroups.length > 0
+          ? scopedFromGroups
+          : [params.targetId || baseDb.settings.lineTargetId || DEFAULT_LINE_GROUP_ID]
+        )
+          .map((id) => (id || '').trim())
+          .filter(Boolean)
+      )
+    );
+    if (resolvedTargetIds.length === 0) {
+      const err = 'ไม่มีกลุ่ม LINE ที่เปิดรับรายงานในรอบเวลานี้';
+      showToast(err, 'info');
+      return { ok: false, error: err };
+    }
+    const resolvedTargetId = resolvedTargetIds[0] || DEFAULT_LINE_GROUP_ID;
+
     const resolvedSendFormat: LineSendFormat = params.sendFormat
       ? resolveLineSendFormat(params.sendFormat, params.sendAsImage)
       : typeof params.sendAsImage === 'boolean'
       ? resolveLineSendFormat(undefined, params.sendAsImage)
       : resolveLineSendFormat(baseDb.settings.lineSendFormat, baseDb.settings.lineSendAsImage);
     const isInTimeReport = normalizeWorkloadShiftStr(resolvedShift) === 'ในเวลา 08:00-16:00';
-    const missingNoticeText =
-      resolvedSendFormat === 'IMAGE_ONLY' && isInTimeReport
-        ? buildInTimeMissingClinicsAlert({
-            workloads: baseDb.workloads,
-            date: resolvedDate,
-            inTimeClinics: baseDb.settings.inTimeClinics,
-            premiumSubClinics: premSubs,
-          })
-        : '';
+    const missingInfoNow = isInTimeReport
+      ? getMissingInTimeClinicsForDate({
+          workloads: baseDb.workloads,
+          date: resolvedDate,
+          inTimeClinics: baseDb.settings.inTimeClinics,
+          premiumSubClinics: premSubs,
+        })
+      : null;
+    const missingNoticeText = '';
     const messageToSend =
       resolvedSendFormat === 'IMAGE_ONLY'
         ? ''
@@ -7143,6 +7159,13 @@ export default function App() {
             date: resolvedDate,
             shiftFilter: resolvedShift,
             premiumSubClinics: premSubs,
+            ...(missingInfoNow && missingInfoNow.missingClinics.length > 0
+              ? {
+                  missingInTimeClinics: missingInfoNow.missingClinics,
+                  reportedInTimeCount: missingInfoNow.reportedClinics.length,
+                  expectedInTimeCount: missingInfoNow.expectedClinics.length,
+                }
+              : {}),
           });
           base64Jpeg = generated.base64;
         }
@@ -7260,6 +7283,7 @@ export default function App() {
       targetIds: resolvedTargetIds,
       date: resolvedDate,
       shift: resolvedShift,
+      ...(params.dayRule ? { dayRule: params.dayRule } : {}),
       reportDayMode: params.reportDayMode,
       message: messageToSend,
       ...(missingNoticeText ? { missingNoticeText } : {}),
@@ -7451,15 +7475,23 @@ export default function App() {
         }
 
         const isInTimeSch = normalizeWorkloadShiftStr(sch.shift) === 'ในเวลา 08:00-16:00';
-        const missingNoticeText =
-          schedSendFormat === 'IMAGE_ONLY' && isInTimeSch
-            ? buildInTimeMissingClinicsAlert({
-                workloads: freshDb.workloads,
-                date: targetDate,
-                inTimeClinics: freshSt.inTimeClinics,
-                premiumSubClinics: premSubs,
-              })
-            : '';
+        const targetIds = filterLineTargetsForSchedule(
+          freshSt.lineTargetGroups,
+          freshSt.lineTargetId,
+          sch
+        );
+        if (targetIds.length === 0) {
+          continue;
+        }
+        const missingInfoSch = isInTimeSch
+          ? getMissingInTimeClinicsForDate({
+              workloads: freshDb.workloads,
+              date: targetDate,
+              inTimeClinics: freshSt.inTimeClinics,
+              premiumSubClinics: premSubs,
+            })
+          : null;
+        const missingNoticeText = '';
         const msg =
           schedSendFormat === 'IMAGE_ONLY'
             ? ''
@@ -7472,14 +7504,6 @@ export default function App() {
                 includeClinicBreakdown: true,
               });
 
-        const groups = (freshSt.lineTargetGroups || []).filter((g) => g.enabled && (g.id || '').trim());
-        const targetIds = Array.from(
-          new Set(
-            (groups.length > 0 ? groups.map((g) => g.id) : [freshSt.lineTargetId || DEFAULT_LINE_GROUP_ID])
-              .map((id) => (id || '').trim())
-              .filter(Boolean)
-          )
-        );
         const gasUrl = (freshSt.gasUrl || '').trim();
         let imageUrl = '';
         let previewImageUrl = '';
@@ -7492,6 +7516,13 @@ export default function App() {
               date: targetDate,
               shiftFilter: sch.shift,
               premiumSubClinics: premSubs,
+              ...(missingInfoSch && missingInfoSch.missingClinics.length > 0
+                ? {
+                    missingInTimeClinics: missingInfoSch.missingClinics,
+                    reportedInTimeCount: missingInfoSch.reportedClinics.length,
+                    expectedInTimeCount: missingInfoSch.expectedClinics.length,
+                  }
+                : {}),
             });
             renderedBase64 = rendered.base64;
             if (gasUrl) {
@@ -7526,6 +7557,7 @@ export default function App() {
                   scheduleId: sch.id,
                   scheduleTime: schTime,
                   scheduleLabel: sch.label,
+                  dayRule: sch.dayRule,
                   targetIds,
                   targetId: targetIds[0] || DEFAULT_LINE_GROUP_ID,
                   date: targetDate,

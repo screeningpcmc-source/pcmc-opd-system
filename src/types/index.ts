@@ -661,6 +661,8 @@ export type LineAutoReportDayMode = 'YESTERDAY' | 'TODAY' | 'LATEST_WITH_DATA';
 export type LineReportDayRule = 'ALL_DAYS' | 'WORKDAYS_MON_FRI' | 'WEEKENDS_AND_HOLIDAYS';
 export type LineSendFormat = 'BOTH' | 'IMAGE_ONLY' | 'TEXT_ONLY';
 
+export type LineGroupReportScope = 'ALL_SHIFTS' | 'AFTER_HOURS_AND_HOLIDAYS' | 'IN_TIME_ONLY';
+
 export function resolveLineSendFormat(
   rawFormat?: string | null,
   legacySendAsImage?: boolean
@@ -670,13 +672,14 @@ export function resolveLineSendFormat(
   if (norm === 'TEXT_ONLY' || norm === 'TEXT') return 'TEXT_ONLY';
   if (norm === 'BOTH') return 'BOTH';
   if (legacySendAsImage === false) return 'TEXT_ONLY';
-  return 'BOTH';
+  return 'IMAGE_ONLY';
 }
 
 export interface LineTargetGroup {
   id: string;
   name?: string;
   enabled: boolean;
+  reportScope?: LineGroupReportScope;
 }
 
 export interface LineReportSchedule {
@@ -691,8 +694,84 @@ export interface LineReportSchedule {
 }
 
 export const DEFAULT_LINE_TARGET_GROUPS: LineTargetGroup[] = [
-  { id: DEFAULT_LINE_GROUP_ID, name: 'หัวหน้าห้องตรวจ OPD', enabled: true },
+  {
+    id: DEFAULT_LINE_GROUP_ID,
+    name: 'หัวหน้าห้องตรวจ OPD',
+    enabled: true,
+    reportScope: 'ALL_SHIFTS',
+  },
 ];
+
+export function normalizeLineGroupReportScope(
+  rawScope?: string | null,
+  groupName?: string | null
+): LineGroupReportScope {
+  const s = String(rawScope || '').trim().toUpperCase();
+  if (s === 'AFTER_HOURS_AND_HOLIDAYS' || s === 'AFTER_HOURS' || s === 'OT_AND_HOLIDAY') {
+    return 'AFTER_HOURS_AND_HOLIDAYS';
+  }
+  if (s === 'IN_TIME_ONLY' || s === 'IN_TIME') {
+    return 'IN_TIME_ONLY';
+  }
+  if (s === 'ALL_SHIFTS' || s === 'ALL') {
+    return 'ALL_SHIFTS';
+  }
+  const nm = String(groupName || '').trim();
+  if (nm.includes('เวรตรวจการ')) {
+    return 'AFTER_HOURS_AND_HOLIDAYS';
+  }
+  return 'ALL_SHIFTS';
+}
+
+export function isAfterHoursOrHolidaySchedule(schedule: {
+  shift?: string | null;
+  dayRule?: LineReportDayRule | string | null;
+}): boolean {
+  const dayRule = String(schedule.dayRule || '').trim().toUpperCase();
+  if (dayRule === 'WEEKENDS_AND_HOLIDAYS') return true;
+  const shiftNorm = String(schedule.shift || '').replace(/\s+/g, ' ').trim();
+  if (
+    shiftNorm.includes('นอกเวลา') ||
+    shiftNorm.includes('16:00-20:00') ||
+    shiftNorm.includes('08:00-12:00') ||
+    shiftNorm.includes('วันหยุด') ||
+    /^OT\b/i.test(shiftNorm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function doesLineGroupMatchSchedule(
+  group: Pick<LineTargetGroup, 'name' | 'enabled' | 'reportScope'>,
+  schedule: { shift?: string | null; dayRule?: LineReportDayRule | string | null }
+): boolean {
+  if (!group.enabled) return false;
+  const scope = normalizeLineGroupReportScope(group.reportScope, group.name);
+  if (scope === 'ALL_SHIFTS') return true;
+  const isAfterHours = isAfterHoursOrHolidaySchedule(schedule);
+  if (scope === 'AFTER_HOURS_AND_HOLIDAYS') return isAfterHours;
+  return !isAfterHours;
+}
+
+export function filterLineTargetsForSchedule(
+  groups: ReadonlyArray<LineTargetGroup> | undefined,
+  fallbackTargetId: string | undefined,
+  schedule: { shift?: string | null; dayRule?: LineReportDayRule | string | null }
+): string[] {
+  if (Array.isArray(groups) && groups.length > 0) {
+    return Array.from(
+      new Set(
+        groups
+          .filter((g) => doesLineGroupMatchSchedule(g, schedule) && (g.id || '').trim())
+          .map((g) => (g.id || '').trim())
+          .filter(Boolean)
+      )
+    );
+  }
+  const fallback = (fallbackTargetId || DEFAULT_LINE_GROUP_ID).trim();
+  return fallback ? [fallback] : [];
+}
 
 export const DEFAULT_LINE_SCHEDULES: LineReportSchedule[] = [
   {

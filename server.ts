@@ -28,10 +28,13 @@ interface ServerLineSchedule {
   sendAsImage?: boolean;
 }
 
+type ServerLineGroupReportScope = 'ALL_SHIFTS' | 'AFTER_HOURS_AND_HOLIDAYS' | 'IN_TIME_ONLY';
+
 interface ServerLineTargetGroup {
   id: string;
   name?: string;
   enabled: boolean;
+  reportScope?: ServerLineGroupReportScope;
 }
 
 type ServerLineSendFormat = 'BOTH' | 'IMAGE_ONLY' | 'TEXT_ONLY';
@@ -84,6 +87,7 @@ const serverLineState: LineServerAutomationState = {
       id: (process.env.LINE_GROUP_ID || DEFAULT_LINE_GROUP_ID).trim(),
       name: 'หัวหน้าห้องตรวจ OPD',
       enabled: true,
+      reportScope: 'ALL_SHIFTS',
     },
   ],
   schedules: [
@@ -119,7 +123,7 @@ const serverLineState: LineServerAutomationState = {
     },
   ],
   sendAsImage: true,
-  sendFormat: 'BOTH',
+  sendFormat: 'IMAGE_ONLY',
   gasUrl: '',
   gasAdminPin: (process.env.ADMIN_PIN || '').trim(),
   lastSentAt: '',
@@ -419,7 +423,66 @@ function normalizeSendFormatServer(raw?: string, legacySendAsImage?: boolean): S
   if (s === 'TEXT_ONLY' || s === 'TEXT') return 'TEXT_ONLY';
   if (s === 'BOTH') return 'BOTH';
   if (legacySendAsImage === false) return 'TEXT_ONLY';
-  return 'BOTH';
+  return 'IMAGE_ONLY';
+}
+
+function normalizeGroupReportScopeServer(rawScope?: string, groupName?: string): ServerLineGroupReportScope {
+  const s = String(rawScope || '').trim().toUpperCase();
+  if (s === 'AFTER_HOURS_AND_HOLIDAYS' || s === 'AFTER_HOURS' || s === 'OT_AND_HOLIDAY') {
+    return 'AFTER_HOURS_AND_HOLIDAYS';
+  }
+  if (s === 'IN_TIME_ONLY' || s === 'IN_TIME') {
+    return 'IN_TIME_ONLY';
+  }
+  if (s === 'ALL_SHIFTS' || s === 'ALL') {
+    return 'ALL_SHIFTS';
+  }
+  if (String(groupName || '').includes('เวรตรวจการ')) {
+    return 'AFTER_HOURS_AND_HOLIDAYS';
+  }
+  return 'ALL_SHIFTS';
+}
+
+function isAfterHoursOrHolidayScheduleServer(sch: { shift?: string; dayRule?: string }): boolean {
+  const dr = String(sch?.dayRule || '').trim().toUpperCase();
+  if (dr === 'WEEKENDS_AND_HOLIDAYS') return true;
+  const shiftNorm = normalizeShiftStrServer(sch?.shift);
+  if (
+    shiftNorm.includes('นอกเวลา') ||
+    shiftNorm.includes('16:00-20:00') ||
+    shiftNorm.includes('08:00-12:00') ||
+    shiftNorm.includes('วันหยุด') ||
+    /^OT\b/i.test(shiftNorm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function resolveTargetsForScheduleServer(
+  groups: ServerLineTargetGroup[],
+  fallbackTargetId: string,
+  sch: { shift?: string; dayRule?: string }
+): string[] {
+  if (Array.isArray(groups) && groups.length > 0) {
+    const isAfterHours = isAfterHoursOrHolidayScheduleServer(sch);
+    return Array.from(
+      new Set(
+        groups
+          .filter((g) => {
+            if (!g?.enabled || !String(g.id || '').trim()) return false;
+            const scope = normalizeGroupReportScopeServer(g.reportScope, g.name);
+            if (scope === 'ALL_SHIFTS') return true;
+            if (scope === 'AFTER_HOURS_AND_HOLIDAYS') return isAfterHours;
+            return !isAfterHours;
+          })
+          .map((g) => String(g.id || '').trim())
+          .filter(Boolean)
+      )
+    );
+  }
+  const fb = String(fallbackTargetId || getDefaultGroupId()).trim();
+  return fb ? [fb] : [];
 }
 
 async function pushLineMessages(params: {
@@ -468,14 +531,7 @@ async function pushLineMessages(params: {
         error: 'เลือกส่งเฉพาะรูปภาพ (.jpeg) แต่ไม่สามารถสร้าง/อัปโหลดภาพขึ้น Google Drive ได้ กรุณาตรวจสอบการเชื่อมต่อและ Deploy Code.gs ล่าสุด',
       };
     }
-    const cleanMissingNotice = String(params.missingNoticeText || '').trim();
-    if (cleanMissingNotice) {
-      const finalNotice =
-        cleanMissingNotice.length > 4950
-          ? `${cleanMissingNotice.slice(0, 4900)}\n...(ข้อความถูกย่อตามขีดจำกัด LINE)`
-          : cleanMissingNotice;
-      messages.push({ type: 'text', text: finalNotice });
-    }
+    // Strict 1-message quota saver: never append an extra text bubble in IMAGE_ONLY mode
   } else {
     const cleanText = String(params.text || '').trim();
     if (cleanText) {
@@ -556,6 +612,12 @@ async function createAppServer(): Promise<void> {
         : serverLineState.targetId || getDefaultGroupId();
     const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const meta = await fetchLineMetadata(requestedTargetId, refresh);
+    const autoState = loadLineAutoState();
+    const curMonth = getBangkokDateParts().ymd.slice(0, 7);
+    const activeQuotaPausedMonth =
+      autoState.quotaPausedMonth && autoState.quotaPausedMonth === curMonth
+        ? autoState.quotaPausedMonth
+        : '';
 
     res.json({
       ok: true,
@@ -572,6 +634,7 @@ async function createAppServer(): Promise<void> {
       quotaLimit: meta.quotaLimit,
       quotaUsed: meta.quotaUsed,
       quotaRemaining: meta.quotaRemaining,
+      quotaPausedMonth: activeQuotaPausedMonth,
       serverAutoEnabled: serverLineState.enabled,
       serverAutoTime: serverLineState.time,
       serverNextRunAt: serverLineState.enabled ? computeNextRunAtLabel(serverLineState.time) : '',
@@ -1439,7 +1502,14 @@ async function createAppServer(): Promise<void> {
       serverLineState.targetId = String(settings.lineTargetId).trim();
     }
     if (Array.isArray(settings.lineTargetGroups) && settings.lineTargetGroups.length > 0) {
-      serverLineState.targetGroups = settings.lineTargetGroups;
+      serverLineState.targetGroups = settings.lineTargetGroups
+        .filter((g: any) => g && typeof g.id === 'string' && g.id.trim())
+        .map((g: any) => ({
+          id: String(g.id).trim(),
+          name: g.name ? String(g.name).trim() : undefined,
+          enabled: g.enabled !== false,
+          reportScope: normalizeGroupReportScopeServer(g.reportScope, g.name),
+        }));
     }
     if (Array.isArray(settings.lineSchedules) && settings.lineSchedules.length > 0) {
       serverLineState.schedules = settings.lineSchedules.map((s: any) => ({
@@ -5567,6 +5637,7 @@ async function createAppServer(): Promise<void> {
       boobyOwnerName?: string;
       boobyOwnerUserId?: string;
       boobyGroupMentionOnly?: boolean;
+      clearQuotaPause?: boolean;
     };
 
     const enabled = Boolean(body.enabled);
@@ -5586,7 +5657,14 @@ async function createAppServer(): Promise<void> {
     serverLineState.shift = shift;
     serverLineState.targetId = targetId;
     if (Array.isArray(body.targetGroups) && body.targetGroups.length > 0) {
-      serverLineState.targetGroups = body.targetGroups;
+      serverLineState.targetGroups = body.targetGroups
+        .filter((g) => g && typeof g.id === 'string' && g.id.trim())
+        .map((g) => ({
+          id: String(g.id).trim(),
+          name: g.name ? String(g.name).trim() : undefined,
+          enabled: g.enabled !== false,
+          reportScope: normalizeGroupReportScopeServer(g.reportScope, g.name),
+        }));
     }
     if (Array.isArray(body.schedules) && body.schedules.length > 0) {
       serverLineState.schedules = body.schedules.map((s) => ({
@@ -5607,6 +5685,12 @@ async function createAppServer(): Promise<void> {
     }
     if (body.boobyGroupMentionOnly !== undefined) {
       serverLineState.boobyGroupMentionOnly = Boolean(body.boobyGroupMentionOnly);
+    }
+    if (body.clearQuotaPause) {
+      const autoState = loadLineAutoState();
+      autoState.quotaPausedMonth = undefined;
+      saveLineAutoState(autoState);
+      serverLineState.lastStatus = 'รีเซ็ตสถานะพักส่ง LINE ชั่วคราวแล้ว';
     }
 
     // Persist LINE configuration inside server-db.json settings if database exists so restarts retain settings
@@ -5782,6 +5866,13 @@ async function createAppServer(): Promise<void> {
       // Give open browser clients a 10-minute priority window to render & upload .jpeg before server fallback sends text
       if (schedSendFormat === 'BOTH' && diff < 10) continue;
 
+      const schTargetIds = resolveTargetsForScheduleServer(
+        serverLineState.targetGroups,
+        serverLineState.targetId,
+        sch
+      );
+      if (schTargetIds.length === 0) continue;
+
       const schShiftNorm = normalizeShiftStrServer(sch.shift);
       const hasTodayShiftData = wRows.some(
         (w: any) =>
@@ -5799,7 +5890,7 @@ async function createAppServer(): Promise<void> {
         try {
           const liveText = buildSupabaseServerLineSummaryText(wRows, bkk.ymd, sch.shift);
           const pushRes = await pushLineMessages({
-            targetIds,
+            targetIds: schTargetIds,
             text: liveText,
             sendFormat: 'TEXT_ONLY',
           });
@@ -5831,9 +5922,10 @@ async function createAppServer(): Promise<void> {
             action: 'sendAutoScheduledLineReport',
             adminPin: pin,
             payload: {
-              targetId: targetIds[0] || getDefaultGroupId(),
-              targetIds,
+              targetId: schTargetIds[0] || getDefaultGroupId(),
+              targetIds: schTargetIds,
               reportDayMode: sch.reportDayMode,
+              dayRule: sch.dayRule,
               shift: sch.shift,
               scheduleId: sch.id,
               scheduleTime: schTime,

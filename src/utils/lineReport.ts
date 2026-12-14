@@ -21,8 +21,14 @@ import {
   formatOffDutyStaffSummaryText,
   normalizeWorkloadDateStr,
   normalizeWorkloadShiftStr,
+  CustomHoliday,
+  LineTargetGroup,
+  LineReportSchedule,
+  LineSendFormat,
+  doesLineGroupMatchSchedule,
 } from '../types';
 import { formatThaiFullDate, getLocalTodayIso } from './thaiDate';
+import { calculateGovernmentLeaveStats } from './thaiHolidays';
 
 export const EXCLUDED_MISSING_REPORT_UNITS = ['หัวหน้าหน่วย OPD'] as const;
 
@@ -130,6 +136,79 @@ export function buildInTimeMissingClinicsAlert(params: {
 📅 ประจำวันที่: ${formattedThaiDate} (รายงานแล้ว ${info.reportedClinics.length}/${info.expectedClinics.length} แผนก)
 แผนกที่ยังไม่รายงาน (${info.missingClinics.length} แผนก):
 ${listLines.join('\n')}`;
+}
+
+export interface MonthlyLineQuotaScheduleBreakdown {
+  scheduleId: string;
+  label: string;
+  runsPerMonth: number;
+  matchedGroupCount: number;
+  bubblesPerSend: number;
+  messagesPerMonth: number;
+}
+
+export interface MonthlyLineQuotaEstimate {
+  totalMessages: number;
+  bubblesPerSend: number;
+  totalDaysInMonth: number;
+  workdaysCount: number;
+  weekendHolidayCount: number;
+  breakdown: MonthlyLineQuotaScheduleBreakdown[];
+}
+
+export function estimateMonthlyLineQuotaUsage(params: {
+  schedules: ReadonlyArray<LineReportSchedule>;
+  groups: ReadonlyArray<LineTargetGroup>;
+  sendFormat: LineSendFormat;
+  customHolidays?: CustomHoliday[];
+  referenceYmd?: string;
+}): MonthlyLineQuotaEstimate {
+  const ref = (params.referenceYmd || getLocalTodayIso()).slice(0, 7);
+  const parts = ref.split('-').map(Number);
+  const yr = parts[0] || new Date().getFullYear();
+  const mo = parts[1] || new Date().getMonth() + 1;
+  const lastDay = new Date(yr, mo, 0).getDate();
+  const startIso = `${yr}-${String(mo).padStart(2, '0')}-01`;
+  const endIso = `${yr}-${String(mo).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  const cal = calculateGovernmentLeaveStats(startIso, endIso, params.customHolidays || []);
+  const workdaysCount = cal.workDays;
+  const weekendHolidayCount = Math.max(0, cal.totalCalendarDays - cal.workDays);
+  const bubblesPerSend = params.sendFormat === 'BOTH' ? 2 : 1;
+
+  const breakdown: MonthlyLineQuotaScheduleBreakdown[] = [];
+  let totalMessages = 0;
+
+  for (const sch of params.schedules) {
+    if (!sch.enabled) continue;
+    const runsPerMonth =
+      sch.dayRule === 'ALL_DAYS'
+        ? cal.totalCalendarDays
+        : sch.dayRule === 'WEEKENDS_AND_HOLIDAYS'
+        ? weekendHolidayCount
+        : workdaysCount;
+    const matchedGroups = params.groups.filter((g) => doesLineGroupMatchSchedule(g, sch));
+    const matchedGroupCount = matchedGroups.length;
+    const schedBubbles = sch.sendAsImage === false ? 1 : bubblesPerSend;
+    const messagesPerMonth = runsPerMonth * matchedGroupCount * schedBubbles;
+    totalMessages += messagesPerMonth;
+    breakdown.push({
+      scheduleId: sch.id,
+      label: sch.label || sch.time,
+      runsPerMonth,
+      matchedGroupCount,
+      bubblesPerSend: schedBubbles,
+      messagesPerMonth,
+    });
+  }
+
+  return {
+    totalMessages,
+    bubblesPerSend,
+    totalDaysInMonth: cal.totalCalendarDays,
+    workdaysCount,
+    weekendHolidayCount,
+    breakdown,
+  };
 }
 
 export interface BuildDailyCensusLineOptions {
