@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer, WebSocket } from 'ws';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { resolveBoobyHeadNurseDuty } from './src/utils/hnLeaveCheck.ts';
 
 dotenv.config({ override: true });
 
@@ -5199,11 +5200,12 @@ async function createAppServer(): Promise<void> {
                     sumClerk = 0,
                     sumSW = 0;
                   const activeDaysSet = new Set<string>();
+                  const inTimeDaysSet = new Set<string>();
                   const byClinicMap = new Map<
                     string,
                     { name: string; pt: number; admit: number; rn: number; pn: number; na: number; days: Set<string> }
                   >();
-                  matchedWl.forEach((r: { w: any; wd: string; groupClinic: string; pt: number }) => {
+                  matchedWl.forEach((r: { w: any; wd: string; wShift: string; groupClinic: string; pt: number }) => {
                     const adult = Number(r.w.adultPt || 0);
                     const child = Number(r.w.childPt || 0);
                     const admit = Number(r.w.admit || 0);
@@ -5224,6 +5226,9 @@ async function createAppServer(): Promise<void> {
                     sumClerk += clk;
                     sumSW += sw;
                     if (r.pt > 0 || rn + pn + na > 0) activeDaysSet.add(r.wd);
+                    if (normalizeShiftStrServer(r.wShift) === 'ในเวลา 08:00-16:00' && r.wd) {
+                      inTimeDaysSet.add(r.wd);
+                    }
                     let bc = byClinicMap.get(r.groupClinic);
                     if (!bc) {
                       bc = { name: r.groupClinic, pt: 0, admit: 0, rn: 0, pn: 0, na: 0, days: new Set<string>() };
@@ -5236,6 +5241,22 @@ async function createAppServer(): Promise<void> {
                     bc.na += na;
                     bc.days.add(r.wd);
                   });
+
+                  const shouldApplyHnLeaveRule =
+                    (!matchedClinic || matchedClinic === 'หัวหน้าหน่วย OPD') &&
+                    inTimeDaysSet.size > 0;
+                  const hnDutyRes = shouldApplyHnLeaveRule
+                    ? resolveBoobyHeadNurseDuty({
+                        targetDates: Array.from(inTimeDaysSet),
+                        staffList: staffArr,
+                        leavesList: leavesArr,
+                      })
+                    : null;
+                  if (hnDutyRes) {
+                    sumHN = hnDutyRes.totalHn;
+                  }
+                  const hnLeaveSuffix =
+                    hnDutyRes && hnDutyRes.onLeaveDays > 0 && hnDutyRes.onDutyDays === 0 ? ' (ลา)' : '';
 
                   const wDaysCount = activeDaysSet.size || 1;
                   const totalNursing = sumRN + sumPN + sumNA;
@@ -5275,7 +5296,7 @@ async function createAppServer(): Promise<void> {
                       `📊 สรุปภาระงานผู้ป่วยนอก${matchedClinic ? ` (${matchedClinic})` : ''}${shiftTag} ประจำ${wlHeader} (${clinicArr.length} หน่วย):\n` +
                         `👥 ผู้ป่วยรวม: ${sumPt.toLocaleString()} ราย (ผู้ใหญ่ ${sumAdult.toLocaleString()} • เด็ก ${sumChild.toLocaleString()})\n` +
                         `🛌 Admit: ${sumAdmit.toLocaleString()} ราย (Admit Rate ${admitRatePct.toFixed(2)}%) | สัดส่วน Pt/Nurse: ${ptPerNurse.toFixed(1)} คน/แรง\n` +
-                        `👩‍⚕️ กำลังคนพยาบาล: ${totalNursing.toFixed(1)} แรง (RN ${sumRN.toFixed(1)} / PN ${sumPN.toFixed(1)} / NA ${sumNA.toFixed(1)})${sumHN + sumClerk + sumSW > 0 ? ` • HN ${sumHN.toFixed(1)} / ทั่วไป ${sumClerk.toFixed(1)} / บริการ ${sumSW.toFixed(1)}` : ''}` +
+                        `👩‍⚕️ กำลังคนพยาบาล: ${totalNursing.toFixed(1)} แรง (RN ${sumRN.toFixed(1)} / PN ${sumPN.toFixed(1)} / NA ${sumNA.toFixed(1)})${shouldApplyHnLeaveRule || sumHN + sumClerk + sumSW > 0 ? ` • HN ${sumHN.toFixed(1)}${hnLeaveSuffix} / ทั่วไป ${sumClerk.toFixed(1)} / บริการ ${sumSW.toFixed(1)}` : ''}` +
                         (wDaysCount > 1 ? `\n📆 เฉลี่ย ${avgPtPerDay.toFixed(1)} ราย/วัน (${wDaysCount} วัน)` : '') +
                         (!matchedClinic && topClinics.length > 0 ? `\n🏆 ${asksLowest ? 'อันดับคลินิกยอดน้อยสุด' : 'อันดับคลินิกยอดสูงสุด'}:\n${topClinics.join('\n')}` : '')
                     );

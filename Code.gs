@@ -4962,6 +4962,104 @@ function stripThaiHonorificsGas_(name) {
     .trim();
 }
 
+function isHnRoleOrUnitGas_(positionRaw, clinicRaw) {
+  var pos = String(positionRaw || '').replace(/\s*\(Daily Wage\)\s*$/i, '').trim().toUpperCase();
+  var clinic = String(clinicRaw || '').trim();
+  return pos === 'HN' || pos.indexOf('หัวหน้าหน่วย') !== -1 || clinic.indexOf('หัวหน้าหน่วย') !== -1;
+}
+
+function resolveBoobyHeadNurseDutyGas_(targetDates, staffRows, leaveRows, lOff) {
+  var uniqueMap = {};
+  var uniqueDates = [];
+  (targetDates || []).forEach(function(d) {
+    var nd = normalizeSheetDateGas_(d);
+    if (nd && !uniqueMap[nd]) {
+      uniqueMap[nd] = true;
+      uniqueDates.push(nd);
+    }
+  });
+  uniqueDates.sort();
+
+  var staffObjs = (staffRows || []).map(function(sr) {
+    return {
+      name: String(sr[1] || '').trim(),
+      compactName: stripThaiHonorificsGas_(sr[1]).replace(/\s+/g, ''),
+      position: String(sr[2] || '').trim(),
+      homeClinic: String(sr[3] || '').trim(),
+      status: String(sr[4] || 'Active').trim() || 'Active',
+      startDate: normalizeSheetDateGas_(sr[5]) || String(sr[5] || '').trim(),
+      endDate: normalizeSheetDateGas_(sr[6]) || String(sr[6] || '').trim()
+    };
+  });
+
+  var normLeaves = [];
+  (leaveRows || []).forEach(function(lr) {
+    var sRaw = normalizeSheetDateGas_(lr[lOff]);
+    var eRaw = normalizeSheetDateGas_(lr[lOff + 1] || lr[lOff]) || sRaw;
+    if (!sRaw) return;
+    var s = sRaw <= eRaw ? sRaw : eRaw;
+    var e = sRaw <= eRaw ? eRaw : sRaw;
+    normLeaves.push({
+      start: s,
+      end: e,
+      compactName: stripThaiHonorificsGas_(lr[lOff + 2]).replace(/\s+/g, ''),
+      position: String(lr[lOff + 3] || '').trim(),
+      clinic: String(lr[lOff + 4] || '').trim()
+    });
+  });
+
+  var totalHn = 0;
+  var onDutyDays = 0;
+  var onLeaveDays = 0;
+
+  uniqueDates.forEach(function(dateYmd) {
+    var activeHnNames = {};
+    var staffByCompact = {};
+    staffObjs.forEach(function(st) {
+      if (st.compactName) {
+        if (!staffByCompact[st.compactName]) staffByCompact[st.compactName] = [];
+        staffByCompact[st.compactName].push(st);
+      }
+      if (isStaffActiveOnDateGas_(st, dateYmd) && isHnRoleOrUnitGas_(st.position, st.homeClinic) && st.compactName) {
+        activeHnNames[st.compactName] = true;
+      }
+    });
+
+    var hnOnLeave = false;
+    for (var li = 0; li < normLeaves.length; li++) {
+      var lv = normLeaves[li];
+      if (lv.start > dateYmd || lv.end < dateYmd) continue;
+      if (lv.compactName && activeHnNames[lv.compactName]) {
+        hnOnLeave = true;
+        break;
+      }
+      if (isHnRoleOrUnitGas_(lv.position, lv.clinic)) {
+        var knownRows = lv.compactName ? staffByCompact[lv.compactName] : null;
+        if (knownRows && knownRows.length > 0) {
+          var anyActiveKnown = knownRows.some(function(st) { return isStaffActiveOnDateGas_(st, dateYmd); });
+          if (!anyActiveKnown) continue;
+        }
+        hnOnLeave = true;
+        break;
+      }
+    }
+
+    if (hnOnLeave) {
+      onLeaveDays += 1;
+    } else {
+      totalHn += 1;
+      onDutyDays += 1;
+    }
+  });
+
+  return {
+    totalHn: totalHn,
+    onDutyDays: onDutyDays,
+    onLeaveDays: onLeaveDays,
+    evaluatedDays: uniqueDates.length
+  };
+}
+
 function extractStaffMatchesGas_(txt, staffRows, leaveRows, lOff, otRows, oOff) {
   var normTxt = String(txt || '').toLowerCase().replace(/\s+/g, ' ');
   var stopTokens = {
@@ -6482,6 +6580,7 @@ function handleLineWebhookEvents_(events) {
       } else {
         var sumPt = 0, sumAdult = 0, sumChild = 0, sumAdmit = 0, sumHN = 0, sumRN = 0, sumPN = 0, sumNA = 0, sumClerk = 0, sumSW = 0;
         var activeDaysSet = {};
+        var inTimeDaysSet = {};
         var byClinicMap = {};
         matchedWl.forEach(function(r) {
           sumPt += r.totalPt;
@@ -6495,6 +6594,9 @@ function handleLineWebhookEvents_(events) {
           sumClerk += r.clerk;
           sumSW += r.sw;
           if (r.totalPt > 0 || (r.rn + r.pn + r.na) > 0) activeDaysSet[r.date] = true;
+          if (String(r.shift || '').replace(/\s+/g, ' ').trim() === 'ในเวลา 08:00-16:00' && r.date) {
+            inTimeDaysSet[r.date] = true;
+          }
           if (!byClinicMap[r.groupClinic]) {
             byClinicMap[r.groupClinic] = { name: r.groupClinic, pt: 0, admit: 0, rn: 0, pn: 0, na: 0, days: {} };
           }
@@ -6502,6 +6604,16 @@ function handleLineWebhookEvents_(events) {
           bc.pt += r.totalPt; bc.admit += r.admit; bc.rn += r.rn; bc.pn += r.pn; bc.na += r.na;
           bc.days[r.date] = true;
         });
+
+        var inTimeDatesArr = Object.keys(inTimeDaysSet);
+        var shouldApplyHnLeaveRule = (!matchedClinic || matchedClinic === 'หัวหน้าหน่วย OPD') && inTimeDatesArr.length > 0;
+        var hnDutyRes = shouldApplyHnLeaveRule
+          ? resolveBoobyHeadNurseDutyGas_(inTimeDatesArr, staffData.rows, leaveData.rows, lOff)
+          : null;
+        if (hnDutyRes) {
+          sumHN = hnDutyRes.totalHn;
+        }
+        var hnLeaveSuffix = (hnDutyRes && hnDutyRes.onLeaveDays > 0 && hnDutyRes.onDutyDays === 0) ? ' (ลา)' : '';
 
         var wDaysCount = Object.keys(activeDaysSet).length || 1;
         var totalNursing = sumRN + sumPN + sumNA;
@@ -6541,7 +6653,7 @@ function handleLineWebhookEvents_(events) {
             '👥 ผู้ป่วยรวม: ' + sumPt.toLocaleString() + ' ราย (ผู้ใหญ่ ' + sumAdult.toLocaleString() + ' • เด็ก ' + sumChild.toLocaleString() + ')\n' +
             '🛌 Admit: ' + sumAdmit.toLocaleString() + ' ราย (Admit Rate ' + admitRatePct.toFixed(2) + '%) | สัดส่วน Pt/Nurse: ' + ptPerNurse.toFixed(1) + ' คน/แรง\n' +
             '👩‍⚕️ กำลังคนพยาบาล: ' + totalNursing.toFixed(1) + ' แรง (RN ' + sumRN.toFixed(1) + ' / PN ' + sumPN.toFixed(1) + ' / NA ' + sumNA.toFixed(1) + ')' +
-            ((sumHN + sumClerk + sumSW > 0) ? (' • HN ' + sumHN.toFixed(1) + ' / ทั่วไป ' + sumClerk.toFixed(1) + ' / บริการ ' + sumSW.toFixed(1)) : '') +
+            ((shouldApplyHnLeaveRule || (sumHN + sumClerk + sumSW > 0)) ? (' • HN ' + sumHN.toFixed(1) + hnLeaveSuffix + ' / ทั่วไป ' + sumClerk.toFixed(1) + ' / บริการ ' + sumSW.toFixed(1)) : '') +
             (wDaysCount > 1 ? ('\n📆 เฉลี่ย ' + avgPtPerDay.toFixed(1) + ' ราย/วัน (' + wDaysCount + ' วัน)') : '') +
             (!matchedClinic && topClinics.length > 0 ? ('\n🏆 ' + (asksLowest ? 'อันดับคลินิกยอดน้อยสุด' : 'อันดับคลินิกยอดสูงสุด') + ':\n' + topClinics.join('\n')) : '')
           );
