@@ -203,6 +203,7 @@ import {
   getAccessToken 
 } from './services/firebaseAuth';
 import { verifyAdminPinWithOwner } from './services/adminSecurity';
+import { DEFAULT_GAS_URL, DEFAULT_SPREADSHEET_ID } from './data/mockStaff';
 import { Navbar } from './components/Navbar';
 import { DailyWorkloadTab } from './components/DailyWorkloadTab';
 import { LeaveAndOTTab } from './components/LeaveAndOTTab';
@@ -820,7 +821,9 @@ export default function App() {
       setIsAdminUnlocked(true);
       setAdminOwnerName(match.ownerName);
       showToast(`ปลดล็อกสิทธิ์ผู้ดูแลระบบ (${match.ownerName}) สำเร็จ!`, 'success');
-      if (!isSupabasePrimaryActive(dbRef.current.settings) && hasPendingAdminDirtyFlags()) {
+      if (isSupabasePrimaryActive(dbRef.current.settings)) {
+        void propagateStoragePointersToLegacySheetAndServer(dbRef.current.settings);
+      } else if (hasPendingAdminDirtyFlags()) {
         void enqueueSheetOperation(async () => {
           const latestDb = dbRef.current;
           if (isSupabasePrimaryActive(latestDb.settings)) return;
@@ -1335,6 +1338,9 @@ export default function App() {
                 audit_logs: liveFinalDb.auditLogs.length,
               },
             });
+            if (isServerBackendAvailable()) {
+              void propagateServerMutation('saveSettings', { settings: liveFinalDb.settings });
+            }
             await broadcastSyncedSnapshot(liveFinalDb, 'supabase');
             notifyPendingUrlLinkIfNeeded(true);
             return {
@@ -2676,34 +2682,49 @@ export default function App() {
 
   // Propagate storageProvider & public Supabase pointers to legacy Google Sheet Settings + server
   // so other PCs & Chrome-installed apps automatically migrate over on next boot/sync.
-  const propagateStoragePointersToLegacySheetAndServer = async (nextSettings: SystemSettings) => {
+  const propagateStoragePointersToLegacySheetAndServer = async (
+    nextSettings: SystemSettings
+  ): Promise<{ sheetSynced: boolean; sheetError?: string }> => {
     if (isServerBackendAvailable()) {
       void propagateServerMutation('saveSettings', { settings: nextSettings });
     }
-    const gasUrl = (nextSettings.gasUrl || '').trim();
-    const sheetId = (nextSettings.spreadsheetId || '').trim();
+    const gasUrl = (
+      nextSettings.gasUrl ||
+      (!nextSettings.isUnlinked ? DEFAULT_GAS_URL : '') ||
+      ''
+    ).trim();
+    const sheetId = (
+      nextSettings.spreadsheetId ||
+      (!nextSettings.isUnlinked ? DEFAULT_SPREADSHEET_ID : '') ||
+      ''
+    ).trim();
     const pin = unlockedAdminPinRef.current;
+    let lastErr: string | undefined;
     if (gasUrl && pin) {
       const res = await pushStoragePointersViaAppsScript({
         gasUrl,
         adminPin: pin,
         settings: nextSettings,
       });
-      if (res.ok) return;
+      if (res.ok) return { sheetSynced: true };
+      lastErr = res.error;
     }
     if (sheetId) {
       const token = await getPassiveGoogleToken();
       if (token) {
-        await pushStoragePointersViaOAuth({
+        const oauthRes = await pushStoragePointersViaOAuth({
           accessToken: token,
           spreadsheetId: sheetId,
           settings: nextSettings,
         });
+        if (oauthRes.ok) return { sheetSynced: true };
+        lastErr = oauthRes.error || lastErr;
       }
     }
+    return { sheetSynced: false, sheetError: lastErr };
   };
 
-  // Save Supabase URL / Anon Key (and optionally switch active storage provider)
+  // Save Supabase URL / Anon Key (and automatically activate + propagate across devices when tables are ready)
   const handleSaveSupabaseConfig = async (
     url: string,
     anonKey: string,
@@ -2722,12 +2743,12 @@ export default function App() {
     setSupabaseConnectionStatus(status);
 
     let nextProvider: 'sheets' | 'supabase' | undefined;
-    if (activatePrimary === true && status.ok) {
-      nextProvider = 'supabase';
-      setExplicitSheetsOverrideFlag(false);
-    } else if (activatePrimary === false) {
+    if (activatePrimary === false) {
       nextProvider = 'sheets';
       setExplicitSheetsOverrideFlag(true);
+    } else if (status.ok && (activatePrimary === true || !isExplicitSheetsOverrideActive())) {
+      nextProvider = 'supabase';
+      setExplicitSheetsOverrideFlag(false);
     } else if (baseDb.settings.storageProvider === 'supabase' && status.ok) {
       nextProvider = 'supabase';
       setExplicitSheetsOverrideFlag(false);
@@ -2735,29 +2756,57 @@ export default function App() {
       nextProvider = baseDb.settings.storageProvider;
     }
 
+    const syncedTimeLabel = nextProvider === 'supabase' ? formatSyncTime() : baseDb.settings.supabaseLastSyncedAt;
     const nextSettings: SystemSettings = {
       ...baseDb.settings,
       supabaseUrl: cleanUrl || undefined,
       supabaseAnonKey: cleanKey || undefined,
       ...(nextProvider ? { storageProvider: nextProvider } : {}),
-      ...(nextProvider === 'supabase' ? { supabaseLastSyncedAt: formatSyncTime() } : {}),
+      ...(syncedTimeLabel ? { supabaseLastSyncedAt: syncedTimeLabel } : {}),
     };
-    const nextDb: AppDatabase = { ...baseDb, settings: nextSettings };
-    dbRef.current = nextDb;
-    setDb(nextDb);
+    let finalSettings = nextSettings;
+    let nextDb: AppDatabase = { ...baseDb, settings: nextSettings };
 
     if (status.ok && nextProvider === 'supabase') {
       await saveSupabaseSettings({ url: cleanUrl, anonKey: cleanKey }, nextSettings);
+      const synced = await fetchAllFromSupabase({ url: cleanUrl, anonKey: cleanKey }, nextSettings);
+      if (synced.ok && synced.db) {
+        finalSettings = {
+          ...synced.db.settings,
+          ...nextSettings,
+          storageProvider: 'supabase',
+          supabaseUrl: cleanUrl,
+          supabaseAnonKey: cleanKey,
+          supabaseLastSyncedAt: syncedTimeLabel || formatSyncTime(),
+        };
+        nextDb = {
+          ...synced.db,
+          settings: finalSettings,
+        };
+        lastSyncEpochRef.current = Date.now();
+        lastSupabaseSyncKeyRef.current = `${cleanUrl}|${cleanKey}`;
+        setLastSyncedAt(finalSettings.supabaseLastSyncedAt || formatSyncTime());
+      }
     }
-    await propagateStoragePointersToLegacySheetAndServer(nextSettings);
+
+    dbRef.current = nextDb;
+    setDb(nextDb);
+
+    const pointerRes = await propagateStoragePointersToLegacySheetAndServer(finalSettings);
 
     if (status.ok) {
-      showToast(
-        nextProvider === 'supabase'
-          ? 'บันทึกและเปิดใช้งาน Supabase เป็นฐานข้อมูลหลักแล้ว (พร้อมแจ้งให้เครื่องอื่นสลับตามอัตโนมัติ)'
-          : 'บันทึกการตั้งค่า Supabase สำเร็จและเชื่อมต่อได้ปกติ',
-        'success'
-      );
+      if (nextProvider === 'supabase') {
+        showToast(
+          pointerRes.sheetSynced
+            ? 'บันทึกและเปิดใช้ Supabase ทุกเครื่องเรียบร้อยแล้ว — เครื่องอื่นและแอปที่ติดตั้งผ่าน Chrome จะสลับใช้ Supabase อัตโนมัติ'
+            : pointerRes.sheetError
+            ? `เปิดใช้ Supabase แล้ว แต่ส่งต่อตัวชี้ลง Google Sheet ไม่สำเร็จ (${pointerRes.sheetError})`
+            : 'บันทึกและเปิดใช้ Supabase เป็นฐานข้อมูลหลักแล้ว',
+          'success'
+        );
+      } else {
+        showToast('บันทึกการตั้งค่า Supabase สำเร็จและเชื่อมต่อได้ปกติ', 'success');
+      }
     } else {
       showToast(
         `บันทึกค่าการเชื่อมต่อแล้ว แต่ตรวจสอบตารางยังไม่ผ่าน: ${status.error || 'กรุณาตรวจสอบ URL/Key และ SQL'}`,

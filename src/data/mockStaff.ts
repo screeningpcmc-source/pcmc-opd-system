@@ -11,10 +11,10 @@ import {
 } from '../types';
 import { DEFAULT_PRIMARY_ADMIN_OWNER, buildDefaultAdditionalAdminPins } from '../services/adminSecurity';
 
-export const DEFAULT_SPREADSHEET_ID = '1eldsoTvmVIDsKo9BJO2_Nvzjnemi805jpla5Qdc1Ys8';
+export const DEFAULT_SPREADSHEET_ID = '1eldsoTvmVIDsKo9BJO2_Nvzjnemi805jpIa5Qdc1Ys8';
 export const DEFAULT_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit`;
 export const DEFAULT_GAS_URL =
-  'https://script.google.com/macros/s/AKfycby6HA3-VEtckDuEmppJihqeEFxFlFujzXZsic6Vtl_S7DWqZ4NUMABduHtpQvXjWIdZcQ/exec';
+  'https://script.google.com/macros/s/AKfycby6HA3-VEtckDuEmppJihqeEFxFIFujzXZsic6VtI_S7DWqZ4NUMABduHtpQvXjWIdZcQ/exec';
 
 export const INITIAL_SETTINGS: SystemSettings = {
   nhppd: 0.4,

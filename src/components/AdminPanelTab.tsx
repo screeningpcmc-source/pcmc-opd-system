@@ -49,6 +49,7 @@ import {
 } from '../services/sheetsService';
 import {
   getEnvSupabaseConfig,
+  isSupabaseConfigured,
   resolveSupabaseConfig,
   SupabaseConnectionStatus,
 } from '../services/supabaseService';
@@ -295,6 +296,24 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const [isSavingSupabase, setIsSavingSupabase] = useState<boolean>(false);
   const [isTestingSupabase, setIsTestingSupabase] = useState<boolean>(false);
   const [isSwitchingProvider, setIsSwitchingProvider] = useState<boolean>(false);
+
+  const prevResolvedSbRef = useRef<{ url: string; anonKey: string }>({
+    url: initialSbConfig.url,
+    anonKey: initialSbConfig.anonKey,
+  });
+  useEffect(() => {
+    const prev = prevResolvedSbRef.current;
+    if (initialSbConfig.url && initialSbConfig.url !== prev.url) {
+      setSupabaseUrlInput(initialSbConfig.url);
+    }
+    if (initialSbConfig.anonKey && initialSbConfig.anonKey !== prev.anonKey) {
+      setSupabaseAnonKeyInput(initialSbConfig.anonKey);
+    }
+    prevResolvedSbRef.current = {
+      url: initialSbConfig.url,
+      anonKey: initialSbConfig.anonKey,
+    };
+  }, [initialSbConfig.url, initialSbConfig.anonKey]);
 
   // PIN Security Gate State
   const [pinInput, setPinInput] = useState<string>('');
@@ -1624,12 +1643,35 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                 </span>
               </div>
             </div>
+          ) : settings.storageProvider === 'supabase' && isSupabaseConfigured(settings) ? (
+            <div className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-start gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                <span>
+                  บันทึกและเปิดใช้งานตัวชี้ Supabase ข้ามเครื่องแล้ว — เครื่องอื่นและแอปที่ Install ผ่าน Chrome จะดึงค่า URL/Key และสลับมาใช้ Supabase อัตโนมัติเมื่อเปิดใช้งานโดยไม่ต้องกรอกใหม่
+                </span>
+              </div>
+              {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyEnvVars()}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border shrink-0 cursor-pointer transition-colors ${
+                    copiedEnvVars
+                      ? 'bg-emerald-600 text-white border-emerald-600'
+                      : 'bg-white hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                  }`}
+                >
+                  {copiedEnvVars ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedEnvVars ? 'คัดลอกค่า ENV แล้ว!' : 'คัดลอก VITE_SUPABASE_*'}</span>
+                </button>
+              )}
+            </div>
           ) : (
             <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div className="flex items-start gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
                 <span>
-                  แอปบน GitHub Pages / เครื่องที่ Install ผ่าน Chrome ยังไม่พบ `VITE_SUPABASE_URL` ใน Build — กรุณาเพิ่มค่าลงใน GitHub Secrets/Variables (หรือกดบันทึกเพื่อส่งต่อตัวชี้ผ่าน Google Sheet ให้อัตโนมัติ)
+                  กรอกค่า Supabase ด้านล่างแล้วกด “บันทึกและเปิดใช้ Supabase ทุกเครื่อง” เพียงครั้งเดียว ระบบจะส่งต่อตัวชี้ไปยังเครื่องอื่นและแอปที่ Install ผ่าน Chrome ให้อัตโนมัติ
                 </span>
               </div>
               {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
@@ -1700,7 +1742,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                 ) : (
                   <Save className="w-3.5 h-3.5" />
                 )}
-                <span>บันทึกและทดสอบ Supabase</span>
+                <span>
+                  {settings.storageProvider === 'supabase'
+                    ? 'บันทึกและทดสอบ Supabase'
+                    : 'บันทึกและเปิดใช้ Supabase ทุกเครื่อง'}
+                </span>
               </button>
             )}
 

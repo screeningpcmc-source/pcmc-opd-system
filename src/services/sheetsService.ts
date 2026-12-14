@@ -59,12 +59,29 @@ import {
   isExternalOpdOtRecord,
 } from '../types';
 import {
+  DEFAULT_GAS_URL,
+  DEFAULT_SPREADSHEET_ID,
+  DEFAULT_SPREADSHEET_URL,
   INITIAL_STAFF_LIST,
   INITIAL_WORKLOADS,
   INITIAL_LEAVES,
   INITIAL_OT,
   INITIAL_SETTINGS
 } from '../data/mockStaff';
+
+const LEGACY_TYPO_SPREADSHEET_ID = '1eldsoTvmVIDsKo9BJO2_Nvzjnemi805jpla5Qdc1Ys8';
+const LEGACY_TYPO_GAS_URL =
+  'https://script.google.com/macros/s/AKfycby6HA3-VEtckDuEmppJihqeEFxFlFujzXZsic6Vtl_S7DWqZ4NUMABduHtpQvXjWIdZcQ/exec';
+
+function healDefaultSheetId(raw?: string): string {
+  const clean = String(raw || '').trim();
+  return clean === LEGACY_TYPO_SPREADSHEET_ID ? DEFAULT_SPREADSHEET_ID : clean;
+}
+
+function healDefaultGasUrl(raw?: string): string {
+  const clean = String(raw || '').trim();
+  return clean === LEGACY_TYPO_GAS_URL ? DEFAULT_GAS_URL : clean;
+}
 import {
   DEFAULT_PRIMARY_ADMIN_OWNER,
   buildDefaultAdditionalAdminPins
@@ -1032,11 +1049,18 @@ export const loadLocalDatabase = (): AppDatabase => {
 
       const isUnlinked = Boolean(parsed.settings?.isUnlinked);
       const storedSpreadsheetId =
-        typeof parsed.settings?.spreadsheetId === 'string' ? parsed.settings.spreadsheetId.trim() : '';
-      const storedSpreadsheetUrl =
+        typeof parsed.settings?.spreadsheetId === 'string'
+          ? healDefaultSheetId(parsed.settings.spreadsheetId)
+          : '';
+      const rawStoredSpreadsheetUrl =
         typeof parsed.settings?.spreadsheetUrl === 'string' ? parsed.settings.spreadsheetUrl.trim() : '';
+      const storedSpreadsheetUrl = rawStoredSpreadsheetUrl.includes(LEGACY_TYPO_SPREADSHEET_ID)
+        ? DEFAULT_SPREADSHEET_URL
+        : rawStoredSpreadsheetUrl;
       const storedGasUrl =
-        typeof parsed.settings?.gasUrl === 'string' ? parsed.settings.gasUrl.trim() : '';
+        typeof parsed.settings?.gasUrl === 'string'
+          ? healDefaultGasUrl(parsed.settings.gasUrl)
+          : '';
 
       const mergedSettings: SystemSettings = {
         ...INITIAL_SETTINGS,
@@ -1225,11 +1249,14 @@ export const normalizeIncomingServerDb = (
 
   const isUnlinked = Boolean(rawSettings.isUnlinked);
   const storedSheetId =
-    typeof rawSettings.spreadsheetId === 'string' ? rawSettings.spreadsheetId.trim() : '';
-  const storedSheetUrl =
+    typeof rawSettings.spreadsheetId === 'string' ? healDefaultSheetId(rawSettings.spreadsheetId) : '';
+  const rawStoredSheetUrl =
     typeof rawSettings.spreadsheetUrl === 'string' ? rawSettings.spreadsheetUrl.trim() : '';
+  const storedSheetUrl = rawStoredSheetUrl.includes(LEGACY_TYPO_SPREADSHEET_ID)
+    ? DEFAULT_SPREADSHEET_URL
+    : rawStoredSheetUrl;
   const storedGasUrl =
-    typeof rawSettings.gasUrl === 'string' ? rawSettings.gasUrl.trim() : '';
+    typeof rawSettings.gasUrl === 'string' ? healDefaultGasUrl(rawSettings.gasUrl) : '';
 
   const mergedSettings: SystemSettings = {
     ...INITIAL_SETTINGS,
