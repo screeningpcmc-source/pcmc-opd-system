@@ -87,7 +87,9 @@ import {
   Link2,
   Clock,
   Copy,
-  Check
+  Check,
+  Search,
+  X
 } from 'lucide-react';
 
 interface ProductivityTabProps {
@@ -131,6 +133,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   const [eyeNaMappingMode, setEyeNaMappingMode] = useState<EyeNaMappingMode>('auto');
   const [includeEyeInPrint, setIncludeEyeInPrint] = useState<boolean>(true);
   const [isExportingEyeJpeg, setIsExportingEyeJpeg] = useState<boolean>(false);
+  const [breakdownSearch, setBreakdownSearch] = useState<string>('');
+  const [breakdownStatusFilter, setBreakdownStatusFilter] = useState<'ALL' | 'high' | 'optimal' | 'low'>('ALL');
   const reportSheetRef = useRef<HTMLDivElement | null>(null);
   const eyeReportSheetRef = useRef<HTMLDivElement | null>(null);
 
@@ -329,10 +333,16 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
     const generalNhppd = Number(settings.nhppd) > 0 ? Number(settings.nhppd) : 0.4;
     const screeningNhppd = Number(settings.screeningNhppd) > 0 ? Number(settings.screeningNhppd) : 0.1;
+    const customClinicNhppdCount = Object.keys(settings.clinicNhppdMap || {}).length;
     const hasScreeningRecords = filteredWorkloads.some(w => w.clinic === SCREENING_CLINIC_NAME);
     const isScreeningOnly =
       selectedClinic === SCREENING_CLINIC_NAME ||
       (filteredWorkloads.length > 0 && filteredWorkloads.every(w => w.clinic === SCREENING_CLINIC_NAME));
+    const selectedClinicNhppd =
+      selectedClinic !== 'ALL' ? getClinicNhppd(selectedClinic, settings) : generalNhppd;
+    const hasMixedNhppdInScope =
+      filteredWorkloads.length > 0 &&
+      new Set(filteredWorkloads.map(w => getClinicNhppd(w.clinic, settings))).size > 1;
 
     // 1) ผู้ป่วยเฉลี่ย/วัน = Total_Pt / จำนวนวันทำการ
     const avgPtPerDay = totalPt / workingDays;
@@ -346,6 +356,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     const ftc = (totalRequiredHours / workingDays) / stdHr;
     const effectiveNhppd = totalPt > 0
       ? totalRequiredHours / totalPt
+      : selectedClinic !== 'ALL'
+      ? selectedClinicNhppd
       : isScreeningOnly
       ? screeningNhppd
       : generalNhppd;
@@ -380,6 +392,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       skillMix,
       generalNhppd,
       screeningNhppd,
+      selectedClinicNhppd,
+      customClinicNhppdCount,
+      hasMixedNhppdInScope,
       effectiveNhppd,
       hasScreeningRecords,
       isScreeningOnly,
@@ -502,6 +517,17 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
     return list.sort((a, b) => b.totalPt - a.totalPt);
   }, [filteredWorkloads, settings, premiumSubClinics]);
+
+  const filteredClinicBreakdown = useMemo(() => {
+    const q = breakdownSearch.trim().toLowerCase();
+    return clinicBreakdown.filter((item) => {
+      if (q && !item.clinicName.toLowerCase().includes(q)) return false;
+      if (breakdownStatusFilter === 'high') return item.productivity > 115;
+      if (breakdownStatusFilter === 'optimal') return item.productivity >= 85 && item.productivity <= 115;
+      if (breakdownStatusFilter === 'low') return item.productivity > 0 && item.productivity < 85;
+      return true;
+    });
+  }, [clinicBreakdown, breakdownSearch, breakdownStatusFilter]);
 
   const normalizeClinicUnit = (clinicName?: string): string => {
     return normalizeWorkloadUnitName(clinicName, premiumSubClinics);
@@ -1799,11 +1825,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     const rnPct = stats.totalNursingStaff > 0 ? (stats.sumRN / stats.totalNursingStaff) * 100 : 0;
     const auxPct = stats.totalNursingStaff > 0 ? ((stats.sumPN + stats.sumNA) / stats.totalNursingStaff) * 100 : 0;
 
-    const nhppdFormulaVal = stats.isScreeningOnly
-      ? stats.screeningNhppd
-      : stats.hasScreeningRecords && selectedClinic === 'ALL'
-      ? Number(stats.effectiveNhppd.toFixed(2))
-      : stats.generalNhppd;
+    const nhppdFormulaVal =
+      selectedClinic !== 'ALL'
+        ? stats.selectedClinicNhppd
+        : stats.hasMixedNhppdInScope || stats.hasScreeningRecords
+        ? Number(stats.effectiveNhppd.toFixed(2))
+        : stats.generalNhppd;
 
     const fmtStaff = (n: number) =>
       n === 0 ? '' : Number.isInteger(n) ? String(n) : Number(n.toFixed(1)).toString();
@@ -2066,7 +2093,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
               เมนูที่ 4: สรุป Productivity, Skill Mix และ FTC ประจำเดือน
             </h2>
             <p className="text-xs text-amber-800">
-              คำนวณอัตโนมัติตามมาตรฐานภาระงานการพยาบาล สป.สธ. (NHPPD {stats.generalNhppd} / หน่วยคัดกรอง {stats.screeningNhppd} / Std {settings.stdHr} ชม. / {settings.annualHr} ชม.ต่อปี)
+              คำนวณอัตโนมัติตามมาตรฐานภาระงานการพยาบาล สป.สธ. (NHPPD {stats.generalNhppd} / หน่วยคัดกรอง {stats.screeningNhppd}{stats.customClinicNhppdCount > 0 ? ` / เฉพาะหน่วย ${stats.customClinicNhppdCount} หน่วย` : ''} / Std {settings.stdHr} ชม. / {settings.annualHr} ชม.ต่อปี)
             </p>
           </div>
         </div>
@@ -2202,41 +2229,41 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       {/* Main 6 Steps Formulas Cards */}
       <div className="no-print grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
         {/* Step 1: Avg Patients / Day */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
           <div className="flex items-center justify-between text-gray-500 text-xs">
             <span className="font-semibold">ข้อ 1) ผู้ป่วยเฉลี่ย/วัน</span>
             <span className="text-[10px] bg-slate-100 px-1.5 py-0.5 rounded font-mono">Total / Days</span>
           </div>
-          <div className="text-2xl font-extrabold text-blue-900">
+          <div className="text-2xl font-extrabold text-blue-900 tabular-nums">
             {stats.avgPtPerDay.toFixed(1)}{' '}
             <span className="text-xs font-normal text-gray-500">คน/วัน</span>
           </div>
-          <div className="text-[11px] text-gray-500">
+          <div className="text-[11px] text-gray-500 tabular-nums">
             ผู้ป่วยสะสม: {stats.totalPt.toLocaleString()} คน / {workingDays} วันทำการ
           </div>
         </div>
 
         {/* Step 2: FTC Required */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
           <div className="flex items-center justify-between text-gray-500 text-xs">
             <span className="font-semibold">ข้อ 2) อัตรากำลังที่ต้องการ (FTC)</span>
-            <span className="text-[10px] bg-slate-100 px-1.5 py-0.5 rounded font-mono">
-              {stats.isScreeningOnly
-                ? `(Pt * ${stats.screeningNhppd}) / ${settings.stdHr}`
-                : stats.hasScreeningRecords && selectedClinic === 'ALL'
-                ? `(Pt * ${stats.generalNhppd} / คัดกรอง ${stats.screeningNhppd}) / ${settings.stdHr}`
+            <span className="text-[10px] bg-slate-100 px-1.5 py-0.5 rounded font-mono tabular-nums">
+              {selectedClinic !== 'ALL'
+                ? `(Pt * ${stats.selectedClinicNhppd}) / ${settings.stdHr}`
+                : stats.hasMixedNhppdInScope || stats.hasScreeningRecords
+                ? `(Pt * ${Number(stats.effectiveNhppd.toFixed(2))} เฉลี่ยถ่วงน้ำหนัก) / ${settings.stdHr}`
                 : `(Pt * ${stats.generalNhppd}) / ${settings.stdHr}`}
             </span>
           </div>
-          <div className="text-2xl font-extrabold text-indigo-900">
+          <div className="text-2xl font-extrabold text-indigo-900 tabular-nums">
             {stats.ftc.toFixed(2)}{' '}
             <span className="text-xs font-normal text-gray-500">FTC</span>
           </div>
           <div className="text-[11px] text-gray-500">
-            {stats.isScreeningOnly ? (
-              <>NHPPD หน่วยคัดกรอง: <strong className="text-cyan-800">{stats.screeningNhppd}</strong> ชม. | ชม.มาตรฐาน: {settings.stdHr} ชม.</>
-            ) : stats.hasScreeningRecords && selectedClinic === 'ALL' ? (
-              <>NHPPD: ทั่วไป {stats.generalNhppd} / คัดกรอง <strong className="text-cyan-800">{stats.screeningNhppd}</strong> ชม. | มาตรฐาน: {settings.stdHr} ชม.</>
+            {selectedClinic !== 'ALL' ? (
+              <>NHPPD เฉพาะหน่วยนี้: <strong className="text-cyan-800 tabular-nums">{stats.selectedClinicNhppd}</strong> ชม. | ชม.มาตรฐาน: {settings.stdHr} ชม.</>
+            ) : stats.hasMixedNhppdInScope || stats.hasScreeningRecords ? (
+              <>NHPPD เฉลี่ย: <strong className="text-cyan-800 tabular-nums">{Number(stats.effectiveNhppd.toFixed(2))}</strong> ชม. (ทั่วไป {stats.generalNhppd} / คัดกรอง {stats.screeningNhppd}{stats.customClinicNhppdCount > 0 ? ` / เฉพาะหน่วย ${stats.customClinicNhppdCount} แห่ง` : ''})</>
             ) : (
               <>NHPPD: {stats.generalNhppd} ชม. (หน่วยคัดกรอง {stats.screeningNhppd}) | ชม.มาตรฐาน: {settings.stdHr} ชม.</>
             )}
@@ -2244,12 +2271,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         </div>
 
         {/* Step 3: Output Required / Day */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
           <div className="flex items-center justify-between text-gray-500 text-xs">
             <span className="font-semibold">ข้อ 3) Output (ต้องการ/วัน)</span>
             <span className="text-[10px] bg-slate-100 px-1.5 py-0.5 rounded font-mono">FTC*2080 / (245*8)</span>
           </div>
-          <div className="text-2xl font-extrabold text-emerald-900">
+          <div className="text-2xl font-extrabold text-emerald-900 tabular-nums">
             {stats.output.toFixed(2)}{' '}
             <span className="text-xs font-normal text-gray-500">แรง/วัน</span>
           </div>
@@ -2259,12 +2286,12 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         </div>
 
         {/* Step 4: Input Scheduled / Day */}
-        <div className="bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-gray-200 shadow-2xs space-y-1.5">
           <div className="flex items-center justify-between text-gray-500 text-xs">
             <span className="font-semibold">ข้อ 4) Input (จัดเฉลี่ย/วัน)</span>
             <span className="text-[10px] bg-slate-100 px-1.5 py-0.5 rounded font-mono">(RN+PN+NA) / Days</span>
           </div>
-          <div className="text-2xl font-extrabold text-cyan-900">
+          <div className="text-2xl font-extrabold text-cyan-900 tabular-nums">
             {stats.input.toFixed(2)}{' '}
             <span className="text-xs font-normal text-gray-500">แรง/วัน</span>
           </div>
@@ -2274,7 +2301,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         </div>
 
         {/* Step 5: Productivity % */}
-        <div className={`rounded-2xl p-4 border-2 shadow-sm space-y-1.5 ${
+        <div className={`interactive-card rounded-2xl p-4 border-2 shadow-sm space-y-1.5 ${
           stats.productivity > 115 ? 'bg-red-50/50 border-red-300' :
           stats.productivity >= 85 ? 'bg-emerald-50/50 border-emerald-300' :
           'bg-amber-50/50 border-amber-300'
@@ -2285,7 +2312,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
               (Output / Input) * 100
             </span>
           </div>
-          <div className={`text-3xl font-black ${
+          <div className={`text-3xl font-black tabular-nums ${
             stats.productivity > 115 ? 'text-red-900' :
             stats.productivity >= 85 ? 'text-emerald-900' :
             'text-amber-900'
@@ -2298,14 +2325,14 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         </div>
 
         {/* Step 6: Skill Mix % */}
-        <div className="bg-white rounded-2xl p-4 border border-purple-200 shadow-2xs space-y-1.5">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-purple-200 shadow-2xs space-y-1.5">
           <div className="flex items-center justify-between text-gray-500 text-xs">
             <span className="font-bold text-purple-900">ข้อ 6) Skill Mix (%)</span>
             <span className="text-[10px] bg-purple-50 px-2 py-0.5 rounded-full text-purple-800 font-mono">
               RN / (RN+PN+NA)
             </span>
           </div>
-          <div className="text-3xl font-extrabold text-purple-900">
+          <div className="text-3xl font-extrabold text-purple-900 tabular-nums">
             {stats.skillMix.toFixed(1)}%
           </div>
           <div className="text-[11px] text-gray-500">
@@ -2849,10 +2876,62 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
       {/* Comparison Table by Clinic */}
       <div className="no-print bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
-        <h3 className="text-xs font-bold text-gray-900 flex items-center justify-between border-b pb-2">
-          <span>เปรียบเทียบภาระงานและ Productivity แยกรายห้องตรวจ ({clinicBreakdown.length} คลินิก)</span>
-          <span className="text-[11px] font-normal text-gray-500">จัดเรียงตามจำนวนผู้ป่วย</span>
-        </h3>
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-2.5 border-b pb-3">
+          <div>
+            <h3 className="text-xs font-bold text-gray-900">
+              เปรียบเทียบภาระงานและ Productivity แยกรายห้องตรวจ ({filteredClinicBreakdown.length}/{clinicBreakdown.length} คลินิก)
+            </h3>
+            <p className="text-[11px] text-gray-500 mt-0.5">
+              คลิกที่แถวห้องตรวจเพื่อดูข้อมูลแบบฟอร์มรายวันของหน่วยนั้นทันที
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2" />
+              <input
+                type="text"
+                value={breakdownSearch}
+                onChange={(e) => setBreakdownSearch(e.target.value)}
+                placeholder="ค้นหาชื่อห้องตรวจ..."
+                className="text-xs rounded-lg border border-gray-300 py-1.5 pl-8 pr-7 bg-white w-44 outline-none focus:border-amber-500"
+              />
+              {breakdownSearch && (
+                <button
+                  type="button"
+                  onClick={() => setBreakdownSearch('')}
+                  className="absolute right-2 top-1.5 text-gray-400 hover:text-gray-600 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+
+            <div className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
+              {(
+                [
+                  { id: 'ALL', label: 'ทั้งหมด' },
+                  { id: 'high', label: '>115%' },
+                  { id: 'optimal', label: '85–115%' },
+                  { id: 'low', label: '<85%' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setBreakdownStatusFilter(opt.id)}
+                  className={`px-2 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap ${
+                    breakdownStatusFilter === opt.id
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
 
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
@@ -2869,13 +2948,18 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {clinicBreakdown.map((item) => {
+              {filteredClinicBreakdown.map((item) => {
                 const itemStatus = getProductivityStatus(item.productivity);
                 const isScreening = item.clinicName === SCREENING_CLINIC_NAME;
                 return (
                   <tr
                     key={item.clinicName}
-                    className={item.isPremiumGroup ? 'bg-orange-50/40 hover:bg-orange-50/70' : 'hover:bg-slate-50/80'}
+                    onClick={() => {
+                      setSelectedClinic(item.clinicName);
+                      window.scrollTo({ top: 0, behavior: 'smooth' });
+                    }}
+                    title="คลิกเพื่อเลือกดูข้อมูลของห้องตรวจนี้"
+                    className={`interactive-row cursor-pointer ${item.isPremiumGroup ? 'bg-orange-50/40 hover:bg-orange-50/75' : 'hover:bg-amber-50/45'}`}
                   >
                     <td className="py-2 px-3 font-bold text-gray-900">
                       <div className="flex items-center gap-1.5 flex-wrap">
@@ -2900,21 +2984,21 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                         </div>
                       )}
                     </td>
-                    <td className="py-2 px-2 text-center">
-                      <span className={`inline-block px-1.5 py-0.5 rounded text-[10px] font-bold ${
-                        isScreening
-                          ? 'bg-cyan-100 text-cyan-800 border border-cyan-300'
+                    <td className="py-2 px-2 text-center font-mono font-bold tabular-nums text-xs">
+                      <span className={
+                        isScreening || (settings.clinicNhppdMap && settings.clinicNhppdMap[item.clinicName] !== undefined)
+                          ? 'text-cyan-800'
                           : item.isPremiumGroup
-                          ? 'bg-orange-100 text-orange-900 border border-orange-300'
-                          : 'bg-slate-100 text-slate-700'
-                      }`}>
+                          ? 'text-orange-900'
+                          : 'text-slate-700'
+                      }>
                         {item.clinicNhppd}
                       </span>
                     </td>
-                    <td className="py-2 px-2 text-right text-gray-700 font-semibold">{item.totalPt.toLocaleString()}</td>
-                    <td className="py-2 px-2 text-right font-medium text-blue-900">{item.avgPt}</td>
-                    <td className="py-2 px-2 text-right text-gray-800">{item.nursingStaffPerDay}</td>
-                    <td className="py-2 px-2 text-right font-medium text-purple-900">{item.skillMix}%</td>
+                    <td className="py-2 px-2 text-right text-gray-700 font-semibold tabular-nums">{item.totalPt.toLocaleString()}</td>
+                    <td className="py-2 px-2 text-right font-medium text-blue-900 tabular-nums">{item.avgPt}</td>
+                    <td className="py-2 px-2 text-right text-gray-800 tabular-nums">{item.nursingStaffPerDay}</td>
+                    <td className="py-2 px-2 text-right font-medium text-purple-900 tabular-nums">{item.skillMix}%</td>
                     <td className="py-2 px-3 text-center font-extrabold text-sm">
                       <span className={
                         item.productivity > 115 ? 'text-red-700' :

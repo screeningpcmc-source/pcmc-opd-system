@@ -7989,6 +7989,7 @@ export default function App() {
 
           {/* Active Workspace Content */}
           <div className="macos-gg-window-body space-y-4">
+            <div key={activeTab} className="animate-tab-enter print:animate-none space-y-4">
             {/* Tab 1: Daily Workload Entry */}
             {activeTab === 'workload' && (
               <DailyWorkloadTab
@@ -8117,6 +8118,7 @@ export default function App() {
                 onOpenSupabaseMigration={() => setIsSupabaseMigrationOpen(true)}
               />
             )}
+            </div>
           </div>
         </div>
       </main>

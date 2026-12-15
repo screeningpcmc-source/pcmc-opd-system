@@ -1389,7 +1389,7 @@ function verifyAdminPinInGas_(enteredPin) {
   return false;
 }
 
-function replaceSheetBodyRows_(sheet, rows) {
+function replaceSheetBodyRows_(sheet, rows, deferFlush) {
   var lastRow = sheet.getLastRow();
   var maxCols = Math.max(sheet.getLastColumn(), (rows && rows.length > 0 ? rows[0].length : 1), 1);
   if (lastRow > 1) {
@@ -1401,7 +1401,9 @@ function replaceSheetBodyRows_(sheet, rows) {
     }
     sheet.getRange(2, 1, rows.length, rows[0].length).setValues(rows);
   }
-  SpreadsheetApp.flush();
+  if (!deferFlush) {
+    SpreadsheetApp.flush();
+  }
 }
 
 function isValidEmployeeCodeGas_(code) {
@@ -1423,7 +1425,7 @@ function resolveStaffCodeAndIdGas_(s) {
   };
 }
 
-function writeStaffRowsToSheet_(staffList) {
+function writeStaffRowsToSheet_(staffList, opts) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.STAFF, [
     'Staff_ID', 'Name', 'Position', 'Home_Clinic', 'Status', 'Start_Date', 'End_Date', 'Employee_Code'
   ]);
@@ -1441,7 +1443,7 @@ function writeStaffRowsToSheet_(staffList) {
       ids.employeeCode
     ];
   });
-  replaceSheetBodyRows_(sheet, rows);
+  replaceSheetBodyRows_(sheet, rows, Boolean(opts && opts.deferFlush));
 }
 
 function scoreWorkloadObjGas_(w) {
@@ -1492,11 +1494,13 @@ function deduplicateWorkloadObjectsGas_(workloads) {
   return orderedKeys.map(function(k) { return bySlot[k]; });
 }
 
-function writeWorkloadRowsToSheet_(workloads) {
+function writeWorkloadRowsToSheet_(workloads, opts) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.WORKLOAD, WORKLOAD_BASE_HEADERS);
   ensureWorkloadColumns_(sheet);
   var firstHeader = String(sheet.getRange(1, 1).getValue() || '').trim();
-  var cleanWorkloads = deduplicateWorkloadObjectsGas_(workloads || []);
+  var cleanWorkloads = (opts && opts.skipDedup)
+    ? (Array.isArray(workloads) ? workloads : [])
+    : deduplicateWorkloadObjectsGas_(workloads || []);
   var rows = cleanWorkloads.map(function(entry, idx) {
     var adultPt = Number(entry.adultPt || 0);
     var childPt = Number(entry.childPt || 0);
@@ -1526,15 +1530,17 @@ function writeWorkloadRowsToSheet_(workloads) {
     }
     return baseRow;
   });
-  replaceSheetBodyRows_(sheet, rows);
+  replaceSheetBodyRows_(sheet, rows, Boolean(opts && opts.deferFlush));
 }
 
-function writeLeaveRowsToSheet_(leaves) {
+function writeLeaveRowsToSheet_(leaves, opts) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.LEAVE, [
     'Start_Date', 'End_Date', 'Staff_Name', 'Position', 'Clinic', 'Leave_Type', 'Days', 'Note'
   ]);
   var firstHeader = String(sheet.getRange(1, 1).getValue() || '').trim();
-  var cleanLeaves = deduplicateLeaveObjectsGas_(leaves || []);
+  var cleanLeaves = (opts && opts.skipDedup)
+    ? (Array.isArray(leaves) ? leaves : [])
+    : deduplicateLeaveObjectsGas_(leaves || []);
   var rows = cleanLeaves.map(function(leave, idx) {
     var baseRow = [
       String(leave.startDate || ''),
@@ -1551,10 +1557,10 @@ function writeLeaveRowsToSheet_(leaves) {
     }
     return baseRow;
   });
-  replaceSheetBodyRows_(sheet, rows);
+  replaceSheetBodyRows_(sheet, rows, Boolean(opts && opts.deferFlush));
 }
 
-function writeOtRowsToSheet_(otList) {
+function writeOtRowsToSheet_(otList, opts) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.OT, [
     'Date', 'Shift', 'Staff_Name', 'Position', 'Home_Clinic', 'Work_Clinic', 'Hours', 'Employee_Code'
   ]);
@@ -1576,10 +1582,10 @@ function writeOtRowsToSheet_(otList) {
     }
     return baseRow;
   });
-  replaceSheetBodyRows_(sheet, rows);
+  replaceSheetBodyRows_(sheet, rows, Boolean(opts && opts.deferFlush));
 }
 
-function writeSettingsToSheet_(settings) {
+function writeSettingsToSheet_(settings, opts) {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.SETTINGS, ['Key', 'Value']);
   var existingData = getSheetRowsNormalized_(SHEET_NAMES.SETTINGS, 2);
   var existingMap = {};
@@ -1593,6 +1599,11 @@ function writeSettingsToSheet_(settings) {
   var resolvedClinicCostCenters = settings.clinicCostCenters
     ? JSON.stringify(settings.clinicCostCenters)
     : (existingMap['Clinic_Cost_Centers'] || '{}');
+  var resolvedClinicNhppdMap = JSON.stringify(
+    settings.clinicNhppdMap !== undefined
+      ? parseClinicNhppdMapGas_(settings.clinicNhppdMap)
+      : parseClinicNhppdMapGas_(existingMap['Clinic_NHPPD_Map'])
+  );
   var resolvedOtHourlyRates = settings.otHourlyRates
     ? JSON.stringify(settings.otHourlyRates)
     : (existingMap['OT_Hourly_Rates'] || '{}');
@@ -1628,6 +1639,7 @@ function writeSettingsToSheet_(settings) {
   var entries = [
     ['NHPPD', String(settings.nhppd || 0.4)],
     ['Screening_NHPPD', String(settings.screeningNhppd || 0.1)],
+    ['Clinic_NHPPD_Map', resolvedClinicNhppdMap],
     ['Std_Hr', String(settings.stdHr || 7)],
     ['Annual_Hr', String(settings.annualHr || 2080)],
     ['Work_Days', String(settings.workDays || 245)],
@@ -1690,6 +1702,7 @@ function writeSettingsToSheet_(settings) {
   entries.push(['Storage_Provider', resolvedStorageProvider]);
   if (resolvedSupabaseUrl) entries.push(['Supabase_URL', resolvedSupabaseUrl]);
   if (resolvedSupabaseAnonKey) entries.push(['Supabase_Anon_Key', resolvedSupabaseAnonKey]);
+  syncSupabasePropsGas_(resolvedStorageProvider, resolvedSupabaseUrl, resolvedSupabaseAnonKey);
 
   if (existingMap['Line_Last_Sent_At']) entries.push(['Line_Last_Sent_At', existingMap['Line_Last_Sent_At']]);
   if (existingMap['Line_Last_Sent_Report_Date']) entries.push(['Line_Last_Sent_Report_Date', existingMap['Line_Last_Sent_Report_Date']]);
@@ -1702,10 +1715,10 @@ function writeSettingsToSheet_(settings) {
   if (resolvedPin) {
     entries.push(['Admin_Pin', resolvedPin]);
   }
-  replaceSheetBodyRows_(sheet, entries);
+  replaceSheetBodyRows_(sheet, entries, Boolean(opts && opts.deferFlush));
 }
 
-function appendAuditRowsToSheet_(auditList) {
+function appendAuditRowsToSheet_(auditList, opts) {
   if (!auditList || auditList.length === 0) return;
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.AUDIT, [
     'Timestamp', 'Action', 'Target_Name', 'Summary', 'Reason', 'Edited_By'
@@ -1735,7 +1748,9 @@ function appendAuditRowsToSheet_(auditList) {
 
   if (toAppend.length > 0) {
     sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, 6).setValues(toAppend);
-    SpreadsheetApp.flush();
+    if (!(opts && opts.deferFlush)) {
+      SpreadsheetApp.flush();
+    }
   }
 }
 
@@ -2719,6 +2734,12 @@ function updateSettingsKeysFromApi_(payload) {
 
     if (key === 'Gas_Web_App_URL' && val) {
       PropertiesService.getScriptProperties().setProperty('GAS_WEB_APP_URL', val);
+    } else if (key === 'Storage_Provider' && val) {
+      PropertiesService.getScriptProperties().setProperty('STORAGE_PROVIDER', val);
+    } else if (key === 'Supabase_URL' && val) {
+      PropertiesService.getScriptProperties().setProperty('SUPABASE_URL', val.replace(/\/+$/, ''));
+    } else if (key === 'Supabase_Anon_Key' && val) {
+      PropertiesService.getScriptProperties().setProperty('SUPABASE_ANON_KEY', val);
     }
 
     var existingRow = existingRowByKey[key];
@@ -2932,7 +2953,11 @@ function readCurrentOtAsObjectsGas_() {
 
 function syncAdminAllFromApi_(payload) {
   var dirty = payload.dirty || {};
-  var staffData = getSheetRowsNormalized_(SHEET_NAMES.STAFF, 8);
+  var backupOverwriteOnly = Boolean(payload.backupOverwriteOnly);
+  var skipRecalculate = Boolean(payload.skipRecalculate) || backupOverwriteOnly;
+  var skipReadAllResponse = Boolean(payload.skipReadAllResponse) || backupOverwriteOnly;
+  var writeOpts = backupOverwriteOnly ? { skipDedup: true, deferFlush: true } : {};
+
   var deletedWSet = {};
   (Array.isArray(payload.deletedWorkloadKeys) ? payload.deletedWorkloadKeys : []).forEach(function(k) {
     deletedWSet[String(k || '')] = true;
@@ -2942,58 +2967,86 @@ function syncAdminAllFromApi_(payload) {
     deletedOSet[String(k || '')] = true;
   });
 
-  if (dirty.staff || (staffData.rows.length === 0 && Array.isArray(payload.staff) && payload.staff.length > 0)) {
-    writeStaffRowsToSheet_(payload.staff || []);
+  if (dirty.staff) {
+    writeStaffRowsToSheet_(payload.staff || [], writeOpts);
+  } else if (Array.isArray(payload.staff) && payload.staff.length > 0) {
+    var staffData = getSheetRowsNormalized_(SHEET_NAMES.STAFF, 8);
+    if (staffData.rows.length === 0) {
+      writeStaffRowsToSheet_(payload.staff || [], writeOpts);
+    }
   }
+
   if (dirty.workloads && Array.isArray(payload.workloads)) {
-    var mergedW = payload.workloads.slice();
-    var payloadSlots = {};
-    mergedW.forEach(function(w) {
-      if (!w || !w.date || !w.clinic) return;
-      var sKey = normalizeSheetDateGas_(w.date) + '|' + normGasKeyText_(w.shift) + '|' + normGasKeyText_(w.clinic) + '|' + getWorkloadTypeGroupGas_(w.recordType);
-      payloadSlots[sKey] = true;
-    });
-    // Non-destructive merge: preserve any concurrent remote sheet rows not deleted by Admin
-    readCurrentWorkloadsAsObjectsGas_().forEach(function(rw) {
-      var rSlot = rw.date + '|' + rw.shift + '|' + rw.clinic + '|' + getWorkloadTypeGroupGas_(rw.recordType);
-      var rFullKey = buildWorkloadObjFullKeyGas_(rw);
-      if (!payloadSlots[rSlot] && !deletedWSet[rFullKey]) {
-        payloadSlots[rSlot] = true;
-        mergedW.push(rw);
-      }
-    });
-    writeWorkloadRowsToSheet_(mergedW);
+    if (backupOverwriteOnly) {
+      writeWorkloadRowsToSheet_(payload.workloads, writeOpts);
+    } else {
+      var mergedW = payload.workloads.slice();
+      var payloadSlots = {};
+      mergedW.forEach(function(w) {
+        if (!w || !w.date || !w.clinic) return;
+        var sKey = normalizeSheetDateGas_(w.date) + '|' + normGasKeyText_(w.shift) + '|' + normGasKeyText_(w.clinic) + '|' + getWorkloadTypeGroupGas_(w.recordType);
+        payloadSlots[sKey] = true;
+      });
+      // Non-destructive merge: preserve any concurrent remote sheet rows not deleted by Admin
+      readCurrentWorkloadsAsObjectsGas_().forEach(function(rw) {
+        var rSlot = rw.date + '|' + rw.shift + '|' + rw.clinic + '|' + getWorkloadTypeGroupGas_(rw.recordType);
+        var rFullKey = buildWorkloadObjFullKeyGas_(rw);
+        if (!payloadSlots[rSlot] && !deletedWSet[rFullKey]) {
+          payloadSlots[rSlot] = true;
+          mergedW.push(rw);
+        }
+      });
+      writeWorkloadRowsToSheet_(mergedW, writeOpts);
+    }
   }
+
   if (dirty.leaves && Array.isArray(payload.leaves)) {
-    writeLeaveRowsToSheet_(payload.leaves);
-  } else {
+    writeLeaveRowsToSheet_(payload.leaves, writeOpts);
+  } else if (!backupOverwriteOnly) {
     deduplicateLeaveSheetRows_();
   }
+
   if (dirty.ot && Array.isArray(payload.ot)) {
-    var mergedOt = payload.ot.slice();
-    var payloadOtSlots = {};
-    mergedOt.forEach(function(o) {
-      if (!o || !o.date || !o.staffName) return;
-      payloadOtSlots[normalizeSheetDateGas_(o.date) + '|' + normGasKeyText_(o.shift) + '|' + normalizeStaffNameGas_(o.staffName)] = true;
-    });
-    readCurrentOtAsObjectsGas_().forEach(function(ro) {
-      var oSlot = ro.date + '|' + ro.shift + '|' + ro.staffName;
-      var oKey = buildOtKeyGas_(ro.date, ro.shift, ro.staffName, ro.homeClinic, ro.workClinic);
-      if (!payloadOtSlots[oSlot] && !deletedOSet[oKey]) {
-        payloadOtSlots[oSlot] = true;
-        mergedOt.push(ro);
-      }
-    });
-    writeOtRowsToSheet_(mergedOt);
+    if (backupOverwriteOnly) {
+      writeOtRowsToSheet_(payload.ot, writeOpts);
+    } else {
+      var mergedOt = payload.ot.slice();
+      var payloadOtSlots = {};
+      mergedOt.forEach(function(o) {
+        if (!o || !o.date || !o.staffName) return;
+        payloadOtSlots[normalizeSheetDateGas_(o.date) + '|' + normGasKeyText_(o.shift) + '|' + normalizeStaffNameGas_(o.staffName)] = true;
+      });
+      readCurrentOtAsObjectsGas_().forEach(function(ro) {
+        var oSlot = ro.date + '|' + ro.shift + '|' + ro.staffName;
+        var oKey = buildOtKeyGas_(ro.date, ro.shift, ro.staffName, ro.homeClinic, ro.workClinic);
+        if (!payloadOtSlots[oSlot] && !deletedOSet[oKey]) {
+          payloadOtSlots[oSlot] = true;
+          mergedOt.push(ro);
+        }
+      });
+      writeOtRowsToSheet_(mergedOt, writeOpts);
+    }
   }
+
   if (dirty.settings && payload.settings) {
-    writeSettingsToSheet_(payload.settings);
+    writeSettingsToSheet_(payload.settings, writeOpts);
   }
   if (Array.isArray(payload.auditLogs) && payload.auditLogs.length > 0) {
-    appendAuditRowsToSheet_(payload.auditLogs);
+    appendAuditRowsToSheet_(payload.auditLogs, writeOpts);
   }
-  if (dirty.staff || dirty.workloads || dirty.leaves || dirty.ot || dirty.settings) {
+  if (backupOverwriteOnly) {
+    SpreadsheetApp.flush();
+  }
+  if (!skipRecalculate && (dirty.staff || dirty.workloads || dirty.leaves || dirty.ot || dirty.settings)) {
     recalculateWorkloadsForDatesGas_(null);
+  }
+  if (skipReadAllResponse) {
+    return {
+      success: true,
+      backupSaved: true,
+      targeted: true,
+      skippedRecalculate: skipRecalculate
+    };
   }
   return buildPublicReadAllPayload_();
 }
@@ -3481,6 +3534,57 @@ function recalculateAllWorkloadsUi() {
  * ==============================================================================
  */
 
+function syncSupabasePropsGas_(storageProvider, supabaseUrl, supabaseAnonKey) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (storageProvider !== undefined && storageProvider !== null && String(storageProvider).trim() !== '') {
+      props.setProperty('STORAGE_PROVIDER', String(storageProvider).trim());
+    }
+    if (supabaseUrl !== undefined && supabaseUrl !== null && String(supabaseUrl).trim() !== '') {
+      props.setProperty('SUPABASE_URL', String(supabaseUrl).trim().replace(/\/+$/, ''));
+    }
+    if (supabaseAnonKey !== undefined && supabaseAnonKey !== null && String(supabaseAnonKey).trim() !== '') {
+      props.setProperty('SUPABASE_ANON_KEY', String(supabaseAnonKey).trim());
+    }
+  } catch (e) {}
+}
+
+function parseClinicNhppdMapGas_(raw) {
+  var obj = raw;
+  if (typeof raw === 'string') {
+    try {
+      obj = JSON.parse(raw || '{}');
+    } catch (e) {
+      obj = {};
+    }
+  }
+  var out = {};
+  if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+    Object.keys(obj).forEach(function(k) {
+      var key = normGasKeyText_(k);
+      var num = Number(obj[k]);
+      if (key && isFinite(num) && num > 0) {
+        out[key] = num;
+      }
+    });
+  }
+  return out;
+}
+
+function resolveUnitNhppdGas_(clinicName, settingsMap) {
+  var cNorm = normGasKeyText_(clinicName);
+  var customMap = parseClinicNhppdMapGas_(settingsMap && settingsMap['Clinic_NHPPD_Map']);
+  if (cNorm && isFinite(Number(customMap[cNorm])) && Number(customMap[cNorm]) > 0) {
+    return Number(customMap[cNorm]);
+  }
+  var screeningNhppd = Number(settingsMap && settingsMap['Screening_NHPPD']);
+  if (cNorm === 'หน่วยคัดกรอง') {
+    return isFinite(screeningNhppd) && screeningNhppd > 0 ? screeningNhppd : 0.1;
+  }
+  var generalNhppd = Number(settingsMap && settingsMap['NHPPD']);
+  return isFinite(generalNhppd) && generalNhppd > 0 ? generalNhppd : 0.4;
+}
+
 function readSettingsMapGas_() {
   var sheet = ensureSheetWithHeaders_(SHEET_NAMES.SETTINGS, ['Key', 'Value']);
   var data = getSheetRowsNormalized_(SHEET_NAMES.SETTINGS, 2);
@@ -3488,7 +3592,291 @@ function readSettingsMapGas_() {
   data.rows.forEach(function(r) {
     if (r[0]) map[String(r[0]).trim()] = String(r[1] || '').trim();
   });
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var pProvider = String(props.getProperty('STORAGE_PROVIDER') || '').trim();
+    var pUrl = String(props.getProperty('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
+    var pKey = String(props.getProperty('SUPABASE_ANON_KEY') || '').trim();
+    if (!map['Storage_Provider'] && pProvider) map['Storage_Provider'] = pProvider;
+    if (!map['Supabase_URL'] && pUrl) map['Supabase_URL'] = pUrl;
+    if (!map['Supabase_Anon_Key'] && pKey) map['Supabase_Anon_Key'] = pKey;
+  } catch (e) {}
   return map;
+}
+
+function getSupabaseConnectionConfigGas_(settingsMap) {
+  var props = PropertiesService.getScriptProperties();
+  var provider = String((settingsMap && settingsMap['Storage_Provider']) || props.getProperty('STORAGE_PROVIDER') || '').trim().toLowerCase();
+  var url = String((settingsMap && settingsMap['Supabase_URL']) || props.getProperty('SUPABASE_URL') || '').trim().replace(/\/+$/, '');
+  var anonKey = String((settingsMap && settingsMap['Supabase_Anon_Key']) || props.getProperty('SUPABASE_ANON_KEY') || '').trim();
+  var active = provider === 'supabase' && /^https?:\/\/.+/i.test(url) && Boolean(anonKey);
+  return {
+    active: active,
+    provider: provider || 'sheets',
+    url: url,
+    anonKey: anonKey
+  };
+}
+
+function fetchSupabaseTableGas_(cfg, tableName, selectCols, orderParam) {
+  if (!cfg || !cfg.active) return { ok: false, error: 'Supabase is not active', rows: [] };
+  var allRows = [];
+  var pageSize = 1000;
+  var maxPages = 15;
+  for (var p = 0; p < maxPages; p++) {
+    var from = p * pageSize;
+    var to = from + pageSize - 1;
+    var endpoint = cfg.url + '/rest/v1/' + encodeURIComponent(tableName) + '?select=' + encodeURIComponent(selectCols);
+    if (orderParam) endpoint += '&order=' + encodeURIComponent(orderParam);
+    try {
+      var res = UrlFetchApp.fetch(endpoint, {
+        method: 'get',
+        headers: {
+          apikey: cfg.anonKey,
+          Authorization: 'Bearer ' + cfg.anonKey,
+          Range: from + '-' + to,
+          Prefer: 'count=none'
+        },
+        muteHttpExceptions: true
+      });
+      var code = res.getResponseCode();
+      if (code < 200 || code >= 300) {
+        return { ok: false, error: tableName + ': HTTP ' + code + ' ' + res.getContentText(), rows: allRows };
+      }
+      var batch = JSON.parse(res.getContentText() || '[]');
+      if (!Array.isArray(batch)) batch = [];
+      allRows = allRows.concat(batch);
+      if (batch.length < pageSize) break;
+    } catch (err) {
+      return { ok: false, error: String(err && err.message ? err.message : err), rows: allRows };
+    }
+  }
+  return { ok: true, rows: allRows };
+}
+
+function formatSupabaseWorkloadNoteGas_(row) {
+  var noteStr = String((row && row.note) || '').trim();
+  if (row && row.is_off_duty && noteStr.indexOf('[[OFF_DUTY_JSON:') === -1) {
+    noteStr = (noteStr ? noteStr + ' ' : '') + '[[OFF_DUTY_JSON:' + JSON.stringify({ r: String(row.off_duty_reason || '') }) + ']]';
+  }
+  if (row && Array.isArray(row.off_duty_staff) && row.off_duty_staff.length > 0 && noteStr.indexOf('[[OFF_STAFF_JSON:') === -1) {
+    noteStr = (noteStr ? noteStr + ' ' : '') + '[[OFF_STAFF_JSON:' + JSON.stringify(row.off_duty_staff) + ']]';
+  }
+  if (row && row.referral_data && typeof row.referral_data === 'object' && noteStr.indexOf('[[REFERRAL_JSON:') === -1) {
+    noteStr = (noteStr ? noteStr + ' ' : '') + '[[REFERRAL_JSON:' + JSON.stringify(row.referral_data) + ']]';
+  }
+  return noteStr;
+}
+
+function mergeSupabaseSystemSettingsIntoMapGas_(baseMap, sVal) {
+  var out = {};
+  Object.keys(baseMap || {}).forEach(function(k) { out[k] = baseMap[k]; });
+  if (!sVal || typeof sVal !== 'object') return out;
+  if (sVal.nhppd !== undefined) out['NHPPD'] = String(sVal.nhppd);
+  if (sVal.screeningNhppd !== undefined) out['Screening_NHPPD'] = String(sVal.screeningNhppd);
+  if (sVal.clinicNhppdMap !== undefined) out['Clinic_NHPPD_Map'] = JSON.stringify(parseClinicNhppdMapGas_(sVal.clinicNhppdMap));
+  if (sVal.stdHr !== undefined) out['Std_Hr'] = String(sVal.stdHr);
+  if (sVal.annualHr !== undefined) out['Annual_Hr'] = String(sVal.annualHr);
+  if (sVal.workDays !== undefined) out['Work_Days'] = String(sVal.workDays);
+  if (Array.isArray(sVal.inTimeClinics) && sVal.inTimeClinics.length > 0) out['In_Time_Clinics'] = sVal.inTimeClinics.join(', ');
+  if (Array.isArray(sVal.outTimeClinics) && sVal.outTimeClinics.length > 0) out['Out_Time_Clinics'] = sVal.outTimeClinics.join(', ');
+  if (Array.isArray(sVal.premiumSubClinics) && sVal.premiumSubClinics.length > 0) out['Premium_Sub_Clinics'] = sVal.premiumSubClinics.join(', ');
+  if (Array.isArray(sVal.leaveTypes) && sVal.leaveTypes.length > 0) out['Leave_Types'] = sVal.leaveTypes.join(', ');
+  if (Array.isArray(sVal.customHolidays)) out['Custom_Holidays'] = JSON.stringify(sVal.customHolidays);
+  if (sVal.defaultCostCenter !== undefined) out['Default_Cost_Center'] = String(sVal.defaultCostCenter || '2012000000');
+  if (sVal.clinicCostCenters !== undefined) out['Clinic_Cost_Centers'] = JSON.stringify(sVal.clinicCostCenters || {});
+  if (sVal.otHourlyRates !== undefined) out['OT_Hourly_Rates'] = JSON.stringify(sVal.otHourlyRates || {});
+  if (sVal.otControllerName !== undefined) out['OT_Controller_Name'] = String(sVal.otControllerName || '');
+  if (sVal.lineAutoEnabled !== undefined) out['Line_Auto_Enabled'] = sVal.lineAutoEnabled ? 'true' : 'false';
+  if (sVal.lineAutoTime !== undefined) out['Line_Auto_Time'] = parseLineAutoTimeGas_(sVal.lineAutoTime).formatted;
+  if (sVal.lineAutoReportDayMode !== undefined) out['Line_Auto_Report_Day'] = String(sVal.lineAutoReportDayMode || 'TODAY');
+  if (sVal.lineAutoShift !== undefined) out['Line_Auto_Shift'] = String(sVal.lineAutoShift || 'ในเวลา 08:00-16:00');
+  if (sVal.lineTargetId !== undefined) out['Line_Target_Id'] = String(sVal.lineTargetId || DEFAULT_LINE_GROUP_ID);
+  if (Array.isArray(sVal.lineTargetGroups)) out['Line_Target_Groups'] = JSON.stringify(sVal.lineTargetGroups);
+  if (Array.isArray(sVal.lineSchedules)) out['Line_Schedules'] = JSON.stringify(sVal.lineSchedules);
+  if (sVal.lineSendFormat !== undefined) out['Line_Send_Format'] = String(sVal.lineSendFormat);
+  if (sVal.lineSendAsImage !== undefined) out['Line_Send_As_Image'] = sVal.lineSendAsImage ? 'true' : 'false';
+  if (sVal.boobyOwnerName !== undefined) out['Booby_Owner_Name'] = String(sVal.boobyOwnerName || 'คุณทรงยศ');
+  if (sVal.boobyOwnerUserId !== undefined) out['Booby_Owner_User_ID'] = String(sVal.boobyOwnerUserId || '');
+  if (sVal.boobyGroupMentionOnly !== undefined) out['Booby_Group_Mention_Only'] = sVal.boobyGroupMentionOnly ? 'true' : 'false';
+  return out;
+}
+
+function getLiveDatabaseForBotGas_(initialSettingsMap, skipLiveSettingsFetch) {
+  var baseMap = initialSettingsMap || readSettingsMapGas_();
+  var cfg = getSupabaseConnectionConfigGas_(baseMap);
+  var liveSettingsMap = baseMap;
+
+  if (cfg.active && !skipLiveSettingsFetch) {
+    var setRes = fetchSupabaseTableGas_(cfg, 'system_settings', 'key,value', 'key.asc');
+    if (setRes.ok && Array.isArray(setRes.rows) && setRes.rows.length > 0) {
+      var appRow = null;
+      for (var i = 0; i < setRes.rows.length; i++) {
+        if (setRes.rows[i] && setRes.rows[i].key === 'app_settings') {
+          appRow = setRes.rows[i];
+          break;
+        }
+      }
+      if (appRow && appRow.value) {
+        liveSettingsMap = mergeSupabaseSystemSettingsIntoMapGas_(baseMap, appRow.value);
+      }
+    }
+  }
+
+  var cache = { staff: null, workload: null, leave: null, ot: null, audit: null };
+  return {
+    source: cfg.active ? 'supabase' : 'sheets',
+    settingsMap: liveSettingsMap,
+    getStaffData: function() {
+      if (cache.staff) return cache.staff;
+      if (cfg.active) {
+        var res = fetchSupabaseTableGas_(cfg, 'staff_master', 'staff_id,employee_code,name,position,home_clinic,status,start_date,end_date', 'name.asc');
+        if (res.ok) {
+          cache.staff = {
+            headers: ['Staff_ID', 'Name', 'Position', 'Home_Clinic', 'Status', 'Start_Date', 'End_Date', 'Employee_Code'],
+            rows: res.rows.map(function(r) {
+              return [
+                String(r.staff_id || r.employee_code || '').trim(),
+                String(r.name || '').trim(),
+                String(r.position || 'RN').trim(),
+                String(r.home_clinic || '').trim(),
+                String(r.status || 'Active').trim(),
+                String(r.start_date || '').trim(),
+                String(r.end_date || '').trim(),
+                String(r.employee_code || '').trim()
+              ];
+            })
+          };
+          return cache.staff;
+        }
+      }
+      cache.staff = getSheetRowsNormalized_(SHEET_NAMES.STAFF, 8);
+      return cache.staff;
+    },
+    getWorkloadData: function() {
+      if (cache.workload) return cache.workload;
+      if (cfg.active) {
+        var res = fetchSupabaseTableGas_(
+          cfg,
+          'daily_workloads',
+          'id,date,shift,clinic,total_pt,adult_pt,child_pt,admit,hn,rn,pn,na,clerk,service_worker,note,reporter,clinic_group,pool_id,record_type,referral_data,is_off_duty,off_duty_reason,off_duty_staff',
+          'date.asc,id.asc'
+        );
+        if (res.ok) {
+          cache.workload = {
+            headers: ['Record_ID'].concat(WORKLOAD_BASE_HEADERS),
+            rows: res.rows.map(function(r) {
+              var adult = Number(r.adult_pt || 0);
+              var child = Number(r.child_pt || 0);
+              var total = Math.max(Number(r.total_pt || 0), adult + child);
+              return [
+                String(r.id || '').trim(),
+                normalizeSheetDateGas_(r.date) || String(r.date || '').trim(),
+                normGasKeyText_(r.shift),
+                normGasKeyText_(r.clinic),
+                total,
+                adult,
+                child,
+                Number(r.admit || 0),
+                Number(r.hn || 0),
+                Number(r.rn || 0),
+                Number(r.pn || 0),
+                Number(r.na || 0),
+                Number(r.clerk || 0),
+                Number(r.service_worker || 0),
+                formatSupabaseWorkloadNoteGas_(r),
+                String(r.reporter || '').trim(),
+                normGasKeyText_(r.clinic_group || ''),
+                String(r.pool_id || '').trim(),
+                String(r.record_type || 'STANDARD').trim() || 'STANDARD'
+              ];
+            })
+          };
+          return cache.workload;
+        }
+      }
+      cache.workload = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
+      return cache.workload;
+    },
+    getLeaveData: function() {
+      if (cache.leave) return cache.leave;
+      if (cfg.active) {
+        var res = fetchSupabaseTableGas_(cfg, 'leave_records', 'id,start_date,end_date,staff_name,position,clinic,leave_type,days,note', 'start_date.asc,id.asc');
+        if (res.ok) {
+          cache.leave = {
+            headers: ['Leave_ID', 'Start_Date', 'End_Date', 'Staff_Name', 'Position', 'Clinic', 'Leave_Type', 'Days', 'Note'],
+            rows: res.rows.map(function(r) {
+              return [
+                String(r.id || '').trim(),
+                normalizeSheetDateGas_(r.start_date) || String(r.start_date || '').trim(),
+                normalizeSheetDateGas_(r.end_date || r.start_date) || String(r.end_date || r.start_date || '').trim(),
+                String(r.staff_name || '').trim(),
+                String(r.position || 'RN').trim(),
+                String(r.clinic || '').trim(),
+                String(r.leave_type || 'ลากิจ').trim(),
+                Number(r.days || 1),
+                String(r.note || '').trim()
+              ];
+            })
+          };
+          return cache.leave;
+        }
+      }
+      cache.leave = getSheetRowsNormalized_(SHEET_NAMES.LEAVE, 9);
+      return cache.leave;
+    },
+    getOtData: function() {
+      if (cache.ot) return cache.ot;
+      if (cfg.active) {
+        var res = fetchSupabaseTableGas_(cfg, 'ot_attendance', 'id,date,shift,staff_name,position,home_clinic,work_clinic,hours,employee_code', 'date.asc,id.asc');
+        if (res.ok) {
+          cache.ot = {
+            headers: ['OT_ID', 'Date', 'Shift', 'Staff_Name', 'Position', 'Home_Clinic', 'Work_Clinic', 'Hours', 'Employee_Code'],
+            rows: res.rows.map(function(r) {
+              return [
+                String(r.id || '').trim(),
+                normalizeSheetDateGas_(r.date) || String(r.date || '').trim(),
+                normGasKeyText_(r.shift),
+                String(r.staff_name || '').trim(),
+                String(r.position || 'RN').trim(),
+                String(r.home_clinic || '').trim(),
+                String(r.work_clinic || '').trim(),
+                r.hours !== null && r.hours !== undefined ? Number(r.hours) : '',
+                String(r.employee_code || '').trim()
+              ];
+            })
+          };
+          return cache.ot;
+        }
+      }
+      cache.ot = getSheetRowsNormalized_(SHEET_NAMES.OT, 9);
+      return cache.ot;
+    },
+    getAuditData: function() {
+      if (cache.audit) return cache.audit;
+      if (cfg.active) {
+        var res = fetchSupabaseTableGas_(cfg, 'audit_logs', 'timestamp,action,target_name,summary,reason,edited_by', 'timestamp.asc');
+        if (res.ok) {
+          cache.audit = {
+            headers: ['Timestamp', 'Action', 'Target_Name', 'Summary', 'Reason', 'Edited_By'],
+            rows: res.rows.map(function(r) {
+              return [
+                String(r.timestamp || ''),
+                String(r.action || ''),
+                String(r.target_name || ''),
+                String(r.summary || ''),
+                String(r.reason || ''),
+                String(r.edited_by || '')
+              ];
+            })
+          };
+          return cache.audit;
+        }
+      }
+      cache.audit = getSheetRowsNormalized_(SHEET_NAMES.AUDIT, 6);
+      return cache.audit;
+    }
+  };
 }
 
 function upsertSettingsEntriesGas_(pairs) {
@@ -3909,24 +4297,24 @@ function getExpectedInTimeClinicsGas_(settingsMap) {
   return out;
 }
 
-function getMissingInTimeClinicsForDateGas_(targetDate, settingsMap) {
+function getMissingInTimeClinicsForDateGas_(targetDate, settingsMap, liveDb) {
   var normDate = normalizeSheetDateGas_(targetDate) || String(targetDate || '').trim();
   var expectedClinics = getExpectedInTimeClinicsGas_(settingsMap);
   var premRaw = String((settingsMap && settingsMap['Premium_Sub_Clinics']) || DEFAULT_PREMIUM_SUB_CLINICS.join(', '));
-  var premSubs = premRaw.split(',').map(function(s) { return s.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+  var premSubs = premRaw.split(',').map(function(s) { return normGasKeyText_(s); }).filter(Boolean);
 
-  var wlData = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
+  var wlData = liveDb ? liveDb.getWorkloadData() : getLiveDatabaseForBotGas_(settingsMap, true).getWorkloadData();
   var hasId = wlData.headers[0] === 'Record_ID';
   var off = hasId ? 1 : 0;
   var reportedMap = {};
 
   wlData.rows.forEach(function(r) {
     var d = normalizeSheetDateGas_(r[off]);
-    var sh = String(r[off + 1] || '').replace(/\s+/g, ' ').trim();
-    var cl = String(r[off + 2] || '').replace(/\s+/g, ' ').trim();
+    var sh = normGasKeyText_(r[off + 1]);
+    var cl = normGasKeyText_(r[off + 2]);
     if (!d || !cl) return;
     if (d !== normDate || sh !== 'ในเวลา 08:00-16:00') return;
-    var clinicGroup = String(r[off + 15] || '').trim();
+    var clinicGroup = normGasKeyText_(r[off + 15]);
     var recordType = String(r[off + 17] || '').trim().toUpperCase();
     var isPrem = recordType === 'PREMIUM_POOL' || recordType === 'PREMIUM_SUB' ||
       clinicGroup === 'ศูนย์ปัญญาภิรมย์' || clinicGroup === 'คลินิกพิเศษ PREMIUM' ||
@@ -3944,8 +4332,8 @@ function getMissingInTimeClinicsForDateGas_(targetDate, settingsMap) {
   };
 }
 
-function buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) {
-  var info = getMissingInTimeClinicsForDateGas_(targetDate, settingsMap);
+function buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap, liveDb) {
+  var info = getMissingInTimeClinicsForDateGas_(targetDate, settingsMap, liveDb);
   if (!info.missingClinics || info.missingClinics.length === 0) return '';
   var formattedThaiDate = formatThaiFullDateGas_(targetDate);
   var lines = info.missingClinics.map(function(c, idx) {
@@ -3957,21 +4345,22 @@ function buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap) {
     lines.join('\n');
 }
 
-function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap) {
-  var workloadData = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
+function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap, liveDb) {
+  var activeLiveDb = liveDb || getLiveDatabaseForBotGas_(settingsMap, true);
+  var workloadData = activeLiveDb.getWorkloadData();
   var hasId = workloadData.headers[0] === 'Record_ID';
   var off = hasId ? 1 : 0;
 
   var normTargetDate = normalizeSheetDateGas_(targetDate) || String(targetDate || '').trim();
   var premiumSubRaw = (settingsMap && settingsMap['Premium_Sub_Clinics']) || DEFAULT_PREMIUM_SUB_CLINICS.join(', ');
-  var premiumSubs = premiumSubRaw.split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-  var shiftTarget = String(shiftFilter || 'ALL').replace(/\s+/g, ' ').trim() || 'ALL';
+  var premiumSubs = premiumSubRaw.split(',').map(function(s) { return normGasKeyText_(s); }).filter(Boolean);
+  var shiftTarget = normGasKeyText_(shiftFilter || 'ALL') || 'ALL';
 
   var parsedRows = [];
   workloadData.rows.forEach(function(r) {
     var d = normalizeSheetDateGas_(r[off]);
-    var sh = String(r[off + 1] || '').replace(/\s+/g, ' ').trim();
-    var cl = String(r[off + 2] || '').trim();
+    var sh = normGasKeyText_(r[off + 1]);
+    var cl = normGasKeyText_(r[off + 2]);
     if (!d || !cl) return;
     if (d !== normTargetDate) return;
     if (shiftTarget !== 'ALL' && sh !== shiftTarget) return;
@@ -4184,7 +4573,7 @@ function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap) {
 
   var missingInTimeSection = '';
   if (shiftTarget === 'ในเวลา 08:00-16:00') {
-    var missingInfoGas = getMissingInTimeClinicsForDateGas_(normTargetDate, settingsMap);
+    var missingInfoGas = getMissingInTimeClinicsForDateGas_(normTargetDate, settingsMap, activeLiveDb);
     if (missingInfoGas.missingClinics.length > 0) {
       missingInTimeSection = '\n──────────────────\n⏳ แผนกที่ยังไม่รายงาน (' + missingInfoGas.missingClinics.length + ' แผนก):\n' +
         missingInfoGas.missingClinics.map(function(c, idx) { return (idx + 1) + '. ' + c; }).join('\n');
@@ -5393,7 +5782,8 @@ function handleLineWebhookEvents_(events) {
     return Number(p[2]) + ' ' + (thaiShortMonths[Number(p[1]) - 1] || p[1]) + ' ' + (Number(p[0]) + 543);
   };
 
-  var settingsMap = readSettingsMapGas_();
+  var liveDb = getLiveDatabaseForBotGas_(readSettingsMapGas_());
+  var settingsMap = liveDb.settingsMap;
   var ownerCallName = String(settingsMap['Booby_Owner_Name'] || 'คุณทรงยศ').trim() || 'คุณทรงยศ';
   var ownerUserId = String(settingsMap['Booby_Owner_User_ID'] || '').trim();
   var groupMentionOnly = String(settingsMap['Booby_Group_Mention_Only'] || 'true').toLowerCase() !== 'false';
@@ -5718,11 +6108,11 @@ function handleLineWebhookEvents_(events) {
       continue;
     }
 
-    // Load database sheets & settings for intelligent querying + Executive Briefing
-    var staffData = getSheetRowsNormalized_(SHEET_NAMES.STAFF, 8);
-    var leaveData = getSheetRowsNormalized_(SHEET_NAMES.LEAVE, 9);
+    // Load live database (Supabase when active, otherwise Google Sheets) for intelligent querying + Executive Briefing
+    var staffData = liveDb.getStaffData();
+    var leaveData = liveDb.getLeaveData();
     var lOff = (leaveData.headers[0] === 'Leave_ID') ? 1 : 0;
-    var otData = getSheetRowsNormalized_(SHEET_NAMES.OT, 9);
+    var otData = liveDb.getOtData();
     var oOff = (otData.headers[0] === 'OT_ID') ? 1 : 0;
 
     var parsedTarget = parseThaiQueryTargetDateGas_(txt, todayYmd);
@@ -5738,7 +6128,7 @@ function handleLineWebhookEvents_(events) {
     var isExecutiveBriefing = /(?:สรุปผู้บริหาร|executive|briefing|ภาพรวมวันนี้|สรุปภาพรวมทั้งหมด|ต้องตัดสินใจอะไรบ้าง|สถานการณ์วันนี้|สรุปสำหรับหัวหน้า)/.test(cmdLower);
     if (isExecutiveBriefing) {
       var briefDate = hasExplicitDate ? startYmd : todayYmd;
-      var briefReport = buildDailyCensusLineMessageGas_(briefDate, 'ALL', settingsMap);
+      var briefReport = buildDailyCensusLineMessageGas_(briefDate, 'ALL', settingsMap, liveDb);
       var bLeaves = leaveData.rows.filter(function(r) {
         var s = normalizeSheetDateGas_(r[lOff]);
         var e = normalizeSheetDateGas_(r[lOff + 1]) || s;
@@ -5930,7 +6320,7 @@ function handleLineWebhookEvents_(events) {
 
     // --- Section: Audit Logs (Admin History) ---
     if (asksAuditLogs) {
-      var auditData = getSheetRowsNormalized_(SHEET_NAMES.AUDIT, 6);
+      var auditData = liveDb.getAuditData();
       if (auditData.rows.length === 0) {
         replySections.push('🛡️ ยังไม่พบประวัติการแก้ไขหรือลบข้อมูล (Audit_Logs) ในระบบครับ');
       } else {
@@ -5944,10 +6334,8 @@ function handleLineWebhookEvents_(events) {
     }
 
     // --- Section: Unreported Clinics Check (Menu 1 & Menu 3) ---
-    var wlDataCached = null;
     var getWlDataGas = function() {
-      if (!wlDataCached) wlDataCached = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
-      return wlDataCached;
+      return liveDb.getWorkloadData();
     };
 
     if (asksUnreportedClinics) {
@@ -5964,14 +6352,17 @@ function handleLineWebhookEvents_(events) {
           effShift = (targetCheckDate === todayYmd && bkkHrNow >= 16) ? 'นอกเวลาเย็น 16:00-20:00' : 'ในเวลา 08:00-16:00';
         }
       }
+      var effShiftNorm = normGasKeyText_(effShift);
+      var premCheckSubs = String(settingsMap['Premium_Sub_Clinics'] || DEFAULT_PREMIUM_SUB_CLINICS.join(', '))
+        .split(',').map(function(s) { return normGasKeyText_(s); }).filter(Boolean);
       var inClinicsCfg = getExpectedInTimeClinicsGas_(settingsMap);
-      var outClinicsRaw = String(settingsMap['Out_Time_Clinics'] || '').split(',').map(function(s) { return s.trim(); }).filter(function(s) {
+      var outClinicsRaw = String(settingsMap['Out_Time_Clinics'] || '').split(',').map(function(s) { return normGasKeyText_(s); }).filter(function(s) {
         return Boolean(s) && !isExcludedFromMissingReportGas_(s);
       });
       var outClinicsCfg = outClinicsRaw.length > 0 ? outClinicsRaw.slice() : DEFAULT_OUT_TIME_CLINICS.filter(function(c) {
         return !isExcludedFromMissingReportGas_(c);
       });
-      var expectedClinics = (effShift === 'ในเวลา 08:00-16:00') ? inClinicsCfg : outClinicsCfg;
+      var expectedClinics = (effShiftNorm === 'ในเวลา 08:00-16:00') ? inClinicsCfg : outClinicsCfg;
 
       var wlChk = getWlDataGas();
       var wChkOff = (wlChk.headers[0] === 'Record_ID') ? 1 : 0;
@@ -5980,11 +6371,21 @@ function handleLineWebhookEvents_(events) {
       for (var uci = 0; uci < wlChk.rows.length; uci++) {
         var ur = wlChk.rows[uci];
         var ud = normalizeSheetDateGas_(ur[wChkOff]);
-        var uSh = String(ur[wChkOff + 1] || '').replace(/\s+/g, ' ').trim();
-        var uCl = String(ur[wChkOff + 2] || '').trim();
-        if (ud !== targetCheckDate || uSh !== effShift || !uCl) continue;
+        var uSh = normGasKeyText_(ur[wChkOff + 1]);
+        var uCl = normGasKeyText_(ur[wChkOff + 2]);
+        if (ud !== targetCheckDate || uSh !== effShiftNorm || !uCl) continue;
+        var uCg = normGasKeyText_(ur[wChkOff + 15]);
         var uRt = String(ur[wChkOff + 17] || '').trim().toUpperCase();
-        var uIsPrem = (uCl.indexOf('ปัญญาภิรมย์') !== -1 || /-Premium$/i.test(uCl) || uRt === 'PREMIUM_SUB' || uRt === 'PREMIUM_POOL');
+        var uIsPrem = (
+          uCl.indexOf('ปัญญาภิรมย์') !== -1 ||
+          uCl === 'คลินิกพิเศษ PREMIUM' ||
+          uCg === 'ศูนย์ปัญญาภิรมย์' ||
+          uCg === 'คลินิกพิเศษ PREMIUM' ||
+          /-Premium$/i.test(uCl) ||
+          premCheckSubs.indexOf(uCl) !== -1 ||
+          uRt === 'PREMIUM_SUB' ||
+          uRt === 'PREMIUM_POOL'
+        );
         var mappedUCl = uIsPrem ? 'ศูนย์ปัญญาภิรมย์' : uCl;
         var uMeta = parseWorkloadMetaGas_(ur[wChkOff + 13]);
         if (uMeta.isOffDuty) reportedOffDutyMap[mappedUCl] = true;
@@ -6623,7 +7024,7 @@ function handleLineWebhookEvents_(events) {
         var clinicArr = Object.keys(byClinicMap).map(function(k) {
           var c = byClinicMap[k];
           var cd = Object.keys(c.days).length || 1;
-          var cNhppd = k === 'หน่วยคัดกรอง' ? screeningNhppd : generalNhppd;
+          var cNhppd = resolveUnitNhppdGas_(k, settingsMap);
           var cAvgPt = c.pt / cd;
           var cFtc = (cAvgPt * cNhppd) / stdHr;
           var cOut = (cFtc * annualHr) / (workDays * 8);
@@ -6660,6 +7061,7 @@ function handleLineWebhookEvents_(events) {
         }
 
         if (asksProductivity) {
+          var customNhppdCount = Object.keys(parseClinicNhppdMapGas_(settingsMap['Clinic_NHPPD_Map'])).length;
           var sortedLoad = clinicArr.filter(function(c) { return c.prod > 0; }).sort(function(a, b) {
             return asksLowest ? (a.prod - b.prod) : (b.prod - a.prod);
           }).slice(0, 4).map(function(c) {
@@ -6670,7 +7072,7 @@ function handleLineWebhookEvents_(events) {
             '• Productivity: ' + prodPct.toFixed(1) + '% — ' + prodStatusTxt + '\n' +
             '• Skill Mix (สัดส่วน RN): ' + skillMixPct.toFixed(1) + '%\n' +
             '• Output ต้องการ: ' + outputVal.toFixed(2) + ' แรง/วัน | Input จัดจริง: ' + inputVal.toFixed(2) + ' แรง/วัน (FTC ' + ftcSum.toFixed(2) + ')\n' +
-            '• เกณฑ์ NHPPD: ทั่วไป ' + generalNhppd + ' / คัดกรอง ' + screeningNhppd + ' (Std ' + stdHr + ' ชม.)' +
+            '• เกณฑ์ NHPPD: ทั่วไป ' + generalNhppd + ' / คัดกรอง ' + screeningNhppd + (customNhppdCount > 0 ? ' + ค่าเฉพาะหน่วย ' + customNhppdCount + ' หน่วย' : '') + ' (Std ' + stdHr + ' ชม.)' +
             (!matchedClinic && sortedLoad.length > 0 ? ('\n' + (asksLowest ? '📉 คลินิกภาระงานต่ำสุด' : '🔥 คลินิกภาระงานสูงสุด') + ':\n' + sortedLoad.join('\n')) : '')
           );
         }
@@ -6726,10 +7128,11 @@ function handleLineWebhookEvents_(events) {
   return { success: true };
 }
 
-function resolveAutoReportTargetDateGas_(mode, bkkTodayYmd) {
+function resolveAutoReportTargetDateGas_(mode, bkkTodayYmd, settingsMap, liveDb) {
   if (mode === 'YESTERDAY') return addDaysIsoGas_(bkkTodayYmd, -1);
   if (mode === 'LATEST_WITH_DATA') {
-    var workloadData = getSheetRowsNormalized_(SHEET_NAMES.WORKLOAD, 19);
+    var activeDb = liveDb || getLiveDatabaseForBotGas_(settingsMap || readSettingsMapGas_(), true);
+    var workloadData = activeDb.getWorkloadData();
     var hasId = workloadData.headers[0] === 'Record_ID';
     var off = hasId ? 1 : 0;
     var dates = [];
@@ -6756,8 +7159,9 @@ function canonicalLineScheduleKeyGas_(specificSchedule, extraPayload) {
   return 'DEFAULT';
 }
 
-function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload) {
-  var settingsMap = readSettingsMapGas_();
+function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload, liveDbOverride) {
+  var liveDb = liveDbOverride || getLiveDatabaseForBotGas_(readSettingsMapGas_());
+  var settingsMap = liveDb.settingsMap;
   var enabled = String(settingsMap['Line_Auto_Enabled'] || '').toLowerCase() === 'true';
   if (!enabled && sourceTag !== 'MANUAL') {
     return { success: false, skipped: true, reason: 'Automation disabled' };
@@ -6794,7 +7198,7 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
   var bkk = getBangkokDatePartsGas_(new Date());
   var bkkMonth = bkk.ymd.slice(0, 7);
   var targetDate = normalizeSheetDateGas_(String((extraPayload && extraPayload.date) || '').trim()) ||
-    resolveAutoReportTargetDateGas_(reportDayMode, bkk.ymd);
+    resolveAutoReportTargetDateGas_(reportDayMode, bkk.ymd, settingsMap, liveDb);
 
   var scheduleKey = canonicalLineScheduleKeyGas_(specificSchedule, extraPayload);
   var dedupePropKey = 'LINE_LAST_TRIGGER_BKK_DAY_' + scheduleKey;
@@ -6841,8 +7245,8 @@ function sendScheduledCensusReportGas_(sourceTag, specificSchedule, extraPayload
     resolvedSendFormat = 'TEXT_ONLY';
   }
 
-  // ALWAYS compute live report directly from Google Sheets first to prevent stale 0-clinic client tabs from overriding live data!
-  var report = buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap);
+  // ALWAYS compute live report directly from active DB (Supabase or Google Sheets) first to prevent stale 0-clinic client tabs!
+  var report = buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap, liveDb);
   if (sourceTag !== 'MANUAL' && report.clinicCount === 0) {
     return {
       success: true,
@@ -6953,7 +7357,8 @@ function hhmmToMinsGas_(hm) {
 }
 
 function runDueLineSchedulesGas_(sourceTag) {
-  var settingsMap = readSettingsMapGas_();
+  var liveDb = getLiveDatabaseForBotGas_(readSettingsMapGas_());
+  var settingsMap = liveDb.settingsMap;
   var enabled = String(settingsMap['Line_Auto_Enabled'] || '').toLowerCase() === 'true';
   if (!enabled) {
     removeLineTriggersGas_();
@@ -7002,14 +7407,14 @@ function runDueLineSchedulesGas_(sourceTag) {
         continue;
       }
 
-      var targetDate = resolveAutoReportTargetDateGas_(sch.reportDayMode || settingsMap['Line_Auto_Report_Day'] || 'TODAY', bkk.ymd);
-      var liveCheck = buildDailyCensusLineMessageGas_(targetDate, sch.shift || 'ในเวลา 08:00-16:00', settingsMap);
+      var targetDate = resolveAutoReportTargetDateGas_(sch.reportDayMode || settingsMap['Line_Auto_Report_Day'] || 'TODAY', bkk.ymd, settingsMap, liveDb);
+      var liveCheck = buildDailyCensusLineMessageGas_(targetDate, sch.shift || 'ในเวลา 08:00-16:00', settingsMap, liveDb);
       // Skip sending completely when 0 clinics reported for target shift (never send "⚠️ ยังไม่พบข้อมูล..." in auto mode)
       if (liveCheck.clinicCount === 0) {
         if (diff < 15) needsRetry = true;
         continue;
       }
-      var sentRes = sendScheduledCensusReportGas_(sourceTag, sch, null);
+      var sentRes = sendScheduledCensusReportGas_(sourceTag, sch, null, liveDb);
       if (sentRes && sentRes.quotaExceeded) {
         return { needsRetry: false, quotaExceeded: true };
       }
@@ -7025,7 +7430,7 @@ function runLineDailyCensusTrigger_() {
     lock.waitLock(20000);
     dueResult = runDueLineSchedulesGas_('AUTO_EXACT') || { needsRetry: false };
   } finally {
-    var settingsMap = readSettingsMapGas_();
+    var settingsMap = getLiveDatabaseForBotGas_(readSettingsMapGas_()).settingsMap;
     var enabled = String(settingsMap['Line_Auto_Enabled'] || '').toLowerCase() === 'true';
     var timeStr = parseLineAutoTimeGas_(settingsMap['Line_Auto_Time'] || DEFAULT_LINE_AUTO_TIME).formatted;
     if (enabled) {
@@ -7071,7 +7476,7 @@ function runLineGraceRetryTrigger_() {
         ScriptApp.deleteTrigger(existing[i]);
       }
     }
-    var settingsMap = readSettingsMapGas_();
+    var settingsMap = getLiveDatabaseForBotGas_(readSettingsMapGas_()).settingsMap;
     var enabled = String(settingsMap['Line_Auto_Enabled'] || '').toLowerCase() === 'true';
     if (!enabled) return;
     var retryRes = runDueLineSchedulesGas_('AUTO_BACKUP') || { needsRetry: false };
@@ -7090,7 +7495,7 @@ function runLineDailyBackupTrigger_() {
   var lock = LockService.getScriptLock();
   try {
     lock.waitLock(20000);
-    var settingsMap = readSettingsMapGas_();
+    var settingsMap = getLiveDatabaseForBotGas_(readSettingsMapGas_()).settingsMap;
     var enabled = String(settingsMap['Line_Auto_Enabled'] || '').toLowerCase() === 'true';
     if (!enabled) {
       removeLineTriggersGas_();
@@ -7192,7 +7597,8 @@ function configureLineAutomationFromApi_(payload) {
 }
 
 function sendAutoScheduledLineReportFromClientApi_(payload) {
-  var settingsMap = readSettingsMapGas_();
+  var liveDb = getLiveDatabaseForBotGas_(readSettingsMapGas_());
+  var settingsMap = liveDb.settingsMap;
   var enabled = String(settingsMap['Line_Auto_Enabled'] || '').toLowerCase() === 'true';
   if (!enabled) {
     return { success: false, error: 'ระบบส่งรายงานอัตโนมัติปิดอยู่' };
@@ -7205,7 +7611,7 @@ function sendAutoScheduledLineReportFromClientApi_(payload) {
     shift: String((payload && payload.shift) || settingsMap['Line_Auto_Shift'] || 'ในเวลา 08:00-16:00'),
     reportDayMode: String((payload && payload.reportDayMode) || settingsMap['Line_Auto_Report_Day'] || 'TODAY')
   };
-  return sendScheduledCensusReportGas_('CLIENT_AUTO', sch, payload);
+  return sendScheduledCensusReportGas_('CLIENT_AUTO', sch, payload, liveDb);
 }
 
 function sendDailyCensusToLineNowFromApi_(payload) {
@@ -7221,7 +7627,8 @@ function sendDailyCensusToLineNowFromApi_(payload) {
     return sendScheduledCensusReportGas_('SERVER_BACKUP', schedObjBackup, payload);
   }
 
-  var settingsMap = readSettingsMapGas_();
+  var liveDb = getLiveDatabaseForBotGas_(readSettingsMapGas_());
+  var settingsMap = liveDb.settingsMap;
   var token = String(payload.channelAccessToken || '').trim() ||
     String(PropertiesService.getScriptProperties().getProperty('LINE_CHANNEL_ACCESS_TOKEN') || '').trim();
   var targetIds = resolveLineTargetIdsGas_(settingsMap, payload.targetIds, payload.targetId, {
@@ -7235,10 +7642,10 @@ function sendDailyCensusToLineNowFromApi_(payload) {
 
   var bkk = getBangkokDatePartsGas_(new Date());
   var targetDate = normalizeSheetDateGas_(String(payload.date || '').trim()) ||
-    resolveAutoReportTargetDateGas_(String(payload.reportDayMode || settingsMap['Line_Auto_Report_Day'] || 'TODAY'), bkk.ymd);
+    resolveAutoReportTargetDateGas_(String(payload.reportDayMode || settingsMap['Line_Auto_Report_Day'] || 'TODAY'), bkk.ymd, settingsMap, liveDb);
   var shiftFilter = String(payload.shift || settingsMap['Line_Auto_Shift'] || 'ในเวลา 08:00-16:00').trim() || 'ในเวลา 08:00-16:00';
 
-  var built = buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap);
+  var built = buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap, liveDb);
   var metaClinicCount = built.clinicCount;
   var metaTotalPt = built.totalPt;
   var rawClientMsg = String(payload.message || '').trim();

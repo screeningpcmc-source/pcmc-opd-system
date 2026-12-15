@@ -19,6 +19,7 @@ export const DEFAULT_GAS_URL =
 export const INITIAL_SETTINGS: SystemSettings = {
   nhppd: 0.4,
   screeningNhppd: 0.1,
+  clinicNhppdMap: {},
   stdHr: 7,
   annualHr: 2080,
   workDays: 245,

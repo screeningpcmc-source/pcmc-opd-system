@@ -606,6 +606,7 @@ export interface CustomHoliday {
 export interface SystemSettings {
   nhppd: number; // default 0.4 (all clinics except หน่วยคัดกรอง)
   screeningNhppd?: number; // default 0.1 (เฉพาะหน่วยคัดกรอง)
+  clinicNhppdMap?: Record<string, number>; // optional per-unit / special-unit custom NHPPD overrides
   stdHr: number; // default 7
   annualHr: number; // default 2080
   workDays: number; // default 245
@@ -1004,11 +1005,40 @@ export function normalizeWorkloadRecord(
   };
 }
 
+export function normalizeClinicNhppdMap(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, number> = {};
+  Object.entries(raw as Record<string, unknown>).forEach(([k, v]) => {
+    const cleanKey = String(k || '').replace(/\s+/g, ' ').trim();
+    const num = Number(v);
+    if (cleanKey && Number.isFinite(num) && num > 0) {
+      out[cleanKey] = Math.round(num * 1000) / 1000;
+    }
+  });
+  return out;
+}
+
 export function getClinicNhppd(
   clinicName: string,
-  settings?: Pick<SystemSettings, 'nhppd' | 'screeningNhppd'>
+  settings?: Pick<SystemSettings, 'nhppd' | 'screeningNhppd' | 'clinicNhppdMap'>
 ): number {
-  const normalized = (clinicName || '').trim();
+  const rawTrimmed = (clinicName || '').trim();
+  const normalized = rawTrimmed.replace(/\s+/g, ' ').trim();
+  const map = settings?.clinicNhppdMap;
+  if (map && typeof map === 'object') {
+    const directVal = Number(map[rawTrimmed] ?? map[normalized]);
+    if (Number.isFinite(directVal) && directVal > 0) {
+      return directVal;
+    }
+    const compact = normalized.replace(/\s+/g, '');
+    for (const [k, v] of Object.entries(map)) {
+      const kNorm = k.replace(/\s+/g, ' ').trim();
+      if (kNorm === normalized || (compact && kNorm.replace(/\s+/g, '') === compact)) {
+        const matchedVal = Number(v);
+        if (Number.isFinite(matchedVal) && matchedVal > 0) return matchedVal;
+      }
+    }
+  }
   if (normalized === SCREENING_CLINIC_NAME) {
     const val = Number(settings?.screeningNhppd);
     return val > 0 ? val : DEFAULT_SCREENING_NHPPD;

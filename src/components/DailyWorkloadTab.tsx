@@ -205,6 +205,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
   // Admin Editing / Deleting Modal, General Patient Adjust Modal & Form Error State
   const [formError, setFormError] = useState<string>('');
+  const [todayListSearch, setTodayListSearch] = useState<string>('');
   const [adjustingPatientWorkload, setAdjustingPatientWorkload] = useState<DailyWorkload | null>(null);
   const [editingWorkload, setEditingWorkload] = useState<DailyWorkload | null>(null);
   const [editWorkloadReason, setEditWorkloadReason] = useState<string>('');
@@ -1669,6 +1670,17 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
   // Filter workloads for selected date
   const todayWorkloads = workloads.filter(w => w.date === date);
+  const filteredTodayWorkloads = useMemo(() => {
+    const q = todayListSearch.trim().toLowerCase();
+    if (!q) return todayWorkloads;
+    return todayWorkloads.filter(
+      (item) =>
+        (item.clinic || '').toLowerCase().includes(q) ||
+        (item.reporter || '').toLowerCase().includes(q) ||
+        (item.shift || '').toLowerCase().includes(q) ||
+        (item.note || '').toLowerCase().includes(q)
+    );
+  }, [todayWorkloads, todayListSearch]);
 
   return (
     <div className="space-y-6">
@@ -3831,23 +3843,57 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
           <div className="lg:absolute lg:inset-0 flex flex-col gap-4">
           {/* Quick Summary Card */}
           <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-4 flex flex-col flex-1 min-h-0">
-            <h3 className="text-xs font-bold text-gray-800 mb-3 flex items-center justify-between shrink-0">
-              <span className="flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                รายการที่บันทึกแล้วในวันที่ {formatThaiShortDate(date)}
-              </span>
-              <span className="text-emerald-700 font-bold bg-emerald-50 px-2 py-0.5 rounded text-[11px]">
+            <div className="flex items-center justify-between gap-2 mb-2.5 shrink-0">
+              <h3 className="text-xs font-bold text-gray-800 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>รายการที่บันทึกแล้วในวันที่ {formatThaiShortDate(date)}</span>
+              </h3>
+              <span className="text-emerald-700 font-bold tabular-nums text-[11px] whitespace-nowrap shrink-0">
                 {todayWorkloads.length} รายการ
               </span>
-            </h3>
+            </div>
+
+            {todayWorkloads.length > 0 && (
+              <div className="relative mb-2.5 shrink-0">
+                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2" />
+                <input
+                  type="text"
+                  value={todayListSearch}
+                  onChange={(e) => setTodayListSearch(e.target.value)}
+                  placeholder="กรองคลินิก, กะ หรือชื่อผู้รายงาน..."
+                  className="w-full text-xs rounded-lg border border-gray-200 bg-slate-50/70 focus:bg-white py-1.5 pl-8 pr-7 outline-none focus:border-emerald-400"
+                />
+                {todayListSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setTodayListSearch('')}
+                    className="absolute right-2 top-1.5 text-gray-400 hover:text-gray-600 cursor-pointer"
+                    title="ล้างคำค้นหา"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
 
             {todayWorkloads.length === 0 ? (
               <div className="flex-1 flex items-center justify-center py-8 text-center text-gray-400 text-xs">
                 ยังไม่มีข้อมูลการบันทึกภาระงานในวันที่เลือก
               </div>
+            ) : filteredTodayWorkloads.length === 0 ? (
+              <div className="flex-1 flex flex-col items-center justify-center py-8 text-center text-gray-400 text-xs gap-2">
+                <span>ไม่พบรายการที่ตรงกับ &quot;{todayListSearch}&quot;</span>
+                <button
+                  type="button"
+                  onClick={() => setTodayListSearch('')}
+                  className="text-emerald-700 hover:underline font-semibold cursor-pointer"
+                >
+                  แสดงทั้งหมด ({todayWorkloads.length} รายการ)
+                </button>
+              </div>
             ) : (
               <div className="space-y-2 flex-1 min-h-0 max-h-[460px] lg:max-h-none overflow-y-auto pr-1">
-                {todayWorkloads.map((item) => {
+                {filteredTodayWorkloads.map((item) => {
                   const isPoolRow =
                     item.recordType === 'PREMIUM_POOL' || isPremiumPoolClinicName(item.clinic);
                   const isSubRow =
@@ -3860,7 +3906,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   return (
                   <div
                     key={item.id}
-                    className={`p-3 rounded-xl border transition-all text-xs ${
+                    className={`interactive-card p-3 rounded-xl border transition-all text-xs ${
                       itemIsOffDuty
                         ? 'border-violet-200 bg-violet-50/55'
                         : isPoolRow

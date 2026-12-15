@@ -41,7 +41,11 @@ import {
   normalizeLineTimeString,
   normalizeLineGroupReportScope,
   filterLineTargetsForSchedule,
-  DEFAULT_BOOBY_OWNER_NAME
+  DEFAULT_BOOBY_OWNER_NAME,
+  getClinicNhppd,
+  normalizeClinicNhppdMap,
+  PREMIUM_CLINIC_GROUP,
+  SCREENING_CLINIC_NAME
 } from '../types';
 import {
   markReferralClinicRemovedByAdmin,
@@ -305,6 +309,16 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const [isSavingSupabase, setIsSavingSupabase] = useState<boolean>(false);
   const [isTestingSupabase, setIsTestingSupabase] = useState<boolean>(false);
   const [isSwitchingProvider, setIsSwitchingProvider] = useState<boolean>(false);
+  const [showSupabaseConfig, setShowSupabaseConfig] = useState<boolean>(
+    () => !isSupabaseConfigured(settings)
+  );
+
+  useEffect(() => {
+    if (isAdminUnlocked && isSupabaseConfigured(settings)) {
+      setShowSupabaseConfig(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdminUnlocked]);
 
   const prevResolvedSbRef = useRef<{ url: string; anonKey: string }>({
     url: initialSbConfig.url,
@@ -357,6 +371,20 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const [clinicCostCenters, setClinicCostCenters] = useState<Record<string, string>>(
     settings.clinicCostCenters || {}
   );
+  const [clinicNhppdMap, setClinicNhppdMap] = useState<Record<string, number>>(() =>
+    normalizeClinicNhppdMap(settings.clinicNhppdMap)
+  );
+  const [nhppdUnitMode, setNhppdUnitMode] = useState<'existing' | 'custom'>('existing');
+  const [selectedNhppdClinic, setSelectedNhppdClinic] = useState<string>(
+    inTimeClinics[0] || IN_TIME_CLINICS[0]
+  );
+  const [customNhppdClinicName, setCustomNhppdClinicName] = useState<string>('');
+  const [clinicNhppdDraft, setClinicNhppdDraft] = useState<string>(() =>
+    String(
+      getClinicNhppd(inTimeClinics[0] || IN_TIME_CLINICS[0], settings)
+    )
+  );
+  const [clinicNhppdSavedMsg, setClinicNhppdSavedMsg] = useState<string>('');
   const [selectedCostCenterClinic, setSelectedCostCenterClinic] = useState<string>(
     inTimeClinics[0] || IN_TIME_CLINICS[0]
   );
@@ -461,6 +489,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     setDefaultCostCenter(settings.defaultCostCenter || DEFAULT_OT_COST_CENTER);
     setOtControllerName(settings.otControllerName || DEFAULT_OT_CONTROLLER_NAME);
     setClinicCostCenters(settings.clinicCostCenters || {});
+    setClinicNhppdMap(normalizeClinicNhppdMap(settings.clinicNhppdMap));
     setOtRateNurse(getOtHourlyRate('RN', settings.otHourlyRates));
     setOtRatePn(getOtHourlyRate('PN', settings.otHourlyRates));
     setOtRateNa(getOtHourlyRate('NA', settings.otHourlyRates));
@@ -926,6 +955,29 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const allClinicsForFilter = useMemo(() => {
     return Array.from(new Set([...inTimeClinics, ...outTimeClinics]));
   }, [inTimeClinics, outTimeClinics]);
+
+  const allClinicsForNhppd = useMemo(() => {
+    return Array.from(
+      new Set([
+        ...inTimeClinics,
+        ...outTimeClinics,
+        PREMIUM_CLINIC_GROUP,
+        ...Object.keys(clinicNhppdMap),
+      ])
+    );
+  }, [inTimeClinics, outTimeClinics, clinicNhppdMap]);
+
+  useEffect(() => {
+    if (nhppdUnitMode === 'existing' && selectedNhppdClinic) {
+      const resolved = getClinicNhppd(selectedNhppdClinic, {
+        ...settings,
+        nhppd: Number(nhppd) > 0 ? Number(nhppd) : settings.nhppd,
+        screeningNhppd: Number(screeningNhppd) > 0 ? Number(screeningNhppd) : settings.screeningNhppd,
+        clinicNhppdMap,
+      });
+      setClinicNhppdDraft(String(resolved));
+    }
+  }, [nhppdUnitMode, selectedNhppdClinic, clinicNhppdMap, nhppd, screeningNhppd, settings]);
 
   // Filtered staff list (sorted strictly by Position 1→6 then Start Date ascending)
   const filteredStaff = useMemo(() => {
@@ -1449,6 +1501,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       ...settings,
       nhppd: Number(nhppd) > 0 ? Number(nhppd) : 0.4,
       screeningNhppd: Number(screeningNhppd) > 0 ? Number(screeningNhppd) : 0.1,
+      clinicNhppdMap: normalizeClinicNhppdMap(clinicNhppdMap),
       stdHr: Number(stdHr) || 7,
       annualHr: Number(annualHr) || 2080,
       workDays: Number(workDays) || 245,
@@ -1621,302 +1674,358 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
         </div>
       </div>
 
-      {/* SECTION 0: Database Engine & Supabase (PostgreSQL) */}
-      <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      {/* Quick Section Jump Bar */}
+      <div className="bg-white rounded-xl border border-slate-200 px-3 py-2 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+        <span className="text-[11px] font-semibold text-slate-500 whitespace-nowrap shrink-0 mr-1">
+          ข้ามไปหัวข้อ:
+        </span>
+        {[
+          { id: 'admin-sec-db', label: '1. ฐานข้อมูลหลัก' },
+          { id: 'admin-sec-sheets', label: '2. Google Sheets & Backup' },
+          { id: 'admin-sec-staff', label: '3. บุคลากร OPD' },
+          { id: 'admin-sec-clinics', label: '4. ห้องตรวจ & วันหยุด' },
+          { id: 'admin-sec-settings', label: '5. สูตร NHPPD & OT' },
+          { id: 'admin-sec-line', label: '6. LINE บอทอัตโนมัติ' },
+        ].map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => {
+              document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }}
+            className="px-2.5 py-1 text-xs font-semibold text-slate-700 hover:text-slate-950 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {item.label}
+          </button>
+        ))}
+      </div>
+
+      {/* SECTION 0: Database Engine & Supabase (PostgreSQL) — Collapsed by default when configured */}
+      <div id="admin-sec-db" className="scroll-mt-4 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
               <Database className="w-5 h-5" />
             </div>
-            <div className="space-y-0.5">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                 <h3 className="text-sm font-bold text-slate-900">
                   ฐานข้อมูลหลักของระบบ (Supabase PostgreSQL / Google Sheets)
                 </h3>
-                <span
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                    settings.storageProvider === 'supabase'
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
-                      : 'bg-slate-100 text-slate-700 border-slate-300'
-                  }`}
-                >
+                <span className="text-xs font-semibold text-emerald-700">
+                  ·{' '}
                   {settings.storageProvider === 'supabase'
                     ? 'ใช้งาน Supabase (PostgreSQL) เป็นหลัก'
                     : 'ใช้งาน Google Sheets เป็นหลัก'}
+                  {supabaseConnectionStatus?.ok ? ' · เชื่อมต่อครบ 6 ตาราง' : ''}
                 </span>
               </div>
               <p className="text-xs text-slate-600">
-                {settings.storageProvider === 'supabase'
-                  ? 'การบันทึก แก้ไข ลบ และซิงค์ข้อมูลทุกเครื่องเชื่อมตรงกับ Supabase PostgreSQL (และยัง Export สำรองลง Google Sheets ได้ตลอด)'
-                  : 'เชื่อมต่อ Supabase PostgreSQL เพื่อป้องกันข้อมูลซ้ำระดับฐานข้อมูล ซิงค์แบบ Realtime และกดย้ายข้อมูลจาก Google Sheets ได้ทันที'}
+                {showSupabaseConfig
+                  ? settings.storageProvider === 'supabase'
+                    ? 'การบันทึก แก้ไข ลบ และซิงค์ข้อมูลทุกเครื่องเชื่อมตรงกับ Supabase PostgreSQL (และยัง Export สำรองลง Google Sheets ได้ตลอด)'
+                    : 'เชื่อมต่อ Supabase PostgreSQL เพื่อป้องกันข้อมูลซ้ำระดับฐานข้อมูล ซิงค์แบบ Realtime และกดย้ายข้อมูลจาก Google Sheets ได้ทันที'
+                  : 'ซ่อน URL, Public Key และปุ่มสลับฐานข้อมูลไว้เพื่อป้องกันการแก้ไขหรือสลับค่าโดยไม่ตั้งใจ (กดปุ่มด้านขวาเมื่อต้องการตั้งค่า)'}
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            {onOpenSupabaseMigration && (
-              <button
-                type="button"
-                onClick={onOpenSupabaseMigration}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>ย้ายข้อมูลจาก Google Sheets เข้า Supabase ทันที</span>
-              </button>
-            )}
-
-            {onSwitchStorageProvider && (
-              <button
-                type="button"
-                disabled={isSwitchingProvider}
-                onClick={() =>
-                  void handleSwitchProviderClick(
-                    settings.storageProvider === 'supabase' ? 'sheets' : 'supabase'
-                  )
-                }
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                {isSwitchingProvider ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
-                )}
-                <span>
-                  {settings.storageProvider === 'supabase'
-                    ? 'สลับกลับไปใช้ Google Sheets เป็นหลัก'
-                    : 'สลับไปใช้ Supabase เป็นหลัก'}
-                </span>
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Supabase Credentials & Multi-PC / Chrome-App Deployment Readiness */}
-        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-          {envSbConfig.url && envSbConfig.anonKey ? (
-            <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex items-start sm:items-center justify-between gap-2">
-              <div className="flex items-start sm:items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
-                <span>
-                  ฝังค่าเริ่มต้นใน Build (`VITE_SUPABASE_URL`) แล้ว — ทุกเครื่องรวมถึงแอปที่ Install ผ่าน Google Chrome จะเชื่อมต่อ Supabase อัตโนมัติโดยไม่กลับไปเขียน Google Sheet
-                </span>
-              </div>
-            </div>
-          ) : settings.storageProvider === 'supabase' && isSupabaseConfigured(settings) ? (
-            <div className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-start gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                <span>
-                  บันทึกและเปิดใช้งานตัวชี้ Supabase ข้ามเครื่องแล้ว — เครื่องอื่นและแอปที่ Install ผ่าน Chrome จะดึงค่า URL/Key และสลับมาใช้ Supabase อัตโนมัติเมื่อเปิดใช้งานโดยไม่ต้องกรอกใหม่
-                </span>
-              </div>
-              {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyEnvVars()}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border shrink-0 cursor-pointer transition-colors ${
-                    copiedEnvVars
-                      ? 'bg-emerald-600 text-white border-emerald-600'
-                      : 'bg-white hover:bg-emerald-100 text-emerald-900 border-emerald-300'
-                  }`}
-                >
-                  {copiedEnvVars ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  <span>{copiedEnvVars ? 'คัดลอกค่า ENV แล้ว!' : 'คัดลอก VITE_SUPABASE_*'}</span>
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <div className="flex items-start gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
-                <span>
-                  กรอกค่า Supabase ด้านล่างแล้วกด “บันทึกและเปิดใช้ Supabase ทุกเครื่อง” เพียงครั้งเดียว ระบบจะส่งต่อตัวชี้ไปยังเครื่องอื่นและแอปที่ Install ผ่าน Chrome ให้อัตโนมัติ
-                </span>
-              </div>
-              {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
-                <button
-                  type="button"
-                  onClick={() => void handleCopyEnvVars()}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border shrink-0 cursor-pointer transition-colors ${
-                    copiedEnvVars
-                      ? 'bg-emerald-600 text-white border-emerald-600'
-                      : 'bg-white hover:bg-amber-100 text-amber-950 border-amber-300'
-                  }`}
-                >
-                  {copiedEnvVars ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                  <span>{copiedEnvVars ? 'คัดลอกค่า ENV แล้ว!' : 'คัดลอก VITE_SUPABASE_*'}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Supabase Project URL
-              </label>
-              <input
-                type="url"
-                value={supabaseUrlInput}
-                onChange={(e) => setSupabaseUrlInput(e.target.value)}
-                placeholder="https://xxxxxxxxxxxx.supabase.co"
-                className="w-full text-xs bg-white text-slate-900 rounded-lg px-3 py-2 border border-slate-300 focus:border-emerald-500 outline-none"
-              />
-            </div>
-
-            <div>
-              <label className="block text-[11px] font-semibold text-slate-700 mb-1">
-                Supabase Anon Public Key
-              </label>
-              <div className="relative flex items-center">
-                <input
-                  type={showSupabaseKey ? 'text' : 'password'}
-                  value={supabaseAnonKeyInput}
-                  onChange={(e) => setSupabaseAnonKeyInput(e.target.value)}
-                  placeholder="eyJhbGciOiJIUzI1NiIs..."
-                  className="w-full text-xs bg-white text-slate-900 rounded-lg pl-3 pr-9 py-2 border border-slate-300 focus:border-emerald-500 outline-none font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowSupabaseKey((prev) => !prev)}
-                  className="absolute right-2 text-slate-400 hover:text-slate-700 cursor-pointer p-1"
-                  title={showSupabaseKey ? 'ซ่อน Key' : 'แสดง Key'}
-                >
-                  {showSupabaseKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            {onSaveSupabaseConfig && (
-              <button
-                type="button"
-                disabled={isSavingSupabase || isTestingSupabase}
-                onClick={() => void handleSaveSupabaseClick()}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                {isSavingSupabase ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Save className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {settings.storageProvider === 'supabase'
-                    ? 'บันทึกและทดสอบ Supabase'
-                    : 'บันทึกและเปิดใช้ Supabase ทุกเครื่อง'}
-                </span>
-              </button>
-            )}
-
-            {onTestSupabaseConnection && (
-              <button
-                type="button"
-                disabled={isTestingSupabase || isSavingSupabase}
-                onClick={() => void handleTestSupabaseClick()}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                {isTestingSupabase ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Wifi className="w-3.5 h-3.5 text-emerald-600" />
-                )}
-                <span>ทดสอบการเชื่อมต่อ</span>
-              </button>
-            )}
-
             <button
               type="button"
-              onClick={() => setShowSupabaseSql((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              onClick={() => setShowSupabaseConfig((prev) => !prev)}
+              aria-expanded={showSupabaseConfig}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-xl border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                showSupabaseConfig
+                  ? 'bg-slate-900 hover:bg-slate-800 text-white border-slate-900'
+                  : 'bg-slate-50 hover:bg-slate-100 text-slate-800 border-slate-300'
+              }`}
             >
-              <Code2 className="w-3.5 h-3.5 text-emerald-600" />
-              <span>{showSupabaseSql ? 'ซ่อน SQL สร้างตาราง' : 'SQL สร้างตาราง (6 ตาราง)'}</span>
-            </button>
-
-            {supabaseConnectionStatus?.checked && (
-              <span
-                className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
-                  supabaseConnectionStatus.ok
-                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                    : 'bg-red-50 text-red-800 border-red-200'
-                }`}
-              >
-                {supabaseConnectionStatus.ok ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                ) : (
-                  <AlertCircle className="w-3.5 h-3.5 text-red-600" />
-                )}
-                <span>
-                  {supabaseConnectionStatus.ok
-                    ? 'เชื่อมต่อ Supabase ครบทั้ง 6 ตารางแล้ว'
-                    : supabaseConnectionStatus.error || 'ยังไม่พร้อมเชื่อมต่อ'}
-                </span>
+              <KeyRound className="w-3.5 h-3.5" />
+              <span>
+                {showSupabaseConfig ? 'ซ่อนรหัสเชื่อมต่อ & ตั้งค่า' : 'ตั้งค่า / ดูรหัสเชื่อมต่อ'}
               </span>
-            )}
+              {showSupabaseConfig ? (
+                <ChevronUp className="w-3.5 h-3.5" />
+              ) : (
+                <ChevronDown className="w-3.5 h-3.5" />
+              )}
+            </button>
           </div>
+        </div>
 
-          {supabaseConnectionStatus?.checked && (
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1">
-              {SUPABASE_REQUIRED_TABLES.map((tbl) => {
-                const isMissing = supabaseConnectionStatus.missingTables.includes(tbl);
-                const count = supabaseConnectionStatus.rowCounts[tbl] || 0;
-                return (
-                  <div
-                    key={tbl}
-                    title={SUPABASE_TABLE_LABELS[tbl]}
-                    className={`rounded-xl border px-3 py-2 text-xs ${
-                      isMissing
-                        ? 'bg-red-50 border-red-200 text-red-900'
-                        : 'bg-white border-slate-200 text-slate-800'
-                    }`}
+        {showSupabaseConfig && (
+          <div className="space-y-4 pt-3 border-t border-slate-200 animate-panel-reveal">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-slate-600">
+                การดำเนินการขั้นสูงกับฐานข้อมูลหลัก (เฉพาะผู้ดูแลระบบที่เข้าใจผลกระทบต่อการซิงค์ข้อมูล)
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {onOpenSupabaseMigration && (
+                  <button
+                    type="button"
+                    onClick={onOpenSupabaseMigration}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl shadow-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
                   >
-                    <div className="flex items-center justify-between gap-1 text-[11px] font-semibold truncate">
-                      <span className="truncate">{tbl}</span>
-                      {isMissing ? (
-                        <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
-                      ) : (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                      )}
-                    </div>
-                    <div className="mt-1 text-sm font-bold tabular-nums">
-                      {isMissing ? 'ไม่มีตาราง' : `${count.toLocaleString()} แถว`}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>ย้ายข้อมูลจาก Google Sheets เข้า Supabase ทันที</span>
+                  </button>
+                )}
 
-          {showSupabaseSql && (
-            <div className="rounded-xl border border-slate-300 bg-slate-900 text-slate-100 p-3 space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[11px] text-slate-300">
-                  นำคำสั่ง SQL นี้ไปวางใน Supabase → SQL Editor → Run (สร้างทั้ง 6 ตาราง + UNIQUE Keys + RLS + Realtime)
-                </span>
+                {onSwitchStorageProvider && (
+                  <button
+                    type="button"
+                    disabled={isSwitchingProvider}
+                    onClick={() =>
+                      void handleSwitchProviderClick(
+                        settings.storageProvider === 'supabase' ? 'sheets' : 'supabase'
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isSwitchingProvider ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="w-3.5 h-3.5 text-slate-600" />
+                    )}
+                    <span>
+                      {settings.storageProvider === 'supabase'
+                        ? 'สลับกลับไปใช้ Google Sheets เป็นหลัก'
+                        : 'สลับไปใช้ Supabase เป็นหลัก'}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Supabase Credentials & Multi-PC / Chrome-App Deployment Readiness */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+              {envSbConfig.url && envSbConfig.anonKey ? (
+                <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex items-start sm:items-center justify-between gap-2">
+                  <div className="flex items-start sm:items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5 sm:mt-0" />
+                    <span>
+                      ฝังค่าเริ่มต้นใน Build (`VITE_SUPABASE_URL`) แล้ว — ทุกเครื่องรวมถึงแอปที่ Install ผ่าน Google Chrome จะเชื่อมต่อ Supabase อัตโนมัติโดยไม่กลับไปเขียน Google Sheet
+                    </span>
+                  </div>
+                </div>
+              ) : settings.storageProvider === 'supabase' && isSupabaseConfigured(settings) ? (
+                <div className="text-[11px] text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-start gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                    <span>
+                      บันทึกและเปิดใช้งานตัวชี้ Supabase ข้ามเครื่องแล้ว — เครื่องอื่นและแอปที่ Install ผ่าน Chrome จะดึงค่า URL/Key และสลับมาใช้ Supabase อัตโนมัติเมื่อเปิดใช้งานโดยไม่ต้องกรอกใหม่
+                    </span>
+                  </div>
+                  {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyEnvVars()}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
+                        copiedEnvVars
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                      }`}
+                    >
+                      {copiedEnvVars ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedEnvVars ? 'คัดลอกค่า ENV แล้ว!' : 'คัดลอก VITE_SUPABASE_*'}</span>
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="text-[11px] text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-start gap-1.5">
+                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      กรอกค่า Supabase ด้านล่างแล้วกด “บันทึกและเปิดใช้ Supabase ทุกเครื่อง” เพียงครั้งเดียว ระบบจะส่งต่อตัวชี้ไปยังเครื่องอื่นและแอปที่ Install ผ่าน Chrome ให้อัตโนมัติ
+                    </span>
+                  </div>
+                  {supabaseUrlInput.trim() && supabaseAnonKeyInput.trim() && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyEnvVars()}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold rounded-lg border shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
+                        copiedEnvVars
+                          ? 'bg-emerald-600 text-white border-emerald-600'
+                          : 'bg-white hover:bg-amber-100 text-amber-950 border-amber-300'
+                      }`}
+                    >
+                      {copiedEnvVars ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      <span>{copiedEnvVars ? 'คัดลอกค่า ENV แล้ว!' : 'คัดลอก VITE_SUPABASE_*'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Supabase Project URL
+                  </label>
+                  <input
+                    type="url"
+                    value={supabaseUrlInput}
+                    onChange={(e) => setSupabaseUrlInput(e.target.value)}
+                    placeholder="https://xxxxxxxxxxxx.supabase.co"
+                    className="w-full text-xs bg-white text-slate-900 rounded-lg px-3 py-2 border border-slate-300 focus:border-emerald-500 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-700 mb-1">
+                    Supabase Anon Public Key
+                  </label>
+                  <div className="relative flex items-center">
+                    <input
+                      type={showSupabaseKey ? 'text' : 'password'}
+                      value={supabaseAnonKeyInput}
+                      onChange={(e) => setSupabaseAnonKeyInput(e.target.value)}
+                      placeholder="eyJhbGciOiJIUzI1NiIs..."
+                      className="w-full text-xs bg-white text-slate-900 rounded-lg pl-3 pr-9 py-2 border border-slate-300 focus:border-emerald-500 outline-none font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowSupabaseKey((prev) => !prev)}
+                      className="absolute right-2 text-slate-400 hover:text-slate-700 cursor-pointer p-1"
+                      title={showSupabaseKey ? 'ซ่อน Key' : 'แสดง Key'}
+                    >
+                      {showSupabaseKey ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {onSaveSupabaseConfig && (
+                  <button
+                    type="button"
+                    disabled={isSavingSupabase || isTestingSupabase}
+                    onClick={() => void handleSaveSupabaseClick()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isSavingSupabase ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {settings.storageProvider === 'supabase'
+                        ? 'บันทึกและทดสอบ Supabase'
+                        : 'บันทึกและเปิดใช้ Supabase ทุกเครื่อง'}
+                    </span>
+                  </button>
+                )}
+
+                {onTestSupabaseConnection && (
+                  <button
+                    type="button"
+                    disabled={isTestingSupabase || isSavingSupabase}
+                    onClick={() => void handleTestSupabaseClick()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
+                  >
+                    {isTestingSupabase ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Wifi className="w-3.5 h-3.5 text-emerald-600" />
+                    )}
+                    <span>ทดสอบการเชื่อมต่อ</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={handleCopySupabaseSql}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
-                    copiedSupabaseSql
-                      ? 'bg-emerald-500 text-emerald-950'
-                      : 'bg-white/15 hover:bg-white/25 text-white'
-                  }`}
+                  onClick={() => setShowSupabaseSql((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold bg-white hover:bg-slate-100 text-slate-800 border border-slate-300 rounded-xl transition-colors cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  {copiedSupabaseSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedSupabaseSql ? 'คัดลอก SQL แล้ว!' : 'คัดลอก SQL สร้างตาราง (6 ตาราง)'}</span>
+                  <Code2 className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>{showSupabaseSql ? 'ซ่อน SQL สร้างตาราง' : 'SQL สร้างตาราง (6 ตาราง)'}</span>
                 </button>
+
+                {supabaseConnectionStatus?.checked && (
+                  <span
+                    className={`ml-auto inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold border ${
+                      supabaseConnectionStatus.ok
+                        ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                        : 'bg-red-50 text-red-800 border-red-200'
+                    }`}
+                  >
+                    {supabaseConnectionStatus.ok ? (
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                    ) : (
+                      <AlertCircle className="w-3.5 h-3.5 text-red-600" />
+                    )}
+                    <span>
+                      {supabaseConnectionStatus.ok
+                        ? 'เชื่อมต่อ Supabase ครบทั้ง 6 ตารางแล้ว'
+                        : supabaseConnectionStatus.error || 'ยังไม่พร้อมเชื่อมต่อ'}
+                    </span>
+                  </span>
+                )}
               </div>
-              <pre className="text-[11px] leading-relaxed max-h-48 overflow-auto bg-black/40 rounded-lg p-2.5 text-emerald-200 font-mono">
-                {SUPABASE_SCHEMA_SQL}
-              </pre>
+
+              {supabaseConnectionStatus?.checked && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 pt-1">
+                  {SUPABASE_REQUIRED_TABLES.map((tbl) => {
+                    const isMissing = supabaseConnectionStatus.missingTables.includes(tbl);
+                    const count = supabaseConnectionStatus.rowCounts[tbl] || 0;
+                    return (
+                      <div
+                        key={tbl}
+                        title={SUPABASE_TABLE_LABELS[tbl]}
+                        className={`rounded-xl border px-3 py-2 text-xs ${
+                          isMissing
+                            ? 'bg-red-50 border-red-200 text-red-900'
+                            : 'bg-white border-slate-200 text-slate-800'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-1 text-[11px] font-semibold truncate">
+                          <span className="truncate">{tbl}</span>
+                          {isMissing ? (
+                            <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                          ) : (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          )}
+                        </div>
+                        <div className="mt-1 text-sm font-bold tabular-nums">
+                          {isMissing ? 'ไม่มีตาราง' : `${count.toLocaleString()} แถว`}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {showSupabaseSql && (
+                <div className="rounded-xl border border-slate-300 bg-slate-900 text-slate-100 p-3 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] text-slate-300">
+                      นำคำสั่ง SQL นี้ไปวางใน Supabase → SQL Editor → Run (สร้างทั้ง 6 ตาราง + UNIQUE Keys + RLS + Realtime)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopySupabaseSql}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-bold rounded-lg cursor-pointer whitespace-nowrap shrink-0 ${
+                        copiedSupabaseSql
+                          ? 'bg-emerald-500 text-emerald-950'
+                          : 'bg-white/15 hover:bg-white/25 text-white'
+                      }`}
+                    >
+                      {copiedSupabaseSql ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{copiedSupabaseSql ? 'คัดลอก SQL แล้ว!' : 'คัดลอก SQL สร้างตาราง (6 ตาราง)'}</span>
+                    </button>
+                  </div>
+                  <pre className="text-[11px] leading-relaxed max-h-48 overflow-auto bg-black/40 rounded-lg p-2.5 text-emerald-200 font-mono">
+                    {SUPABASE_SCHEMA_SQL}
+                  </pre>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {/* SECTION 1: Google Sheets & Share Link (Zero Google Sign-In) */}
-      <div className="bg-gradient-to-r from-emerald-900 via-teal-900 to-cyan-900 text-white rounded-2xl p-5 shadow-md space-y-4">
+      <div id="admin-sec-sheets" className="scroll-mt-4 bg-gradient-to-r from-emerald-900 via-teal-900 to-cyan-900 text-white rounded-2xl p-5 shadow-md space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <h3 className="text-sm font-bold flex items-center gap-2 text-emerald-200">
@@ -2354,7 +2463,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 2: Staff Management Section (No Staff ID) */}
-      <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
+      <div id="admin-sec-staff" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3">
           <div className="flex items-center gap-2">
             <Users className="w-5 h-5 text-red-600" />
@@ -2717,7 +2826,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 3: Clinic / Department Management (Admin Add / Remove Clinics) */}
-      <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
+      <div id="admin-sec-clinics" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b pb-3">
           <div className="flex items-center gap-2">
             <Building2 className="w-5 h-5 text-teal-700" />
@@ -3083,7 +3192,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 4: Settings & Formula Constants Section */}
-      <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
+      <div id="admin-sec-settings" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
         <div className="flex items-center justify-between border-b pb-3">
           <div className="flex items-center gap-2">
             <Settings2 className="w-5 h-5 text-gray-700" />
@@ -3174,6 +3283,212 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               />
               <span className="text-[10px] text-gray-500">มาตรฐาน = 245 วัน</span>
             </div>
+          </div>
+
+          {/* Per-Unit & Future Special-Unit NHPPD Override Manager */}
+          <div className="bg-cyan-50/50 border border-cyan-200/80 rounded-xl p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold text-cyan-950">
+                  กำหนดค่า NHPPD เฉพาะรายหน่วยตรวจ / หน่วยพิเศษในอนาคต (ชม./คน)
+                </h4>
+                <p className="text-[11px] text-cyan-800/85 mt-0.5">
+                  ปรับค่า NHPPD รายหน่วยเดิม หรือเพิ่มชื่อหน่วยพิเศษใหม่ล่วงหน้าได้ทันที (หน่วยที่ไม่ได้กำหนดแยกจะใช้ค่ามาตรฐานทั่วไป {nhppd} หรือหน่วยคัดกรอง {screeningNhppd})
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {clinicNhppdSavedMsg && (
+                  <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 rounded-md">
+                    {clinicNhppdSavedMsg}
+                  </span>
+                )}
+                <div className="inline-flex items-center p-0.5 bg-white border border-cyan-200 rounded-lg">
+                  <button
+                    type="button"
+                    onClick={() => setNhppdUnitMode('existing')}
+                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      nhppdUnitMode === 'existing'
+                        ? 'bg-cyan-700 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    เลือกหน่วยที่มีอยู่
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNhppdUnitMode('custom');
+                      setClinicNhppdDraft(String(Number(nhppd) > 0 ? Number(nhppd) : 0.4));
+                    }}
+                    className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      nhppdUnitMode === 'custom'
+                        ? 'bg-cyan-700 text-white'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    + เพิ่มหน่วยพิเศษใหม่
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-6">
+                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                  {nhppdUnitMode === 'existing'
+                    ? 'เลือกหน่วยตรวจ / แผนกที่มีอยู่'
+                    : 'ระบุชื่อหน่วยพิเศษ / หน่วยใหม่ในอนาคต'}
+                </label>
+                {nhppdUnitMode === 'existing' ? (
+                  <select
+                    value={selectedNhppdClinic}
+                    onChange={(e) => setSelectedNhppdClinic(e.target.value)}
+                    className="w-full text-xs rounded-lg border border-cyan-300 py-2 px-3 bg-white font-medium text-slate-900"
+                  >
+                    {allClinicsForNhppd.map((c) => {
+                      const hasOverride = clinicNhppdMap[c] !== undefined;
+                      const currentVal = hasOverride
+                        ? clinicNhppdMap[c]
+                        : c === SCREENING_CLINIC_NAME
+                        ? screeningNhppd
+                        : nhppd;
+                      return (
+                        <option key={c} value={c}>
+                          {c} (NHPPD: {currentVal}{hasOverride ? ' ★กำหนดเอง' : ' มาตรฐาน'})
+                        </option>
+                      );
+                    })}
+                  </select>
+                ) : (
+                  <input
+                    type="text"
+                    value={customNhppdClinicName}
+                    onChange={(e) => setCustomNhppdClinicName(e.target.value)}
+                    placeholder="เช่น คลินิกพิเศษเฉพาะทาง / หน่วยคัดกรองเสริม"
+                    className="w-full text-xs rounded-lg border border-cyan-300 py-2 px-3 bg-white font-medium text-slate-900"
+                  />
+                )}
+              </div>
+
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                  NHPPD เฉพาะหน่วยนี้ (ชม./คน)
+                </label>
+                <input
+                  type="number"
+                  step="0.05"
+                  min="0.05"
+                  value={clinicNhppdDraft}
+                  onChange={(e) => setClinicNhppdDraft(e.target.value)}
+                  className="w-full text-xs rounded-lg border border-cyan-300 py-2 px-3 bg-white font-bold tabular-nums text-cyan-950"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetUnit = (
+                      nhppdUnitMode === 'existing' ? selectedNhppdClinic : customNhppdClinicName
+                    ).trim();
+                    const parsedVal = Number(clinicNhppdDraft);
+                    if (!targetUnit) {
+                      setClinicNhppdSavedMsg('กรุณาระบุชื่อหน่วยตรวจก่อนบันทึก');
+                      setTimeout(() => setClinicNhppdSavedMsg(''), 3000);
+                      return;
+                    }
+                    if (!Number.isFinite(parsedVal) || parsedVal <= 0) {
+                      setClinicNhppdSavedMsg('กรุณาระบุค่า NHPPD มากกว่า 0');
+                      setTimeout(() => setClinicNhppdSavedMsg(''), 3000);
+                      return;
+                    }
+                    const roundedVal = Number(parsedVal.toFixed(4));
+                    const nextMap = normalizeClinicNhppdMap({
+                      ...clinicNhppdMap,
+                      [targetUnit]: roundedVal,
+                    });
+                    setClinicNhppdMap(nextMap);
+                    if (nhppdUnitMode === 'custom') {
+                      setSelectedNhppdClinic(targetUnit);
+                      setCustomNhppdClinicName('');
+                      setNhppdUnitMode('existing');
+                    }
+                    onSaveSettings({
+                      ...settings,
+                      nhppd: Number(nhppd) > 0 ? Number(nhppd) : 0.4,
+                      screeningNhppd: Number(screeningNhppd) > 0 ? Number(screeningNhppd) : 0.1,
+                      clinicNhppdMap: nextMap,
+                    });
+                    setClinicNhppdSavedMsg(`บันทึก NHPPD "${targetUnit} = ${roundedVal}" แล้ว ✓`);
+                    setTimeout(() => setClinicNhppdSavedMsg(''), 3500);
+                  }}
+                  className="w-full inline-flex items-center justify-center gap-1.5 py-2 px-3 bg-cyan-700 hover:bg-cyan-600 text-white text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>บันทึกค่า NHPPD หน่วยนี้</span>
+                </button>
+              </div>
+            </div>
+
+            {Object.keys(clinicNhppdMap).length > 0 ? (
+              <div className="bg-white rounded-lg border border-cyan-200/80 divide-y divide-slate-100">
+                {Object.entries(clinicNhppdMap)
+                  .sort(([a], [b]) => a.localeCompare(b, 'th'))
+                  .map(([unitName, val]) => (
+                    <div
+                      key={unitName}
+                      className="flex items-center justify-between gap-3 px-3 py-2 text-xs hover:bg-cyan-50/40 transition-colors"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-slate-900 truncate">{unitName}</span>
+                        <span className="text-slate-400">·</span>
+                        <span className="font-mono font-bold tabular-nums text-cyan-800 shrink-0">
+                          {val} ชม./คน
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNhppdUnitMode('existing');
+                            setSelectedNhppdClinic(unitName);
+                            setClinicNhppdDraft(String(val));
+                          }}
+                          className="px-2 py-1 text-[11px] font-semibold text-cyan-800 hover:bg-cyan-100 rounded-md cursor-pointer whitespace-nowrap"
+                        >
+                          แก้ไข
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextMap = { ...clinicNhppdMap };
+                            delete nextMap[unitName];
+                            const normalizedNext = normalizeClinicNhppdMap(nextMap);
+                            setClinicNhppdMap(normalizedNext);
+                            onSaveSettings({
+                              ...settings,
+                              nhppd: Number(nhppd) > 0 ? Number(nhppd) : 0.4,
+                              screeningNhppd:
+                                Number(screeningNhppd) > 0 ? Number(screeningNhppd) : 0.1,
+                              clinicNhppdMap: normalizedNext,
+                            });
+                            setClinicNhppdSavedMsg(`คืนค่ามาตรฐานให้ "${unitName}" แล้ว ✓`);
+                            setTimeout(() => setClinicNhppdSavedMsg(''), 3000);
+                          }}
+                          className="px-2 py-1 text-[11px] font-semibold text-red-700 hover:bg-red-50 rounded-md cursor-pointer whitespace-nowrap"
+                          title="ลบค่าเฉพาะและกลับไปใช้ค่ามาตรฐาน"
+                        >
+                          ลบค่าเฉพาะ
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-slate-500 bg-white/80 border border-dashed border-cyan-200 rounded-lg px-3 py-2">
+                ยังไม่มีหน่วยตรวจที่กำหนด NHPPD แยกเฉพาะ (ระบบใช้ค่ามาตรฐาน {nhppd} ชม./คน และหน่วยคัดกรอง {screeningNhppd} ชม./คน)
+              </div>
+            )}
           </div>
 
           {/* OT Compensation & Cost Center Settings */}
@@ -3603,7 +3918,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 5: LINE Group Daily Patient Report Automation (Multi-Schedule + Multi-Group + .JPEG) */}
-      <div className="bg-white rounded-2xl shadow-xs border border-emerald-200/90 p-5 space-y-4">
+      <div id="admin-sec-line" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-emerald-200/90 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-100 pb-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">

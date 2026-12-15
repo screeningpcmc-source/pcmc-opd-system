@@ -58,6 +58,7 @@ import {
   parseLeavePeriodFromNote,
   isOtDuplicateConflict,
   isExternalOpdOtRecord,
+  normalizeClinicNhppdMap,
 } from '../types';
 import {
   DEFAULT_GAS_URL,
@@ -364,6 +365,7 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['Key', 'Value'],
     ['NHPPD', settings.nhppd.toString()],
     ['Screening_NHPPD', (settings.screeningNhppd ?? 0.1).toString()],
+    ['Clinic_NHPPD_Map', JSON.stringify(normalizeClinicNhppdMap(settings.clinicNhppdMap))],
     ['Std_Hr', settings.stdHr.toString()],
     ['Annual_Hr', settings.annualHr.toString()],
     ['Work_Days', settings.workDays.toString()],
@@ -1070,6 +1072,7 @@ export const loadLocalDatabase = (): AppDatabase => {
           Number(parsed.settings?.screeningNhppd) > 0
             ? Number(parsed.settings.screeningNhppd)
             : 0.1,
+        clinicNhppdMap: normalizeClinicNhppdMap(parsed.settings?.clinicNhppdMap),
         inTimeClinics: ensureReferralInClinicList(
           Array.isArray(parsed.settings?.inTimeClinics) && parsed.settings.inTimeClinics.length > 0
             ? parsed.settings.inTimeClinics
@@ -1267,6 +1270,9 @@ export const normalizeIncomingServerDb = (
       Number(rawSettings.screeningNhppd) > 0
         ? Number(rawSettings.screeningNhppd)
         : fallbackDb.settings.screeningNhppd || 0.1,
+    clinicNhppdMap: normalizeClinicNhppdMap(
+      rawSettings.clinicNhppdMap ?? fallbackDb.settings.clinicNhppdMap
+    ),
     inTimeClinics: ensureReferralInClinicList(
       Array.isArray(rawSettings.inTimeClinics) && rawSettings.inTimeClinics.length > 0
         ? rawSettings.inTimeClinics
@@ -2538,6 +2544,12 @@ export const syncAllWithGoogleSheet = async (
     screeningNhppd: settingsDirty
       ? Number(db.settings.screeningNhppd) || 0.1
       : Number(settingsMap['Screening_NHPPD']) || Number(db.settings.screeningNhppd) || 0.1,
+    clinicNhppdMap: settingsDirty
+      ? normalizeClinicNhppdMap(db.settings.clinicNhppdMap)
+      : normalizeClinicNhppdMap(
+          parseJsonRecordSafe<Record<string, number>>(settingsMap['Clinic_NHPPD_Map']) ||
+            db.settings.clinicNhppdMap
+        ),
     stdHr: db.settings.stdHr || Number(settingsMap['Std_Hr']) || 7,
     annualHr: db.settings.annualHr || Number(settingsMap['Annual_Hr']) || 2080,
     workDays: db.settings.workDays || Number(settingsMap['Work_Days']) || 245,
@@ -3508,9 +3520,11 @@ export async function requestGasEndpoint(
     method: 'GET' | 'POST';
     action?: string;
     body?: unknown;
+    timeoutMs?: number;
   }
 ): Promise<GasEndpointResult> {
   const trimmed = String(gasUrl || '').trim();
+  const effectiveTimeoutMs = Math.min(60_000, Math.max(5_000, Number(options.timeoutMs) || 25_000));
   if (!trimmed) {
     return { ok: false, httpStatus: 0, errorCode: 'MISSING_URL', error: 'ยังไม่ได้ระบุ Apps Script Web App URL (/exec)' };
   }
@@ -3536,9 +3550,10 @@ export async function requestGasEndpoint(
             method: options.method,
             action: options.action,
             body: options.body,
+            timeoutMs: effectiveTimeoutMs,
           }),
         },
-        25000
+        effectiveTimeoutMs + 3_000
       );
       const contentType = proxyRes.headers.get('content-type') || '';
       if (proxyRes.status === 404 || proxyRes.status === 405 || !contentType.includes('application/json')) {
@@ -3579,7 +3594,7 @@ export async function requestGasEndpoint(
             }
           : {}),
       },
-      25000
+      effectiveTimeoutMs
     );
 
     if (res.status === 404) {
@@ -3639,7 +3654,7 @@ export async function requestGasEndpoint(
       httpStatus: 0,
       errorCode: isAbort ? 'TIMEOUT' : 'NETWORK_ERROR',
       error: isAbort
-        ? 'หมดเวลาการเชื่อมต่อ Apps Script (เกิน 25 วินาที) กรุณาลองใหม่อีกครั้ง'
+        ? `หมดเวลาการเชื่อมต่อ Apps Script (เกิน ${Math.round(effectiveTimeoutMs / 1000)} วินาที) กรุณาลองใหม่อีกครั้ง`
         : `เชื่อมต่อ Apps Script ไม่สำเร็จ (${err?.message || 'CORS หรือ Web App URL ไม่ถูกต้อง/ยังไม่ได้เปิดสิทธิ์ Anyone'})`,
     };
   }
@@ -4184,6 +4199,12 @@ function mergeRemoteDataRows(
     screeningNhppd: settingsDirty
       ? Number(db.settings.screeningNhppd) || 0.1
       : Number(settingsMap['Screening_NHPPD']) || db.settings.screeningNhppd || 0.1,
+    clinicNhppdMap: settingsDirty
+      ? normalizeClinicNhppdMap(db.settings.clinicNhppdMap)
+      : normalizeClinicNhppdMap(
+          parseJsonRecordSafe<Record<string, number>>(settingsMap['Clinic_NHPPD_Map']) ||
+            db.settings.clinicNhppdMap
+        ),
     stdHr: settingsDirty
       ? Number(db.settings.stdHr) || 7
       : Number(settingsMap['Std_Hr']) || db.settings.stdHr || 7,
@@ -7869,38 +7890,46 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
 
   await waitForInFlightWorkloadAppends();
 
-  // 1. Read current remote sheet contents so we count deltas cleanly
-  const readRes = await requestGasEndpoint(gasUrl, { method: 'GET', action: 'readAll' });
-  if (!readRes.ok || !readRes.data) {
-    return {
-      ok: false,
-      httpStatus: readRes.httpStatus,
-      error: readRes.error || 'ไม่สามารถเชื่อมต่อ Google Apps Script Web App ได้',
-      mergedDb: db,
-      exportedWorkloads: 0,
-      exportedLeaves: 0,
-      exportedOt: 0,
-      staffCount: db.staff.length,
-      adminSynced: false,
-    };
+  const hasAdminPin = Boolean(adminPin && adminPin.trim());
+  const skipInitialReadAll = Boolean(backupFromPrimaryOnly && hasAdminPin);
+
+  let data: any = {};
+  if (!skipInitialReadAll) {
+    // 1. Read current remote sheet contents so we count deltas cleanly
+    const readRes = await requestGasEndpoint(gasUrl, { method: 'GET', action: 'readAll', timeoutMs: 35000 });
+    if (!readRes.ok || !readRes.data) {
+      return {
+        ok: false,
+        httpStatus: readRes.httpStatus,
+        error: readRes.error || 'ไม่สามารถเชื่อมต่อ Google Apps Script Web App ได้',
+        mergedDb: db,
+        exportedWorkloads: 0,
+        exportedLeaves: 0,
+        exportedOt: 0,
+        staffCount: db.staff.length,
+        adminSynced: false,
+      };
+    }
+    data = readRes.data;
   }
 
-  const data = readRes.data;
   const deletedWKeys = getDeletedWorkloadKeySet();
   const deletedLKeys = getDeletedLeaveKeySet();
   const deletedOKeys = getDeletedOtKeySet();
 
-  const remoteWorkloads = parseRemoteWorkloadsOnly(
-    data.workloadRows,
-    db.settings.premiumSubClinics
-  ).filter((w) => !deletedWKeys.has(workloadKey(w)));
-  const rawRemoteLeaves = parseRemoteLeavesOnly(data.leaveRows).filter(
-    (l) => !deletedLKeys.has(leaveKey(l))
-  );
+  const remoteWorkloads = skipInitialReadAll
+    ? []
+    : parseRemoteWorkloadsOnly(
+        data.workloadRows,
+        db.settings.premiumSubClinics
+      ).filter((w) => !deletedWKeys.has(workloadKey(w)));
+  const rawRemoteLeaves = skipInitialReadAll
+    ? []
+    : parseRemoteLeavesOnly(data.leaveRows).filter((l) => !deletedLKeys.has(leaveKey(l)));
   const remoteLeaves = deduplicateLeaves(rawRemoteLeaves);
-  const remoteOt = parseRemoteOtOnly(data.otRows).filter(
-    (o) => !deletedOKeys.has(otKey(o))
-  );
+  const remoteOt = skipInitialReadAll
+    ? []
+    : parseRemoteOtOnly(data.otRows).filter((o) => !deletedOKeys.has(otKey(o)));
 
   const remoteWKeys = new Set(remoteWorkloads.map(workloadKey));
   const remoteWSlots = new Set(remoteWorkloads.map(getWorkloadSlotKey));
@@ -7925,7 +7954,7 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
 
   // 2. If Admin PIN is unlocked, perform full export via syncAdminAll
   // When backupFromPrimaryOnly=true (Supabase active), overwrite backup tabs strictly from Supabase db without pulling stale Sheet rows back.
-  if (adminPin && adminPin.trim()) {
+  if (hasAdminPin) {
     const unionWorkloads = backupFromPrimaryOnly
       ? deduplicateWorkloads(db.workloads, db.settings.premiumSubClinics)
       : isWorkloadsDirty()
@@ -7970,16 +7999,22 @@ export const exportAllToGoogleSheetViaAppsScript = async (params: {
         `${String(r[0] || '').trim()}|${String(r[1] || '').trim()}|${String(r[2] || '').trim()}`
       )
     );
-    const auditsToPush = (db.auditLogs || []).filter(
-      (a) => !remoteAuditSet.has(`${a.timestamp}|${a.action}|${a.targetName}`)
-    );
+    const auditsToPush = skipInitialReadAll
+      ? (db.auditLogs || []).slice(0, 100)
+      : (db.auditLogs || []).filter(
+          (a) => !remoteAuditSet.has(`${a.timestamp}|${a.action}|${a.targetName}`)
+        );
 
     const writeRes = await requestGasEndpoint(gasUrl, {
       method: 'POST',
+      timeoutMs: 55000,
       body: {
         action: 'syncAdminAll',
-        adminPin: adminPin.trim(),
+        adminPin: adminPin!.trim(),
         payload: {
+          backupOverwriteOnly: Boolean(backupFromPrimaryOnly),
+          skipRecalculate: Boolean(backupFromPrimaryOnly),
+          skipReadAllResponse: Boolean(backupFromPrimaryOnly),
           dirty: {
             staff: true,
             settings: true,

@@ -2898,6 +2898,7 @@ async function createAppServer(): Promise<void> {
         method?: 'GET' | 'POST';
         action?: string;
         body?: unknown;
+        timeoutMs?: number;
       };
       const check = validateAllowedGasUrlServer(String(bodyObj.gasUrl || ''));
       if (!check.ok) {
@@ -2912,8 +2913,16 @@ async function createAppServer(): Promise<void> {
         targetUrl.searchParams.set('_ts', String(Date.now()));
       }
 
+      const innerAction =
+        bodyObj.body && typeof bodyObj.body === 'object' ? String((bodyObj.body as any).action || '') : '';
+      const defaultTimeout = innerAction === 'syncAdminAll' ? 55_000 : 25_000;
+      const effectiveTimeoutMs = Math.min(
+        58_000,
+        Math.max(5_000, Number(bodyObj.timeoutMs) || defaultTimeout)
+      );
+
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 25_000);
+      const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs);
       let upstream: globalThis.Response;
       try {
         upstream = await fetch(targetUrl.toString(), {
@@ -3009,7 +3018,7 @@ async function createAppServer(): Promise<void> {
     } catch (err: any) {
       const msg =
         err?.name === 'AbortError'
-          ? 'หมดเวลาการเชื่อมต่อ Apps Script (Timeout 25 วินาที)'
+          ? 'หมดเวลาการเชื่อมต่อ Apps Script (Timeout)'
           : String(err?.message || err || 'เชื่อมต่อ Apps Script ไม่สำเร็จ');
       res.json({ ok: false, httpStatus: 502, errorCode: 'NETWORK_ERROR', error: msg });
     }
@@ -4653,15 +4662,21 @@ async function createAppServer(): Promise<void> {
 
                 const dayShiftRows = workloadsArr.filter((w: any) => {
                   const wd = normalizeDbDateServer(w.date);
-                  const wSh = String(w.shift || '').replace(/\s+/g, ' ').trim();
+                  const wSh = normalizeShiftStrServer(w.shift);
                   return wd === targetCheckDate && wSh === effShift;
                 });
                 const reportedActiveSet = new Set<string>();
                 const reportedOffDutySet = new Set<string>();
                 dayShiftRows.forEach((w: any) => {
-                  const wc = String(w.clinic || '').trim();
+                  const wc = String(w.clinic || '').replace(/\s+/g, ' ').trim();
+                  const cg = String(w.clinicGroup || '').replace(/\s+/g, ' ').trim();
                   const rt = String(w.recordType || '').toUpperCase();
-                  const isPrem = wc.includes('ปัญญาภิรมย์') || /-Premium$/i.test(wc) || rt === 'PREMIUM_SUB' || rt === 'PREMIUM_POOL';
+                  const isPrem =
+                    wc.includes('ปัญญาภิรมย์') ||
+                    cg.includes('ปัญญาภิรมย์') ||
+                    /-Premium$/i.test(wc) ||
+                    rt === 'PREMIUM_SUB' ||
+                    rt === 'PREMIUM_POOL';
                   const mapped = isPrem ? 'ศูนย์ปัญญาภิรมย์' : wc;
                   const meta = parseWorkloadMetaServer(w);
                   if (meta.isOffDuty) reportedOffDutySet.add(mapped);
@@ -5263,9 +5278,25 @@ async function createAppServer(): Promise<void> {
                   const avgPtPerDay = sumPt / wDaysCount;
                   const admitRatePct = sumPt > 0 ? (sumAdmit / sumPt) * 100 : 0;
                   const ptPerNurse = totalNursing > 0 ? sumPt / totalNursing : 0;
+                  const clinicNhppdMapObj =
+                    settingsObj?.clinicNhppdMap && typeof settingsObj.clinicNhppdMap === 'object'
+                      ? (settingsObj.clinicNhppdMap as Record<string, unknown>)
+                      : {};
+                  const resolveUnitNhppdServer = (clinicName: string): number => {
+                    const normC = String(clinicName || '').replace(/\s+/g, ' ').trim();
+                    const direct = Number(clinicNhppdMapObj[normC]);
+                    if (Number.isFinite(direct) && direct > 0) return direct;
+                    for (const [mk, mv] of Object.entries(clinicNhppdMapObj)) {
+                      if (mk.replace(/\s+/g, ' ').trim() === normC) {
+                        const parsed = Number(mv);
+                        if (Number.isFinite(parsed) && parsed > 0) return parsed;
+                      }
+                    }
+                    return normC === 'หน่วยคัดกรอง' ? screeningNhppd : generalNhppd;
+                  };
                   const clinicArr = Array.from(byClinicMap.values()).map((c) => {
                     const cd = c.days.size || 1;
-                    const cNhppd = c.name === 'หน่วยคัดกรอง' ? screeningNhppd : generalNhppd;
+                    const cNhppd = resolveUnitNhppdServer(c.name);
                     const cFtc = ((c.pt / cd) * cNhppd) / stdHr;
                     const cOut = (cFtc * annualHr) / (workDays * 8);
                     const cInput = (c.rn + c.pn + c.na) / cd;

@@ -1999,7 +1999,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* --- SUB-TAB 1: LEAVE ENTRY --- */}
       {activeSubTab === 'leave' && (
-        <div className="space-y-6">
+        <div className="space-y-6 animate-panel-reveal">
           <div className="grid grid-cols-1 lg:grid-cols-10 gap-6 lg:items-stretch">
           <div className="lg:col-span-3 flex flex-col min-w-0">
             <form
@@ -3139,7 +3139,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* --- SUB-TAB 2: OT MULTI-SELECT + IN-TIME OT + EXTERNAL SUBSTITUTE ENTRY --- */}
       {activeSubTab === 'ot' && (
-        <div className="space-y-6">
+        <div className="space-y-6 animate-panel-reveal">
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 lg:items-stretch">
             {/* Controls: 50% width */}
             <div className="flex flex-col min-w-0">
@@ -4304,7 +4304,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* --- SUB-TAB 3: FISCAL YEAR SUMMARY (12 MONTHS / MONTHLY / CLINIC / INDIVIDUAL) --- */}
       {activeSubTab === 'fiscalSummary' && (
-        <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4 print:border-none print:shadow-none print:p-0">
+        <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4 animate-panel-reveal print:animate-none print:border-none print:shadow-none print:p-0">
           {/* Header Title & Actions (Hidden on Print) */}
           <div className="no-print flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b pb-4">
             <div>
@@ -5107,7 +5107,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* --- SUB-TAB 4: OT PAYMENT EVIDENCE REPORT (IMAGE 4 OFFICIAL FORM) --- */}
       {activeSubTab === 'otPayReport' && (
-        <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4 print:border-none print:shadow-none print:p-0">
+        <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4 animate-panel-reveal print:animate-none print:border-none print:shadow-none print:p-0">
           {/* Header & Export Controls (Hidden on Print) */}
           <div className="no-print flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b pb-4">
             <div>

@@ -66,7 +66,8 @@ import {
   Plus,
   PauseCircle,
   Eye,
-  SlidersHorizontal
+  SlidersHorizontal,
+  Search
 } from 'lucide-react';
 import { AdjustPatientModal, AdjustPatientPatch } from './AdjustPatientModal';
 
@@ -148,6 +149,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
   const [copied, setCopied] = useState<boolean>(false);
   const [isSendingLine, setIsSendingLine] = useState<boolean>(false);
   const [isExportingJpeg, setIsExportingJpeg] = useState<boolean>(false);
+  const [censusQuery, setCensusQuery] = useState<string>('');
+  const [censusSortOrder, setCensusSortOrder] = useState<'default' | 'patients_desc' | 'admit_desc'>('default');
 
   useEffect(() => {
     setLineSendFormat(resolveLineSendFormat(settings?.lineSendFormat, settings?.lineSendAsImage));
@@ -251,6 +254,25 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
 
     return { regularWorkloads: regular, premiumGroups: groups };
   }, [filteredWorkloads, premiumSubClinics]);
+
+  const displayedRegularWorkloads = useMemo(() => {
+    const q = censusQuery.trim().toLowerCase();
+    const list = q
+      ? regularWorkloads.filter(
+          (w) =>
+            (w.clinic || '').toLowerCase().includes(q) ||
+            (w.reporter || '').toLowerCase().includes(q) ||
+            (w.note || '').toLowerCase().includes(q)
+        )
+      : [...regularWorkloads];
+    if (censusSortOrder === 'patients_desc') {
+      return [...list].sort((a, b) => getEffectiveTotalPt(b) - getEffectiveTotalPt(a));
+    }
+    if (censusSortOrder === 'admit_desc') {
+      return [...list].sort((a, b) => (b.admit || 0) - (a.admit || 0) || getEffectiveTotalPt(b) - getEffectiveTotalPt(a));
+    }
+    return list;
+  }, [regularWorkloads, censusQuery, censusSortOrder]);
 
   const clinicCount = regularWorkloads.length + premiumGroups.length;
   const offDutyCount =
@@ -787,9 +809,41 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
               ))}
             </select>
           </div>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2" />
+            <input
+              type="text"
+              value={censusQuery}
+              onChange={(e) => setCensusQuery(e.target.value)}
+              placeholder="ค้นหาแผนก / ผู้รายงาน..."
+              className="text-xs rounded-lg border border-gray-300 py-1.5 pl-8 pr-7 bg-white w-44 sm:w-48 outline-none focus:border-blue-500"
+            />
+            {censusQuery && (
+              <button
+                type="button"
+                onClick={() => setCensusQuery('')}
+                className="absolute right-2 top-1.5 text-gray-400 hover:text-gray-600 cursor-pointer"
+                title="ล้างคำค้นหา"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <select
+            value={censusSortOrder}
+            onChange={(e) => setCensusSortOrder(e.target.value as 'default' | 'patients_desc' | 'admit_desc')}
+            aria-label="เรียงลำดับตาราง"
+            className="text-xs rounded-lg border-gray-300 py-1.5 px-2.5 border bg-white font-medium text-slate-700"
+          >
+            <option value="default">เรียงตามลำดับบันทึก</option>
+            <option value="patients_desc">เรียงผู้ป่วยมาก → น้อย</option>
+            <option value="admit_desc">เรียงยอด Admit มาก → น้อย</option>
+          </select>
         </div>
 
-        <div className="text-xs text-gray-500">
+        <div className="text-xs text-gray-500 tabular-nums">
           แสดงข้อมูล <span className="font-bold text-blue-900">{clinicCount}</span> คลินิก
           {offDutyCount > 0 && (
             <span className="text-violet-800 font-semibold ml-1">
@@ -811,55 +865,55 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
 
       {/* Summary KPI Cards (Hidden on Print) */}
       <div className="no-print grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
-        <div className="bg-white rounded-2xl p-4 border border-blue-200 shadow-2xs">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-blue-200 shadow-2xs">
           <div className="flex items-center justify-between text-blue-600 mb-1">
             <span className="text-xs font-bold">ผู้ป่วยนอกรวม</span>
             <Activity className="w-4 h-4" />
           </div>
-          <div className="text-2xl font-extrabold text-blue-950">
+          <div className="text-2xl font-extrabold text-blue-950 tabular-nums">
             {totals.totalPt.toLocaleString()} <span className="text-xs font-normal text-gray-500">คน</span>
           </div>
-          <div className="text-[11px] text-gray-500 mt-1">
+          <div className="text-[11px] text-gray-500 mt-1 tabular-nums">
             ผู้ใหญ่: {totals.adultPt} | เด็ก: {totals.childPt}
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl p-4 border border-red-200 shadow-2xs">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-red-200 shadow-2xs">
           <div className="flex items-center justify-between text-red-600 mb-1">
             <span className="text-xs font-bold">ยอดรับไว้รักษา (Admit)</span>
             <Bed className="w-4 h-4" />
           </div>
-          <div className="text-2xl font-extrabold text-red-950">
+          <div className="text-2xl font-extrabold text-red-950 tabular-nums">
             {totals.admit.toLocaleString()} <span className="text-xs font-normal text-gray-500">เตียง</span>
           </div>
-          <div className="text-[11px] text-red-600 mt-1 font-semibold">
+          <div className="text-[11px] text-red-600 mt-1 font-semibold tabular-nums">
             Admit Rate: {totals.totalPt > 0 ? ((totals.admit / totals.totalPt) * 100).toFixed(2) : 0}%
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl p-4 border border-emerald-200 shadow-2xs">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-emerald-200 shadow-2xs">
           <div className="flex items-center justify-between text-emerald-600 mb-1">
             <span className="text-xs font-bold">กำลังคนพยาบาล</span>
             <Users className="w-4 h-4" />
           </div>
-          <div className="text-2xl font-extrabold text-emerald-950">
+          <div className="text-2xl font-extrabold text-emerald-950 tabular-nums">
             {totalNursingOnDuty.toFixed(1)} <span className="text-xs font-normal text-gray-500">แรง</span>
           </div>
-          <div className="text-[11px] text-gray-500 mt-1">
+          <div className="text-[11px] text-gray-500 mt-1 tabular-nums">
             RN: {totals.rn.toFixed(1)} | PN: {totals.pn.toFixed(1)} | NA: {totals.na.toFixed(1)}
           </div>
         </div>
 
-        <div className="bg-white rounded-2xl p-4 border border-purple-200 shadow-2xs">
+        <div className="interactive-card bg-white rounded-2xl p-4 border border-purple-200 shadow-2xs">
           <div className="flex items-center justify-between text-purple-600 mb-1">
             <span className="text-xs font-bold">อัตราส่วนผู้ป่วยต่อพยาบาล</span>
             <TrendingUp className="w-4 h-4" />
           </div>
-          <div className="text-2xl font-extrabold text-purple-950">
+          <div className="text-2xl font-extrabold text-purple-950 tabular-nums">
             {totalNursingOnDuty > 0 ? (totals.totalPt / totalNursingOnDuty).toFixed(1) : 0}{' '}
             <span className="text-xs font-normal text-gray-500">คน/แรง</span>
           </div>
-          <div className="text-[11px] text-gray-500 mt-1">
+          <div className="text-[11px] text-gray-500 mt-1 tabular-nums">
             ผู้ปฏิบัติงานทั่วไป: {totals.clerk.toFixed(1)} | พนักงานบริการ: {totals.serviceWorker.toFixed(1)}
           </div>
         </div>
@@ -938,7 +992,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                   </tr>
                 ) : (
                   <>
-                    {regularWorkloads.map((w, index) => {
+                    {displayedRegularWorkloads.map((w, index) => {
                       const itemIsOffDuty = isOffDutyWorkload(w);
                       const itemOffReason = getWorkloadOffDutyReason(w);
                       const itemOffStaff = getWorkloadOffDutyStaff(w);
@@ -949,13 +1003,13 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                       return (
                         <React.Fragment key={w.id}>
                           <tr
-                            className={
+                            className={`interactive-row ${
                               itemIsOffDuty
                                 ? 'bg-violet-50/75 hover:bg-violet-100/50 border-t border-violet-200'
                                 : refData
                                 ? 'bg-indigo-50/75 hover:bg-indigo-100/60 border-t-2 border-indigo-200'
                                 : 'hover:bg-slate-50/80'
-                            }
+                            }`}
                           >
                             <td
                               className={`py-2 px-1 text-center print:px-0.5 print:py-1 ${
