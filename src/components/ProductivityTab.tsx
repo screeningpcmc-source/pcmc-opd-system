@@ -50,6 +50,7 @@ import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso, getLocalToda
 import { getHolidaysForYear, isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
 import { getExpectedInTimeClinicsForCompleteness } from '../utils/lineReport';
 import { exportElementAsJpeg } from '../utils/exportImage';
+import { exportEyeOutTimeReportLineJpeg } from '../utils/lineJpegExports';
 import {
   OPHTHALMOLOGY_CLINIC_NAME,
   EyeNaMappingMode,
@@ -1930,7 +1931,8 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           : selectedClinic.replace(/[^\wก-ฮะ-์]+/g, '_');
       await exportElementAsJpeg(
         reportSheetRef.current,
-        `OPD_Productivity_${selectedMonth}_${clinicSlug}.jpeg`
+        `OPD_Productivity_${selectedMonth}_${clinicSlug}.jpeg`,
+        { lineMode: true, targetWidth: 780 }
       );
     } catch (err) {
       console.error('Export Productivity JPEG error:', err);
@@ -2066,13 +2068,52 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   };
 
   const handleExportEyeJpeg = async () => {
-    if (!eyeReportSheetRef.current) return;
     setIsExportingEyeJpeg(true);
     try {
-      await exportElementAsJpeg(
-        eyeReportSheetRef.current,
-        `OPD_Eye_OutTime_Productivity_${selectedMonth}.jpeg`
-      );
+      const { rows, summary, showExtraNaColumn, thaiMonthTitle } = ophthalmologyOutTimeData;
+      const shiftDesc =
+        selectedShift === 'ALL'
+          ? 'รวมทุกกะนอกเวลาราชการ (16:00-20:00 และวันหยุด 08:00-12:00)'
+          : selectedShift;
+      await exportEyeOutTimeReportLineJpeg({
+        filename: `OPD_Eye_OutTime_Productivity_${selectedMonth}.jpeg`,
+        title: 'สรุป Productivity และจุดคุ้มทุนอัตรากำลังนอกเวลา OPD จักษุวิทยา',
+        subtitle: `ประจำเดือน ${thaiMonthTitle} • ${shiftDesc}`,
+        showExtraNaColumn,
+        includeProductivityCol: true,
+        rows: rows.map((r) => ({
+          dayAbbrev: r.dayAbbrev,
+          shortDate: r.shortDate,
+          timeIn: r.timeIn,
+          timeOut: r.timeOut,
+          actualPatients: r.actualPatients,
+          nurseCount: r.nurseCount,
+          pnCount: r.pnCount,
+          techCount: r.techCount,
+          naCountedAsTech: r.naCountedAsTech,
+          extraNaCount: r.extraNaCount,
+          swCount: r.swCount,
+          totalExpense: r.totalExpense,
+          targetPatients: r.targetPatients,
+          diffPatients: r.diffPatients,
+          productivityPct: r.productivityPct,
+          isOffDuty: r.isOffDuty,
+          noteText: r.noteText,
+        })),
+        summary: {
+          actualPatients: summary.actualPatients,
+          nurseCount: summary.nurseCount,
+          pnCount: summary.pnCount,
+          techCount: summary.techCount,
+          extraNaCount: summary.extraNaCount,
+          swCount: summary.swCount,
+          totalExpense: summary.totalExpense,
+          targetPatients: summary.targetPatients,
+          diffPatients: summary.diffPatients,
+          productivityPct: summary.productivityPct,
+          costPerPatient: summary.costPerPatient,
+        },
+      });
     } catch (err) {
       console.error('Export Eye Productivity JPEG error:', err);
     } finally {

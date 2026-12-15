@@ -32,8 +32,10 @@ import {
 } from '../types';
 import { formatThaiFullDate, formatThaiShortDate, formatThaiDateTime, THAI_MONTHS, THAI_SHORT_MONTHS, getLocalTodayIso } from '../utils/thaiDate';
 import { isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
-import { buildDailyCensusLineMessage } from '../utils/lineReport';
-import { exportElementAsJpeg, captureElementAsJpegDataUrl } from '../utils/exportImage';
+import { buildDailyCensusLineMessage, getMissingInTimeClinicsForDate } from '../utils/lineReport';
+import { downloadJpegDataUrl } from '../utils/exportImage';
+import { renderDailyCensusReportJpegDataUrl } from '../utils/censusJpegGenerator';
+import { exportEyeOutTimeReportLineJpeg } from '../utils/lineJpegExports';
 import {
   EyeNaMappingMode,
   isOutTimeShift,
@@ -411,13 +413,61 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     window.print();
   };
 
-  // Export Report as .JPEG image
+  // Export Report as .JPEG image (LINE-optimized layout)
   const handleExportJpeg = async () => {
-    if (!reportSheetRef.current) return;
     setIsExportingJpeg(true);
     try {
+      if (document.fonts && document.fonts.ready) {
+        await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 300))]);
+      }
+      const q = censusQuery.trim();
+      const filteredPremiumWorkloads = premiumGroups
+        .filter((grp) => {
+          if (!q) return true;
+          const ql = q.toLowerCase();
+          return (
+            PREMIUM_CLINIC_GROUP.toLowerCase().includes(ql) ||
+            (grp.reporter || '').toLowerCase().includes(ql) ||
+            (grp.note || '').toLowerCase().includes(ql) ||
+            grp.subRows.some(
+              (s) =>
+                (s.clinic || '').toLowerCase().includes(ql) ||
+                (s.reporter || '').toLowerCase().includes(ql) ||
+                (s.note || '').toLowerCase().includes(ql)
+            )
+          );
+        })
+        .flatMap((grp) => [...grp.poolRows, ...grp.subRows]);
+
+      const exportWorkloads = [...displayedRegularWorkloads, ...filteredPremiumWorkloads];
+      const includeMissingBanner =
+        !q && (shiftFilter === 'ALL' || normalizeWorkloadShiftStr(shiftFilter) === 'ในเวลา 08:00-16:00');
+      const missingInfo = includeMissingBanner
+        ? getMissingInTimeClinicsForDate({
+            workloads,
+            date,
+            inTimeClinics: settings?.inTimeClinics,
+            premiumSubClinics,
+          })
+        : null;
+
+      const { dataUrl } = renderDailyCensusReportJpegDataUrl({
+        workloads: exportWorkloads,
+        date,
+        shiftFilter,
+        premiumSubClinics,
+        preserveOrder: true,
+        ...(q ? { filterNote: `ตัวกรองค้นหา: "${q}"` } : {}),
+        ...(missingInfo && missingInfo.missingClinics.length > 0
+          ? {
+              missingInTimeClinics: missingInfo.missingClinics,
+              reportedInTimeCount: missingInfo.reportedClinics.length,
+              expectedInTimeCount: missingInfo.expectedClinics.length,
+            }
+          : {}),
+      });
       const shiftSlug = shiftFilter === 'ALL' ? 'ทุกกะ' : shiftFilter.replace(/[^\wก-ฮะ-์]+/g, '_');
-      await exportElementAsJpeg(reportSheetRef.current, `OPD_Census_${date}_${shiftSlug}.jpeg`);
+      downloadJpegDataUrl(dataUrl, `OPD_Census_${date}_${shiftSlug}.jpeg`);
     } catch (err) {
       console.error('Export JPEG error:', err);
     } finally {
@@ -578,9 +628,34 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     try {
       const wantImage = lineSendFormat !== 'TEXT_ONLY';
       let imageDataUrl: string | undefined;
-      if (wantImage && reportSheetRef.current) {
+      if (wantImage) {
         try {
-          imageDataUrl = await captureElementAsJpegDataUrl(reportSheetRef.current);
+          if (document.fonts && document.fonts.ready) {
+            await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 300))]);
+          }
+          const includeMissingBanner =
+            shiftFilter === 'ALL' || normalizeWorkloadShiftStr(shiftFilter) === 'ในเวลา 08:00-16:00';
+          const missingInfo = includeMissingBanner
+            ? getMissingInTimeClinicsForDate({
+                workloads,
+                date,
+                inTimeClinics: settings?.inTimeClinics,
+                premiumSubClinics,
+              })
+            : null;
+          imageDataUrl = renderDailyCensusReportJpegDataUrl({
+            workloads: filteredWorkloads,
+            date,
+            shiftFilter,
+            premiumSubClinics,
+            ...(missingInfo && missingInfo.missingClinics.length > 0
+              ? {
+                  missingInTimeClinics: missingInfo.missingClinics,
+                  reportedInTimeCount: missingInfo.reportedClinics.length,
+                  expectedInTimeCount: missingInfo.expectedClinics.length,
+                }
+              : {}),
+          }).dataUrl;
         } catch {
           imageDataUrl = undefined;
         }
@@ -599,13 +674,52 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
   };
 
   const handleExportEyeJpeg = async () => {
-    if (!eyeReportRef.current) return;
     setIsExportingEyeJpeg(true);
     try {
-      await exportElementAsJpeg(
-        eyeReportRef.current,
-        `OPD_Eye_OutTime_${ophthalmologyOutTimeData.targetMonthIso || date}.jpeg`
-      );
+      const { monthRows, monthSummary, showExtraNaColumn, thaiMonthTitle, targetMonthIso, targetDateNorm } =
+        ophthalmologyOutTimeData;
+      const shiftDesc =
+        eyeMonthShiftScope === 'SELECTED_SHIFT' && shiftFilter !== 'ALL'
+          ? shiftFilter
+          : 'รวมทุกกะนอกเวลาราชการ (16:00-20:00 และวันหยุด 08:00-12:00)';
+      await exportEyeOutTimeReportLineJpeg({
+        filename: `OPD_Eye_OutTime_${targetMonthIso || date}.jpeg`,
+        title: 'ยอดผู้รับบริการนอกเวลา OPD จักษุวิทยา',
+        subtitle: `ประจำเดือน ${thaiMonthTitle} • ${shiftDesc}`,
+        showExtraNaColumn,
+        includeProductivityCol: false,
+        rows: monthRows.map((r) => ({
+          dayAbbrev: r.dayAbbrev,
+          shortDate: r.shortDate,
+          timeIn: r.timeIn,
+          timeOut: r.timeOut,
+          actualPatients: r.actualPatients,
+          nurseCount: r.nurseCount,
+          pnCount: r.pnCount,
+          techCount: r.techCount,
+          naCountedAsTech: r.naCountedAsTech,
+          extraNaCount: r.extraNaCount,
+          swCount: r.swCount,
+          totalExpense: r.totalExpense,
+          targetPatients: r.targetPatients,
+          diffPatients: r.diffPatients,
+          isOffDuty: r.isOffDuty,
+          noteText: r.noteText,
+          isSelectedDay: r.isoDate === targetDateNorm,
+        })),
+        summary: {
+          actualPatients: monthSummary.actualPatients,
+          nurseCount: monthSummary.nurseCount,
+          pnCount: monthSummary.pnCount,
+          techCount: monthSummary.techCount,
+          extraNaCount: monthSummary.extraNaCount,
+          swCount: monthSummary.swCount,
+          totalExpense: monthSummary.totalExpense,
+          targetPatients: monthSummary.targetPatients,
+          diffPatients: monthSummary.diffPatients,
+          costPerPatient: monthSummary.costPerPatient,
+        },
+      });
     } catch (err) {
       console.error('Export Eye JPEG error:', err);
     } finally {

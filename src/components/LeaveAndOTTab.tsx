@@ -95,7 +95,10 @@ import {
   getHolidaysForYear,
 } from '../utils/thaiHolidays';
 import { numberToThaiBahtText } from '../utils/thaiBahtText';
-import { exportElementAsJpeg } from '../utils/exportImage';
+import {
+  exportLeaveReportLineJpeg,
+  exportOtPaymentReportLineJpeg,
+} from '../utils/lineJpegExports';
 import { ThaiDateInput } from './ThaiDateInput';
 
 const THAI_CALENDAR_WEEKDAYS = ['อา.', 'จ.', 'อ.', 'พ.', 'พฤ.', 'ศ.', 'ส.'];
@@ -1551,13 +1554,28 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   };
 
   const handleExportLeaveJpeg = async () => {
-    if (!leaveReportRef.current || isExportingLeaveJpeg) return;
+    if (isExportingLeaveJpeg) return;
     setIsExportingLeaveJpeg(true);
     try {
-      await exportElementAsJpeg(
-        leaveReportRef.current,
-        `รายงานสรุปวันลา_หน่วยการพยาบาลผู้ป่วยนอก_ปีงบ_${selectedFiscalYear}.jpeg`
-      );
+      await exportLeaveReportLineJpeg({
+        filename: `รายงานสรุปวันลา_หน่วยการพยาบาลผู้ป่วยนอก_ปีงบ_${selectedFiscalYear}.jpeg`,
+        periodLabel: leaveReportPeriodLabel,
+        clinicFilterLabel: clinicFilter !== 'ALL' ? clinicFilter : undefined,
+        columns: leaveReportColumns.allCols,
+        rows: leaveReportData.rows.map((r) => ({
+          firstName: r.firstName,
+          lastName: r.lastName,
+          positionLabel: formatPositionLabel(r.position),
+          clinic: r.clinic,
+          daysByType: r.daysByType,
+          totalLeaveDays: r.totalLeaveDays,
+          details: r.details,
+        })),
+        totalsByType: leaveReportData.totalsByType,
+        grandTotalDays: leaveReportData.grandTotalDays,
+      });
+    } catch (err) {
+      console.error('Export Leave JPEG error:', err);
     } finally {
       setIsExportingLeaveJpeg(false);
     }
@@ -1909,14 +1927,42 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   };
 
   const handleExportOtPayJpeg = async () => {
-    if (!otPaymentReportRef.current || isExportingOtPayJpeg) return;
+    if (isExportingOtPayJpeg) return;
     setIsExportingOtPayJpeg(true);
     try {
       const monthName = THAI_MONTHS[otPayMonth - 1] || String(otPayMonth);
-      await exportElementAsJpeg(
-        otPaymentReportRef.current,
-        `หลักฐานจ่ายค่าตอบแทนOT_${otPayClinic === 'ALL' ? 'ทุกห้องตรวจ' : otPayClinic}_${monthName}_${otPayYearBE}.jpeg`
-      );
+      await exportOtPaymentReportLineJpeg({
+        filename: `หลักฐานจ่ายค่าตอบแทนOT_${otPayClinic === 'ALL' ? 'ทุกห้องตรวจ' : otPayClinic}_${monthName}_${otPayYearBE}.jpeg`,
+        costCenter: resolvedOtPayCostCenter,
+        clinicTitleText: formatOtOfficialClinicName(otPayClinic),
+        monthName,
+        yearBE: otPayYearBE,
+        dayColumns: otPaymentReportData.dayColumns.map((d) => ({
+          dayNum: d.dayNum,
+          isShaded: d.isShaded,
+        })),
+        rows: otPaymentReportData.rows.map((r) => ({
+          employeeCode: r.employeeCode,
+          staffName: r.staffName,
+          positionLabel: r.positionLabel,
+          dayHours: r.dayHours,
+          hourlyRate: r.hourlyRate,
+          totalHours: r.totalHours,
+          grossAmount: r.grossAmount,
+          taxAmount: r.taxAmount,
+          netAmount: r.netAmount,
+        })),
+        grandTotalHours: otPaymentReportData.grandTotalHours,
+        grandTotalGross: otPaymentReportData.grandTotalGross,
+        grandTotalTax: otPaymentReportData.grandTotalTax,
+        grandTotalNet: otPaymentReportData.grandTotalNet,
+        bahtText: otPaymentReportData.bahtText,
+        controllerName: resolvedOtPayControllerName,
+        formatHourNum: formatOtHourNum,
+        formatMoney: formatOtMoney,
+      });
+    } catch (err) {
+      console.error('Export OT Pay JPEG error:', err);
     } finally {
       setIsExportingOtPayJpeg(false);
     }

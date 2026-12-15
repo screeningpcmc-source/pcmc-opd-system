@@ -28,6 +28,10 @@ export interface RenderCensusJpegOptions {
   missingInTimeClinics?: string[];
   reportedInTimeCount?: number;
   expectedInTimeCount?: number;
+  /** Optional override when exporting filtered/sorted rows directly from Menu 3 */
+  preserveOrder?: boolean;
+  /** Optional subtitle notice (e.g. search filter active in Menu 3) */
+  filterNote?: string;
 }
 
 interface TableRowVisual {
@@ -50,15 +54,69 @@ interface TableRowVisual {
   kind: 'normal' | 'referralHeader' | 'referralSub' | 'premiumHeader' | 'premiumSub' | 'offDuty';
 }
 
-function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
-  const s = (text || '').trim();
-  if (!s) return '';
-  if (ctx.measureText(s).width <= maxWidth) return s;
-  let cut = s;
-  while (cut.length > 1 && ctx.measureText(`${cut}...`).width > maxWidth) {
-    cut = cut.slice(0, -1);
+const FONT_FAMILY = '"Sarabun", "Prompt", "Noto Sans Thai", "Tahoma", sans-serif';
+
+function wrapTextLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines = 6
+): string[] {
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim();
+  if (!raw) return [];
+
+  const paragraphs = raw.split('\n');
+  const lines: string[] = [];
+
+  for (const para of paragraphs) {
+    const trimmedPara = para.trim();
+    if (!trimmedPara) continue;
+    const words = trimmedPara.split(/\s+/);
+    let current = '';
+
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (ctx.measureText(candidate).width <= maxWidth) {
+        current = candidate;
+        continue;
+      }
+
+      if (current) {
+        lines.push(current);
+        current = '';
+        if (lines.length >= maxLines) break;
+      }
+
+      if (ctx.measureText(word).width <= maxWidth) {
+        current = word;
+      } else {
+        // Long Thai segment without spaces: wrap character by character cleanly
+        let chunk = '';
+        for (const ch of Array.from(word)) {
+          const nextChunk = chunk + ch;
+          if (chunk && ctx.measureText(nextChunk).width > maxWidth) {
+            lines.push(chunk);
+            chunk = ch;
+            if (lines.length >= maxLines) break;
+          } else {
+            chunk = nextChunk;
+          }
+        }
+        current = chunk;
+      }
+      if (lines.length >= maxLines) break;
+    }
+
+    if (current && lines.length < maxLines) {
+      lines.push(current);
+    }
+    if (lines.length >= maxLines) break;
   }
-  return `${cut}...`;
+
+  if (lines.length > maxLines) {
+    return lines.slice(0, maxLines);
+  }
+  return lines;
 }
 
 function buildVisualRows(options: RenderCensusJpegOptions): {
@@ -132,7 +190,7 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     const offDuty = isOffDutyWorkload(w);
     const offStaff = getWorkloadOffDutyStaff(w);
     const offNote = offDuty
-      ? `Off เวร${getWorkloadOffDutyReason(w) ? `: ${getWorkloadOffDutyReason(w)}` : ''}`
+      ? `Off เวร${getWorkloadOffDutyReason(w) ? `: ${getWorkloadOffDutyReason(w)}` : ''}${w.note ? ` • ${w.note}` : ''}`
       : offStaff.length > 0
       ? `Off รายวัน: ${formatOffDutyStaffSummaryText(offStaff)}${w.note ? ` | ${w.note}` : ''}`
       : w.note || '-';
@@ -151,7 +209,13 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     rows.push({
       noText: String(idxCounter),
       clinicText: w.clinic,
-      badgeText: isRef ? `รวม ${effTotal} รายการ` : offDuty ? 'Off เวร' : undefined,
+      badgeText: isRef
+        ? `รวม ${REFERRAL_ITEM_DEFINITIONS.length} รายการ`
+        : offDuty
+        ? 'Off เวร'
+        : offStaff.length > 0
+        ? `Off รายวัน ${offStaff.length} คน`
+        : undefined,
       shiftText: w.shift,
       totalPt: effTotal.toLocaleString(),
       adultPt: (w.adultPt || 0).toLocaleString(),
@@ -164,7 +228,7 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
       clerk: String(w.clerk || 0),
       sw: String(w.serviceWorker || 0),
       reporter: w.reporter || '-',
-      note: isRef ? 'รายละเอียดตามรายการย่อย' : offNote,
+      note: isRef ? (w.note || 'รายละเอียดตามรายการย่อย') : offNote,
       kind: isRef ? 'referralHeader' : offDuty ? 'offDuty' : 'normal',
     });
 
@@ -200,6 +264,11 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
   Array.from(groupMap.values()).forEach((grp) => {
     idxCounter += 1;
     const staffSrc = grp.poolRows.length > 0 ? grp.poolRows : grp.subRows;
+    const isGroupOffDuty =
+      grp.subRows.length === 0 && grp.poolRows.length > 0 && grp.poolRows.every(isOffDutyWorkload);
+    const groupOffReason = grp.poolRows.map(getWorkloadOffDutyReason).filter(Boolean).join(', ');
+    const groupOffStaff = grp.poolRows.flatMap(getWorkloadOffDutyStaff);
+
     const sortedSubs = [...grp.subRows].sort((a, b) => {
       const ra = subOrder.has(a.clinic) ? subOrder.get(a.clinic)! : 999;
       const rb = subOrder.has(b.clinic) ? subOrder.get(b.clinic)! : 999;
@@ -221,6 +290,12 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     const sw = staffSrc.reduce((s, r) => s + (r.serviceWorker || 0), 0);
     const reporters = Array.from(new Set([...grp.poolRows, ...grp.subRows].map((r) => r.reporter).filter(Boolean)));
     const notes = Array.from(new Set(grp.poolRows.map((r) => r.note).filter(Boolean)));
+    const rawPoolNote = notes.join(' | ');
+    const grpNote = isGroupOffDuty
+      ? `Off เวร${groupOffReason ? `: ${groupOffReason}` : ''}${rawPoolNote ? ` • ${rawPoolNote}` : ''}`
+      : groupOffStaff.length > 0
+      ? `Off รายวัน: ${formatOffDutyStaffSummaryText(groupOffStaff)}${rawPoolNote ? ` | ${rawPoolNote}` : ''}`
+      : rawPoolNote || 'กำลังคนรวมทั้งคลินิก';
 
     totPt += totalPt;
     totAdult += adultPt;
@@ -236,7 +311,7 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     rows.push({
       noText: String(idxCounter),
       clinicText: PREMIUM_CLINIC_GROUP,
-      badgeText: `รวม ${sortedSubs.length} แผนก`,
+      badgeText: isGroupOffDuty ? 'Off เวร' : `รวม ${sortedSubs.length} แผนก`,
       shiftText: grp.shift,
       totalPt: totalPt.toLocaleString(),
       adultPt: adultPt.toLocaleString(),
@@ -249,8 +324,8 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
       clerk: String(clerk),
       sw: String(sw),
       reporter: reporters.join(', ') || '-',
-      note: notes.join(' | ') || '-',
-      kind: 'premiumHeader',
+      note: grpNote,
+      kind: isGroupOffDuty ? 'offDuty' : 'premiumHeader',
     });
 
     sortedSubs.forEach((sub) => {
@@ -293,9 +368,29 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
   };
 }
 
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number
+) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + radius, y);
+  ctx.arcTo(x + w, y, x + w, y + h, radius);
+  ctx.arcTo(x + w, y + h, x, y + h, radius);
+  ctx.arcTo(x, y + h, x, y, radius);
+  ctx.arcTo(x, y, x + w, y, radius);
+  ctx.closePath();
+}
+
 /**
- * Renders the Daily OPD Census Report (matching Image 4 layout) onto an offscreen Canvas
- * and returns both dataUrl (data:image/jpeg;base64,...) and raw base64 payload.
+ * Renders the Daily OPD Census Report optimized specifically for LINE mobile chat readability:
+ * - Compact 1080px logical width (rendered at 2x Retina sharpness) so text appears ~2.2x larger on phones
+ * - Multi-line text wrapping without truncating clinic names, reporters, or notes
+ * - Top 4 KPI summary cards for instant glance inside LINE chat
  */
 export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOptions): {
   dataUrl: string;
@@ -306,173 +401,318 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
   const thaiDate = formatThaiFullDate(options.date);
   const printedAt = formatThaiDateTime(new Date().toISOString());
 
+  // 1080px logical width -> crisp, high font-to-width ratio on LINE mobile screens
+  const width = 1080;
+  const padX = 22;
+  const tableWidth = width - padX * 2; // 1036px
+
+  // 13 Smart Columns (sum = 1036px): combines กะเวลา beneath ห้องตรวจ and ผู้รายงาน + หมายเหตุ stacked cleanly
+  const cols = [
+    { labelTop: 'ที่', labelBot: '', w: 38, align: 'center' as const },
+    { labelTop: 'ห้องตรวจ / แผนก', labelBot: '(กะเวลา)', w: 254, align: 'left' as const },
+    { labelTop: 'ผู้ป่วย', labelBot: 'รวม', w: 66, align: 'right' as const },
+    { labelTop: 'ผู้ใหญ่', labelBot: '', w: 58, align: 'right' as const },
+    { labelTop: 'เด็ก', labelBot: '', w: 50, align: 'right' as const },
+    { labelTop: 'Admit', labelBot: '', w: 58, align: 'right' as const },
+    { labelTop: 'HN', labelBot: '', w: 44, align: 'center' as const },
+    { labelTop: 'RN', labelBot: '', w: 46, align: 'center' as const },
+    { labelTop: 'PN', labelBot: '', w: 46, align: 'center' as const },
+    { labelTop: 'NA', labelBot: '', w: 46, align: 'center' as const },
+    { labelTop: 'จนท.', labelBot: 'ทั่วไป', w: 52, align: 'center' as const },
+    { labelTop: 'พนง.', labelBot: 'บริการ', w: 52, align: 'center' as const },
+    { labelTop: 'ผู้รายงาน /', labelBot: 'หมายเหตุ', w: 226, align: 'left' as const },
+  ];
+
+  // Measurement pass using temporary 2d context
+  const measureCanvas = document.createElement('canvas');
+  const mctx = measureCanvas.getContext('2d')!;
+
+  const fontClinic = `bold 17.5px ${FONT_FAMILY}`;
+  const fontClinicSub = `bold 15.5px ${FONT_FAMILY}`;
+  const fontMeta = `14px ${FONT_FAMILY}`;
+  const fontMetaBold = `bold 14.5px ${FONT_FAMILY}`;
+  const fontNum = `17px ${FONT_FAMILY}`;
+  const fontNumBold = `bold 18px ${FONT_FAMILY}`;
+  const fontTotalNum = `bold 19px ${FONT_FAMILY}`;
+  const fontReporter = `bold 15px ${FONT_FAMILY}`;
+  const fontNote = `14.5px ${FONT_FAMILY}`;
+
+  interface MeasuredRow {
+    row: TableRowVisual;
+    clinicLines: string[];
+    shiftLine: string;
+    reporterLines: string[];
+    noteLines: string[];
+    rowH: number;
+  }
+
+  const measuredRows: MeasuredRow[] = rows.map((row) => {
+    const isSub = row.kind === 'referralSub' || row.kind === 'premiumSub';
+    const clinicTitle = row.badgeText ? `${row.clinicText} [${row.badgeText}]` : row.clinicText;
+    mctx.font = isSub ? fontClinicSub : fontClinic;
+    const clinicLines = wrapTextLines(mctx, clinicTitle, cols[1].w - 16, 3);
+    const shiftLine = isSub ? '' : row.shiftText;
+
+    mctx.font = fontReporter;
+    const reporterLines = wrapTextLines(mctx, row.reporter, cols[12].w - 16, 2);
+
+    mctx.font = fontNote;
+    const noteText = row.note && row.note !== '-' ? row.note : '';
+    const noteLines = noteText ? wrapTextLines(mctx, noteText, cols[12].w - 16, 3) : [];
+
+    const leftContentH =
+      clinicLines.length * 22 + (shiftLine ? 19 : 0) + 14;
+    const rightContentH =
+      reporterLines.length * 20 + (noteLines.length > 0 ? noteLines.length * 19 + 3 : 0) + 14;
+    const minH = isSub ? 42 : 52;
+    const rowH = Math.max(minH, leftContentH, rightContentH);
+
+    return { row, clinicLines, shiftLine, reporterLines, noteLines, rowH };
+  });
+
   const missingList = Array.isArray(options.missingInTimeClinics)
     ? options.missingInTimeClinics.map((c) => String(c || '').trim()).filter(Boolean)
     : [];
-  const missingJoinedLines: string[] = [];
-  if (missingList.length > 0) {
-    const items = missingList.map((c, idx) => `${idx + 1}. ${c}`);
-    let curLine = '';
-    items.forEach((it) => {
-      const candidate = curLine ? `${curLine}   •   ${it}` : it;
-      if (candidate.length > 135 && curLine) {
-        missingJoinedLines.push(curLine);
-        curLine = it;
-      } else {
-        curLine = candidate;
-      }
-    });
-    if (curLine) missingJoinedLines.push(curLine);
-  }
+  mctx.font = `16px ${FONT_FAMILY}`;
+  const missingTextAll = missingList.map((c, idx) => `${idx + 1}. ${c}`).join('   •   ');
+  const missingJoinedLines = missingList.length > 0
+    ? wrapTextLines(mctx, missingTextAll, tableWidth - 32, 12)
+    : [];
   const missingBannerH =
-    missingJoinedLines.length > 0 ? 34 + missingJoinedLines.length * 20 + 14 : 0;
+    missingJoinedLines.length > 0 ? 44 + missingJoinedLines.length * 24 + 16 : 0;
 
-  const width = 1600;
-  const padX = 28;
-  const tableWidth = width - padX * 2; // 1544
-  const headerH = 112;
-  const colHeaderH = 44;
-  const rowH = 34;
-  const totalH = 40;
-  const footerH = 100;
-  const bodyRowsCount = Math.max(1, rows.length);
-  const height = headerH + colHeaderH + bodyRowsCount * rowH + totalH + missingBannerH + footerH + 24;
+  const headerH = options.filterNote ? 132 : 114;
+  const kpiStripH = 98;
+  const colHeaderH = 56;
+  const bodyTotalH =
+    measuredRows.length === 0
+      ? 64
+      : measuredRows.reduce((sum, mr) => sum + mr.rowH, 0);
+  const totalH = 56;
+  const footerH = 104;
+  const logicalHeight =
+    headerH + kpiStripH + colHeaderH + bodyTotalH + totalH + missingBannerH + footerH + 20;
+
+  // Use 2x pixel density for razor-sharp LINE mobile viewing, capped safely below browser canvas limit
+  const dpr = logicalHeight * 2 <= 14000 ? 2 : 1.5;
 
   const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(logicalHeight * dpr);
   const ctx = canvas.getContext('2d')!;
+  ctx.scale(dpr, dpr);
 
-  // White background
+  // Solid crisp white background
   ctx.fillStyle = '#ffffff';
-  ctx.fillRect(0, 0, width, height);
+  ctx.fillRect(0, 0, width, logicalHeight);
 
-  const fontRegular = '14px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
-  const fontBold = 'bold 14px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
-  const fontSmall = '12px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
-  const fontSmallItalic = 'italic 12px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
-
-  // Hospital Title Header
+  // 1. Hospital Title Header
   ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
   ctx.fillStyle = '#0f172a';
-  ctx.font = 'bold 23px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
+  ctx.font = `bold 23px ${FONT_FAMILY}`;
   ctx.fillText(
     'โรงพยาบาลศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน มหาวิทยาลัยศรีนครินทรวิโรฒ',
     width / 2,
-    40
+    30
   );
-  ctx.font = 'bold 17px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
-  ctx.fillStyle = '#1e293b';
-  ctx.fillText('รายงานสถิติผู้ป่วยนอกและอัตรากำลังประจำวัน (Daily OPD Census Report)', width / 2, 68);
-  ctx.font = '14px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
+
+  ctx.fillStyle = '#1e3a8a';
+  ctx.font = `bold 20px ${FONT_FAMILY}`;
+  ctx.fillText('รายงานสถิติผู้ป่วยนอกและอัตรากำลังประจำวัน (Daily OPD Census Report)', width / 2, 60);
+
   ctx.fillStyle = '#334155';
+  ctx.font = `600 16.5px ${FONT_FAMILY}`;
   ctx.fillText(
-    `วันที่: ${thaiDate}   •   กะเวลา: ${shiftLabel}   •   ส่งรายงานเมื่อ: ${printedAt}`,
+    `วันที่: ${thaiDate}   •   กะเวลา: ${shiftLabel}   •   ส่งเมื่อ: ${printedAt}`,
     width / 2,
-    94
+    88
   );
 
-  // Header divider
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(padX, headerH - 6);
-  ctx.lineTo(width - padX, headerH - 6);
-  ctx.stroke();
+  if (options.filterNote) {
+    ctx.fillStyle = '#0369a1';
+    ctx.font = `600 14.5px ${FONT_FAMILY}`;
+    ctx.fillText(options.filterNote, width / 2, 112);
+  }
 
-  // Column widths (sum = 1544)
-  const cols = [
-    { label: 'ที่', w: 42, align: 'center' as const },
-    { label: 'ห้องตรวจ / แผนก', w: 268, align: 'left' as const },
-    { label: 'กะเวลา', w: 160, align: 'left' as const },
-    { label: 'ผู้ป่วยรวม', w: 72, align: 'right' as const },
-    { label: 'ผู้ใหญ่', w: 62, align: 'right' as const },
-    { label: 'เด็ก', w: 56, align: 'right' as const },
-    { label: 'Admit', w: 58, align: 'right' as const },
-    { label: 'HN', w: 48, align: 'right' as const },
-    { label: 'RN', w: 52, align: 'right' as const },
-    { label: 'PN', w: 52, align: 'right' as const },
-    { label: 'NA', w: 52, align: 'right' as const },
-    { label: 'ผู้ปฏิบัติงานทั่วไป', w: 108, align: 'right' as const },
-    { label: 'พนักงานบริการ', w: 94, align: 'right' as const },
-    { label: 'ผู้บันทึกรายงาน', w: 170, align: 'left' as const },
-    { label: 'หมายเหตุ', w: 250, align: 'left' as const },
+  // 2. Top 4 LINE Quick-Glance KPI Cards
+  const kpiTop = headerH - 4;
+  const cardGap = 12;
+  const cardW = (tableWidth - cardGap * 3) / 4;
+  const cardH = 84;
+  const nursingSum = totals.rn + totals.pn + totals.na;
+  const admitRate = totals.totalPt > 0 ? ((totals.admit / totals.totalPt) * 100).toFixed(2) : '0.00';
+
+  const kpiCards = [
+    {
+      label: 'ผู้ป่วยนอกรวม',
+      value: `${totals.totalPt.toLocaleString()} คน`,
+      sub: `ผู้ใหญ่ ${totals.adultPt.toLocaleString()} • เด็ก ${totals.childPt.toLocaleString()}`,
+      bg: '#eff6ff',
+      border: '#93c5fd',
+      labelColor: '#1d4ed8',
+      valueColor: '#1e3a8a',
+    },
+    {
+      label: 'ยอดรับไว้รักษา (Admit)',
+      value: `${totals.admit.toLocaleString()} เตียง`,
+      sub: `Admit Rate ${admitRate}%`,
+      bg: '#fef2f2',
+      border: '#fca5a5',
+      labelColor: '#b91c1c',
+      valueColor: '#991b1b',
+    },
+    {
+      label: 'กำลังคนพยาบาล',
+      value: `${nursingSum.toFixed(1)} แรง`,
+      sub: `RN ${totals.rn.toFixed(1)} • PN ${totals.pn.toFixed(1)} • NA ${totals.na.toFixed(1)}`,
+      bg: '#ecfdf5',
+      border: '#6ee7b7',
+      labelColor: '#047857',
+      valueColor: '#064e3b',
+    },
+    {
+      label: 'คลินิกที่รายงานผล',
+      value: `${totals.clinicCount} คลินิก`,
+      sub: `จนท.ทั่วไป ${totals.clerk.toFixed(1)} • บริการ ${totals.sw.toFixed(1)}`,
+      bg: '#f5f3ff',
+      border: '#c4b5fd',
+      labelColor: '#6d28d9',
+      valueColor: '#4c1d95',
+    },
   ];
 
-  // Table header row
-  let curY = headerH + 2;
-  ctx.fillStyle = '#f1f5f9';
+  kpiCards.forEach((card, idx) => {
+    const cx = padX + idx * (cardW + cardGap);
+    ctx.fillStyle = card.bg;
+    drawRoundedRect(ctx, cx, kpiTop, cardW, cardH, 10);
+    ctx.fill();
+    ctx.strokeStyle = card.border;
+    ctx.lineWidth = 1.5;
+    drawRoundedRect(ctx, cx, kpiTop, cardW, cardH, 10);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = card.labelColor;
+    ctx.font = `bold 14.5px ${FONT_FAMILY}`;
+    ctx.fillText(card.label, cx + 14, kpiTop + 20);
+
+    ctx.fillStyle = card.valueColor;
+    ctx.font = `bold 24px ${FONT_FAMILY}`;
+    ctx.fillText(card.value, cx + 14, kpiTop + 47);
+
+    ctx.fillStyle = '#334155';
+    ctx.font = `600 13.5px ${FONT_FAMILY}`;
+    ctx.fillText(card.sub, cx + 14, kpiTop + 70);
+  });
+
+  // 3. Table Header
+  let curY = kpiTop + cardH + 14;
+  ctx.fillStyle = '#e2e8f0';
   ctx.fillRect(padX, curY, tableWidth, colHeaderH);
-  ctx.strokeStyle = '#94a3b8';
-  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1.4;
   ctx.strokeRect(padX, curY, tableWidth, colHeaderH);
 
+  // Subtle colored column header highlights
+  const colStartX = (idx: number) => padX + cols.slice(0, idx).reduce((s, c) => s + c.w, 0);
+  ctx.fillStyle = '#dbeafe';
+  ctx.fillRect(colStartX(2) + 1, curY + 1, cols[2].w - 1, colHeaderH - 2);
+  ctx.fillStyle = '#fee2e2';
+  ctx.fillRect(colStartX(5) + 1, curY + 1, cols[5].w - 1, colHeaderH - 2);
+  ctx.fillStyle = '#e0f2fe';
+  ctx.fillRect(colStartX(7) + 1, curY + 1, cols[7].w - 1, colHeaderH - 2);
+  ctx.fillStyle = '#dcfce7';
+  ctx.fillRect(colStartX(8) + 1, curY + 1, cols[8].w + cols[9].w - 1, colHeaderH - 2);
+
   let curX = padX;
-  ctx.fillStyle = '#1e293b';
-  ctx.font = 'bold 13px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
   cols.forEach((col, i) => {
     if (i > 0) {
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.moveTo(curX, curY);
       ctx.lineTo(curX, curY + colHeaderH);
       ctx.stroke();
     }
+
+    ctx.fillStyle = i === 2 ? '#1e3a8a' : i === 5 ? '#991b1b' : i === 7 ? '#1d4ed8' : '#0f172a';
+    ctx.font = `bold 15px ${FONT_FAMILY}`;
     ctx.textBaseline = 'middle';
-    if (col.align === 'center') {
-      ctx.textAlign = 'center';
-      ctx.fillText(col.label, curX + col.w / 2, curY + colHeaderH / 2);
-    } else if (col.align === 'right') {
-      ctx.textAlign = 'right';
-      ctx.fillText(col.label, curX + col.w - 8, curY + colHeaderH / 2);
+
+    const drawX =
+      col.align === 'center'
+        ? curX + col.w / 2
+        : col.align === 'right'
+        ? curX + col.w - 8
+        : curX + 10;
+    ctx.textAlign = col.align;
+
+    if (col.labelBot) {
+      ctx.fillText(col.labelTop, drawX, curY + 19);
+      ctx.font = i === 1 ? `600 13.5px ${FONT_FAMILY}` : `bold 14.5px ${FONT_FAMILY}`;
+      ctx.fillText(col.labelBot, drawX, curY + 39);
     } else {
-      ctx.textAlign = 'left';
-      ctx.fillText(col.label, curX + 8, curY + colHeaderH / 2);
+      ctx.fillText(col.labelTop, drawX, curY + colHeaderH / 2);
     }
     curX += col.w;
   });
 
   curY += colHeaderH;
 
-  if (rows.length === 0) {
+  // 4. Table Rows
+  if (measuredRows.length === 0) {
     ctx.fillStyle = '#ffffff';
-    ctx.fillRect(padX, curY, tableWidth, rowH);
-    ctx.strokeStyle = '#cbd5e1';
-    ctx.strokeRect(padX, curY, tableWidth, rowH);
+    ctx.fillRect(padX, curY, tableWidth, 64);
+    ctx.strokeStyle = '#94a3b8';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(padX, curY, tableWidth, 64);
     ctx.fillStyle = '#64748b';
     ctx.textAlign = 'center';
-    ctx.font = fontRegular;
-    ctx.fillText('ยังไม่มีข้อมูลบันทึกภาระงานในวันที่และกะเวลาที่เลือก', width / 2, curY + rowH / 2);
-    curY += rowH;
+    ctx.font = `600 18px ${FONT_FAMILY}`;
+    ctx.fillText('ยังไม่มีข้อมูลบันทึกภาระงานในวันที่และกะเวลาที่เลือก', width / 2, curY + 32);
+    curY += 64;
   } else {
-    rows.forEach((row, rIdx) => {
+    measuredRows.forEach((mr, rIdx) => {
+      const { row, clinicLines, shiftLine, reporterLines, noteLines, rowH } = mr;
       const bg =
         row.kind === 'referralHeader'
           ? '#eff6ff'
           : row.kind === 'referralSub'
           ? '#f8fafc'
           : row.kind === 'premiumHeader'
-          ? '#fffbeb'
+          ? '#fff7ed'
           : row.kind === 'premiumSub'
-          ? '#fffdf5'
+          ? '#fffbf2'
           : row.kind === 'offDuty'
-          ? '#fefce8'
+          ? '#f5f3ff'
           : rIdx % 2 === 1
           ? '#f8fafc'
           : '#ffffff';
 
       ctx.fillStyle = bg;
       ctx.fillRect(padX, curY, tableWidth, rowH);
+
+      // Highlight key numeric cells slightly
+      if (row.kind === 'normal' || row.kind === 'premiumHeader' || row.kind === 'referralHeader') {
+        ctx.fillStyle = 'rgba(219, 234, 254, 0.32)';
+        ctx.fillRect(colStartX(2), curY, cols[2].w, rowH);
+        ctx.fillStyle = 'rgba(254, 226, 226, 0.28)';
+        ctx.fillRect(colStartX(5), curY, cols[5].w, rowH);
+        ctx.fillStyle = 'rgba(219, 234, 254, 0.25)';
+        ctx.fillRect(colStartX(7), curY, cols[7].w, rowH);
+      }
+
       ctx.strokeStyle = '#cbd5e1';
-      ctx.lineWidth = 0.8;
+      ctx.lineWidth = 1;
       ctx.strokeRect(padX, curY, tableWidth, rowH);
 
       const isGroupHeader = row.kind === 'referralHeader' || row.kind === 'premiumHeader';
       const isSub = row.kind === 'referralSub' || row.kind === 'premiumSub';
 
-      const values = [
+      const simpleVals = [
         row.noText,
-        row.badgeText ? `${row.clinicText} [${row.badgeText}]` : row.clinicText,
-        row.shiftText,
+        '', // col 1 custom multiline
         row.totalPt,
         row.adultPt,
         row.childPt,
@@ -483,71 +723,125 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
         row.na,
         row.clerk,
         row.sw,
-        row.reporter,
-        row.note,
+        '', // col 12 custom multiline
       ];
 
       let cx = padX;
       cols.forEach((col, cIdx) => {
-        if (cIdx > 0 && !(isSub && cIdx >= 8 && cIdx <= 12)) {
-          ctx.strokeStyle = '#e2e8f0';
+        if (cIdx > 0 && !(isSub && cIdx >= 7 && cIdx <= 11)) {
+          ctx.strokeStyle = '#cbd5e1';
+          ctx.lineWidth = 0.9;
           ctx.beginPath();
           ctx.moveTo(cx, curY);
           ctx.lineTo(cx, curY + rowH);
           ctx.stroke();
         }
 
-        // Merged pooled staffing text for sub rows across HN..SW columns (indices 7..12)
-        if (isSub && cIdx === 7) {
-          const spanW = cols.slice(7, 13).reduce((s, c) => s + c.w, 0);
-          ctx.fillStyle = '#ea580c';
-          ctx.font = fontSmallItalic;
+        // Merged pooled staffing banner across HN..SW columns (indices 6..11)
+        if (isSub && cIdx === 6) {
+          const spanW = cols.slice(6, 12).reduce((s, c) => s + c.w, 0);
+          ctx.fillStyle = '#c2410c';
+          ctx.font = `italic 600 14.5px ${FONT_FAMILY}`;
           ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
           ctx.fillText('ใช้กำลังคนร่วม (Pooled Staffing)', cx + spanW / 2, curY + rowH / 2);
           cx += col.w;
           return;
         }
-        if (isSub && cIdx > 7 && cIdx <= 12) {
+        if (isSub && cIdx > 6 && cIdx <= 11) {
           cx += col.w;
           return;
         }
 
-        const rawVal = values[cIdx] || '';
-        ctx.font =
-          isGroupHeader || cIdx === 3
-            ? fontBold
-            : isSub && cIdx >= 13
-            ? fontSmall
-            : fontRegular;
-
-        if (cIdx === 3) {
-          ctx.fillStyle = '#1e3a8a';
-        } else if (cIdx === 6 && Number(rawVal.replace(/,/g, '')) > 0) {
-          ctx.fillStyle = '#dc2626';
-          ctx.font = fontBold;
-        } else if (cIdx === 8) {
-          ctx.fillStyle = '#1d4ed8';
-          ctx.font = fontBold;
-        } else if (row.kind === 'offDuty' && cIdx === 1) {
-          ctx.fillStyle = '#92400e';
-          ctx.font = fontBold;
-        } else if (isGroupHeader && cIdx === 1) {
-          ctx.fillStyle = row.kind === 'referralHeader' ? '#1e3a8a' : '#78350f';
-          ctx.font = fontBold;
-        } else {
-          ctx.fillStyle = '#1e293b';
+        // Column 1: Clinic + shift wrapped lines
+        if (cIdx === 1) {
+          const totalBlockH = clinicLines.length * 22 + (shiftLine ? 18 : 0);
+          let lineY = curY + Math.max(8, (rowH - totalBlockH) / 2) + 11;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.font = isSub ? fontClinicSub : fontClinic;
+          ctx.fillStyle =
+            row.kind === 'offDuty'
+              ? '#5b21b6'
+              : row.kind === 'referralHeader'
+              ? '#1e3a8a'
+              : row.kind === 'premiumHeader'
+              ? '#9a3412'
+              : isSub
+              ? '#334155'
+              : '#0f172a';
+          clinicLines.forEach((lineTxt) => {
+            ctx.fillText(lineTxt, cx + 10, lineY);
+            lineY += 22;
+          });
+          if (shiftLine) {
+            ctx.font = fontMeta;
+            ctx.fillStyle = row.kind === 'offDuty' ? '#6d28d9' : '#475569';
+            ctx.fillText(shiftLine, cx + 10, lineY);
+          }
+          cx += col.w;
+          return;
         }
 
-        const clipped = truncateText(ctx, rawVal, col.w - 14);
+        // Column 12: Reporter + Note stacked cleanly
+        if (cIdx === 12) {
+          const totalBlockH =
+            reporterLines.length * 20 + (noteLines.length > 0 ? noteLines.length * 19 + 2 : 0);
+          let lineY = curY + Math.max(8, (rowH - totalBlockH) / 2) + 10;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.font = isSub ? fontNote : fontReporter;
+          ctx.fillStyle = isSub ? '#475569' : '#0f172a';
+          reporterLines.forEach((lineTxt) => {
+            ctx.fillText(lineTxt, cx + 10, lineY);
+            lineY += 20;
+          });
+          if (noteLines.length > 0) {
+            lineY += 2;
+            ctx.font = fontNote;
+            ctx.fillStyle =
+              row.kind === 'offDuty'
+                ? '#5b21b6'
+                : row.kind === 'referralHeader'
+                ? '#1e40af'
+                : '#334155';
+            noteLines.forEach((lineTxt) => {
+              ctx.fillText(lineTxt, cx + 10, lineY);
+              lineY += 19;
+            });
+          }
+          cx += col.w;
+          return;
+        }
+
+        const rawVal = simpleVals[cIdx] || '';
+        ctx.textBaseline = 'middle';
+        if (cIdx === 2) {
+          ctx.fillStyle = '#1e3a8a';
+          ctx.font = fontNumBold;
+        } else if (cIdx === 5 && Number(rawVal.replace(/,/g, '')) > 0) {
+          ctx.fillStyle = '#dc2626';
+          ctx.font = fontNumBold;
+        } else if (cIdx === 7) {
+          ctx.fillStyle = '#1d4ed8';
+          ctx.font = fontNumBold;
+        } else if (cIdx === 0) {
+          ctx.fillStyle = isGroupHeader ? '#0f172a' : '#475569';
+          ctx.font = isGroupHeader ? fontNumBold : fontMetaBold;
+        } else {
+          ctx.fillStyle = isGroupHeader ? '#0f172a' : '#1e293b';
+          ctx.font = isGroupHeader ? fontNumBold : fontNum;
+        }
+
         if (col.align === 'center') {
           ctx.textAlign = 'center';
-          ctx.fillText(clipped, cx + col.w / 2, curY + rowH / 2);
+          ctx.fillText(rawVal, cx + col.w / 2, curY + rowH / 2);
         } else if (col.align === 'right') {
           ctx.textAlign = 'right';
-          ctx.fillText(clipped, cx + col.w - 8, curY + rowH / 2);
+          ctx.fillText(rawVal, cx + col.w - 8, curY + rowH / 2);
         } else {
           ctx.textAlign = 'left';
-          ctx.fillText(clipped, cx + 8, curY + rowH / 2);
+          ctx.fillText(rawVal, cx + 10, curY + rowH / 2);
         }
         cx += col.w;
       });
@@ -556,29 +850,25 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
     });
   }
 
-  // Totals Footer Row
+  // 5. Totals Footer Row
   ctx.fillStyle = '#e2e8f0';
   ctx.fillRect(padX, curY, tableWidth, totalH);
-  ctx.strokeStyle = '#64748b';
-  ctx.lineWidth = 1.2;
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 1.6;
   ctx.strokeRect(padX, curY, tableWidth, totalH);
 
-  // Colored highlights matching Image 4 totals row
-  const colStartX = (idx: number) => padX + cols.slice(0, idx).reduce((s, c) => s + c.w, 0);
   ctx.fillStyle = '#dbeafe';
-  ctx.fillRect(colStartX(3), curY + 1, cols[3].w, totalH - 2);
+  ctx.fillRect(colStartX(2) + 1, curY + 1, cols[2].w - 1, totalH - 2);
   ctx.fillStyle = '#fee2e2';
-  ctx.fillRect(colStartX(6), curY + 1, cols[6].w, totalH - 2);
+  ctx.fillRect(colStartX(5) + 1, curY + 1, cols[5].w - 1, totalH - 2);
   ctx.fillStyle = '#e0f2fe';
-  ctx.fillRect(colStartX(8), curY + 1, cols[8].w, totalH - 2);
+  ctx.fillRect(colStartX(7) + 1, curY + 1, cols[7].w - 1, totalH - 2);
   ctx.fillStyle = '#dcfce7';
-  ctx.fillRect(colStartX(9), curY + 1, cols[9].w + cols[10].w, totalH - 2);
+  ctx.fillRect(colStartX(8) + 1, curY + 1, cols[8].w + cols[9].w - 1, totalH - 2);
 
-  const nursingSum = totals.rn + totals.pn + totals.na;
   const totalValues = [
     '',
     `ยอดรวมทั้งสิ้น (${totals.clinicCount} คลินิก)`,
-    '',
     totals.totalPt.toLocaleString(),
     totals.adultPt.toLocaleString(),
     totals.childPt.toLocaleString(),
@@ -589,46 +879,61 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
     totals.na.toFixed(1),
     totals.clerk.toFixed(1),
     totals.sw.toFixed(1),
-    '',
     `กำลังคนพยาบาลรวม: ${nursingSum.toFixed(1)} แรง`,
   ];
 
   let tx = padX;
   cols.forEach((col, i) => {
+    if (i >= 2) {
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(tx, curY);
+      ctx.lineTo(tx, curY + totalH);
+      ctx.stroke();
+    }
+
+    ctx.textBaseline = 'middle';
     if (i === 1) {
       ctx.textAlign = 'center';
       ctx.fillStyle = '#0f172a';
-      ctx.font = fontBold;
-      ctx.fillText(totalValues[1], tx + (col.w + cols[2].w) / 2, curY + totalH / 2);
-    } else if (i === 2 || i === 13) {
-      // merged
-    } else if (i === 14) {
+      ctx.font = `bold 18px ${FONT_FAMILY}`;
+      ctx.fillText(totalValues[1], padX + (cols[0].w + col.w) / 2, curY + totalH / 2);
+    } else if (i === 12) {
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#0f172a';
-      ctx.font = fontBold;
-      ctx.fillText(totalValues[14], tx - cols[13].w / 2 + (cols[13].w + col.w) / 2, curY + totalH / 2);
-    } else if (i >= 3) {
-      ctx.font = fontBold;
-      ctx.fillStyle = i === 6 ? '#991b1b' : i === 3 ? '#1e3a8a' : '#0f172a';
-      ctx.textAlign = 'right';
-      ctx.fillText(totalValues[i], tx + col.w - 8, curY + totalH / 2);
+      ctx.fillStyle = '#065f46';
+      ctx.font = `bold 16.5px ${FONT_FAMILY}`;
+      ctx.fillText(totalValues[12], tx + col.w / 2, curY + totalH / 2);
+    } else if (i >= 2) {
+      ctx.font = fontTotalNum;
+      ctx.fillStyle = i === 5 ? '#991b1b' : i === 2 ? '#1e3a8a' : i === 7 ? '#1d4ed8' : '#0f172a';
+      if (col.align === 'right') {
+        ctx.textAlign = 'right';
+        ctx.fillText(totalValues[i], tx + col.w - 8, curY + totalH / 2);
+      } else {
+        ctx.textAlign = 'center';
+        ctx.fillText(totalValues[i], tx + col.w / 2, curY + totalH / 2);
+      }
     }
     tx += col.w;
   });
 
+  // 6. Missing Clinics Banner (if any)
   let postTableY = curY + totalH;
   if (missingJoinedLines.length > 0) {
-    const boxTop = postTableY + 10;
-    const boxH = 30 + missingJoinedLines.length * 20;
+    const boxTop = postTableY + 14;
+    const boxH = 40 + missingJoinedLines.length * 24;
     ctx.fillStyle = '#fffbeb';
-    ctx.fillRect(padX, boxTop, tableWidth, boxH);
+    drawRoundedRect(ctx, padX, boxTop, tableWidth, boxH, 8);
+    ctx.fill();
     ctx.strokeStyle = '#f59e0b';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(padX, boxTop, tableWidth, boxH);
+    ctx.lineWidth = 1.5;
+    drawRoundedRect(ctx, padX, boxTop, tableWidth, boxH, 8);
+    ctx.stroke();
 
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.font = fontBold;
+    ctx.font = `bold 17px ${FONT_FAMILY}`;
     ctx.fillStyle = '#92400e';
     const completenessNote =
       typeof options.expectedInTimeCount === 'number' && options.expectedInTimeCount > 0
@@ -636,28 +941,31 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
         : '';
     ctx.fillText(
       `⏳ แจ้งเตือนแผนกในเวลาราชการที่ยังไม่รายงาน (${missingList.length} แผนก)${completenessNote}:`,
-      padX + 12,
-      boxTop + 15
+      padX + 16,
+      boxTop + 20
     );
-    ctx.font = '13px "Sarabun", "Noto Sans Thai", "Tahoma", sans-serif';
+
+    ctx.font = `600 16px ${FONT_FAMILY}`;
     ctx.fillStyle = '#78350f';
     missingJoinedLines.forEach((lineTxt, lIdx) => {
-      ctx.fillText(truncateText(ctx, lineTxt, tableWidth - 24), padX + 12, boxTop + 36 + lIdx * 20);
+      ctx.fillText(lineTxt, padX + 16, boxTop + 46 + lIdx * 24);
     });
     postTableY = boxTop + boxH;
   }
 
-  // Signature lines matching Image 4
-  const sigY = postTableY + 54;
-  ctx.strokeStyle = '#64748b';
-  ctx.lineWidth = 1;
-  ctx.font = fontRegular;
-  ctx.fillStyle = '#334155';
+  // 7. Signature lines
+  const sigY = postTableY + 56;
+  ctx.font = `600 16px ${FONT_FAMILY}`;
+  ctx.fillStyle = '#1e293b';
   ctx.textAlign = 'center';
-  ctx.fillText('ลงชื่อ ............................................................................', width * 0.28, sigY);
-  ctx.fillText('ลงชื่อ ............................................................................', width * 0.72, sigY);
+  ctx.fillText('ลงชื่อ ............................................................................', width * 0.27, sigY);
+  ctx.fillText('ลงชื่อ ............................................................................', width * 0.73, sigY);
+  ctx.font = `14.5px ${FONT_FAMILY}`;
+  ctx.fillStyle = '#475569';
+  ctx.fillText('(ผู้รวบรวมรายงาน / พยาบาลเวรตรวจการ)', width * 0.27, sigY + 24);
+  ctx.fillText('(หัวหน้าหน่วยการพยาบาลผู้ป่วยนอก)', width * 0.73, sigY + 24);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+  const dataUrl = canvas.toDataURL('image/jpeg', 0.91);
   const base64 = dataUrl.replace(/^data:image\/jpeg;base64,/, '');
   return { dataUrl, base64 };
 }
