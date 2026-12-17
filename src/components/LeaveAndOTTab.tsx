@@ -48,6 +48,8 @@ import {
   DEFAULT_PREMIUM_SUB_CLINICS,
   REFERRAL_CLINIC_NAME,
   isExternalOpdOtRecord,
+  ExternalOtStaffPreset,
+  normalizeExternalOtStaffPresets,
 } from '../types';
 import {
   CalendarClock,
@@ -79,6 +81,8 @@ import {
   History,
   List,
   ReceiptText,
+  Bookmark,
+  Check,
 } from 'lucide-react';
 import {
   formatThaiLeaveRange,
@@ -193,6 +197,9 @@ interface LeaveAndOTTabProps {
     clinic: string,
     costCenter: string
   ) => Promise<{ ok: boolean; error?: string }>;
+  onSaveExternalOtPresets?: (
+    presets: ExternalOtStaffPreset[]
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 interface ExternalOtDraft {
@@ -253,6 +260,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   onUpdateOT,
   onDeleteOT,
   onSaveUnitCostCenter,
+  onSaveExternalOtPresets,
 }) => {
   const todayStr = getLocalTodayIso();
   const knownOpdClinicsForOt = useMemo(
@@ -539,6 +547,195 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
   );
   const [extError, setExtError] = useState<string>('');
   const [externalOtStaff, setExternalOtStaff] = useState<ExternalOtDraft[]>([]);
+
+  // Remembered frequent external/guest OT staff (synced across machines via Supabase + Sheets backup + localStorage cache)
+  const [localExternalPresets, setLocalExternalPresets] = useState<ExternalOtStaffPreset[]>(() => {
+    if (Array.isArray(settings?.externalOtStaffPresets)) {
+      return normalizeExternalOtStaffPresets(settings.externalOtStaffPresets);
+    }
+    try {
+      const raw = localStorage.getItem('pcmc_external_ot_presets');
+      return raw ? normalizeExternalOtStaffPresets(JSON.parse(raw)) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [rememberExtOnAdd, setRememberExtOnAdd] = useState<boolean>(true);
+  const [extPresetSearch, setExtPresetSearch] = useState<string>('');
+  const [editingExtPresetId, setEditingExtPresetId] = useState<string | null>(null);
+  const [isSavingExtPresets, setIsSavingExtPresets] = useState<boolean>(false);
+  const [extPresetNotice, setExtPresetNotice] = useState<string>('');
+
+  useEffect(() => {
+    if (settings?.externalOtStaffPresets === undefined) return;
+    const normalized = normalizeExternalOtStaffPresets(settings.externalOtStaffPresets);
+    setLocalExternalPresets(normalized);
+    try {
+      localStorage.setItem('pcmc_external_ot_presets', JSON.stringify(normalized));
+    } catch {
+      // ignore localStorage failure
+    }
+  }, [settings?.externalOtStaffPresets]);
+
+  const savedExternalPresets = useMemo(() => {
+    return [...localExternalPresets].sort((a, b) => {
+      const ta = a.lastUsedAt || '';
+      const tb = b.lastUsedAt || '';
+      if (ta !== tb) return tb.localeCompare(ta);
+      return a.name.localeCompare(b.name, 'th');
+    });
+  }, [localExternalPresets]);
+
+  const historicalExternalCandidates = useMemo(() => {
+    const savedKeys = new Set(
+      savedExternalPresets.map((p) => normalizeStaffNameKey(p.name) || p.name.trim().toLowerCase())
+    );
+    const activeOpdKeys = new Set(
+      staffList
+        .filter((s) => s.status === 'Active')
+        .map((s) => normalizeStaffNameKey(s.name) || s.name.trim().toLowerCase())
+    );
+    const byKey = new Map<
+      string,
+      {
+        key: string;
+        name: string;
+        employeeCode?: string;
+        position: StaffPosition;
+        affiliation: string;
+        defaultHours: number;
+        count: number;
+        latestDate: string;
+      }
+    >();
+    otRecords.forEach((o) => {
+      if (!isExternalOpdOtRecord(o, staffList)) return;
+      const cleanName = (o.staffName || '').replace(/\s+/g, ' ').trim();
+      if (!cleanName) return;
+      const nameKey = normalizeStaffNameKey(cleanName) || cleanName.toLowerCase();
+      if (savedKeys.has(nameKey) || activeOpdKeys.has(nameKey)) return;
+      const aff = (o.affiliation || o.homeClinic || 'หน่วยงานภายนอก').replace(/\s+/g, ' ').trim();
+      const hrs = getEffectiveOtHours(o);
+      const dateStr = o.date || '';
+      const existing = byKey.get(nameKey);
+      if (!existing) {
+        byKey.set(nameKey, {
+          key: nameKey,
+          name: cleanName,
+          ...(o.employeeCode ? { employeeCode: String(o.employeeCode).trim() } : {}),
+          position: normalizeStaffPosition(o.position),
+          affiliation: aff,
+          defaultHours: hrs,
+          count: 1,
+          latestDate: dateStr,
+        });
+      } else {
+        existing.count += 1;
+        if (dateStr >= existing.latestDate) {
+          existing.latestDate = dateStr;
+          existing.name = cleanName;
+          if (o.employeeCode) existing.employeeCode = String(o.employeeCode).trim();
+          existing.position = normalizeStaffPosition(o.position);
+          if (aff) existing.affiliation = aff;
+          if (hrs > 0) existing.defaultHours = hrs;
+        }
+      }
+    });
+    return Array.from(byKey.values()).sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return b.latestDate.localeCompare(a.latestDate);
+    });
+  }, [otRecords, staffList, savedExternalPresets]);
+
+  const filteredSavedExternalPresets = useMemo(() => {
+    const q = extPresetSearch.trim().toLowerCase();
+    if (!q) return savedExternalPresets;
+    return savedExternalPresets.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.employeeCode || '').toLowerCase().includes(q) ||
+        p.affiliation.toLowerCase().includes(q) ||
+        formatPositionLabel(p.position).toLowerCase().includes(q)
+    );
+  }, [savedExternalPresets, extPresetSearch]);
+
+  const filteredHistoricalExternalCandidates = useMemo(() => {
+    const q = extPresetSearch.trim().toLowerCase();
+    if (!q) return historicalExternalCandidates;
+    return historicalExternalCandidates.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        (c.employeeCode || '').toLowerCase().includes(q) ||
+        c.affiliation.toLowerCase().includes(q) ||
+        formatPositionLabel(c.position).toLowerCase().includes(q)
+    );
+  }, [historicalExternalCandidates, extPresetSearch]);
+
+  const persistExternalPresets = async (
+    nextList: ExternalOtStaffPreset[],
+    noticeText?: string
+  ) => {
+    const normalized = normalizeExternalOtStaffPresets(nextList);
+    setLocalExternalPresets(normalized);
+    try {
+      localStorage.setItem('pcmc_external_ot_presets', JSON.stringify(normalized));
+    } catch {
+      // ignore localStorage failure
+    }
+    if (onSaveExternalOtPresets) {
+      setIsSavingExtPresets(true);
+      try {
+        await onSaveExternalOtPresets(normalized);
+      } finally {
+        setIsSavingExtPresets(false);
+      }
+    }
+    if (noticeText) {
+      setExtPresetNotice(noticeText);
+      setTimeout(() => setExtPresetNotice(''), 2800);
+    }
+  };
+
+  const upsertRememberedExternalStaff = async (
+    entries: {
+      name: string;
+      employeeCode?: string;
+      position: StaffPosition;
+      affiliation: string;
+      hours?: number;
+    }[],
+    noticeText?: string
+  ) => {
+    if (entries.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const nextMap = new Map<string, ExternalOtStaffPreset>();
+    localExternalPresets.forEach((p) => {
+      const k = normalizeStaffNameKey(p.name) || p.name.trim().toLowerCase();
+      nextMap.set(k, p);
+    });
+    entries.forEach((item, idx) => {
+      const cleanName = item.name.replace(/\s+/g, ' ').trim();
+      const cleanAff = item.affiliation.replace(/\s+/g, ' ').trim();
+      if (!cleanName || !cleanAff) return;
+      const k = normalizeStaffNameKey(cleanName) || cleanName.toLowerCase();
+      const prev = nextMap.get(k);
+      const cleanCode = (item.employeeCode || prev?.employeeCode || '').trim();
+      const numericHrs =
+        item.hours !== undefined && Number.isFinite(item.hours) && item.hours > 0
+          ? Math.min(24, Math.max(0.5, item.hours))
+          : prev?.defaultHours;
+      nextMap.set(k, {
+        id: prev?.id || `EXTP-${Date.now()}-${idx}-${Math.floor(Math.random() * 1000)}`,
+        name: cleanName,
+        ...(cleanCode ? { employeeCode: cleanCode } : {}),
+        position: normalizeStaffPosition(item.position),
+        affiliation: cleanAff,
+        ...(numericHrs !== undefined ? { defaultHours: numericHrs } : {}),
+        lastUsedAt: nowIso,
+      });
+    });
+    await persistExternalPresets(Array.from(nextMap.values()), noticeText);
+  };
 
   // OT Calendar & History search + edit/delete modal with mandatory reason
   const [otCalView, setOtCalView] = useState<'month' | 'week' | 'day' | 'list'>('month');
@@ -861,10 +1058,157 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
         hours: numericHours,
       },
     ]);
+    if (rememberExtOnAdd) {
+      void upsertRememberedExternalStaff(
+        [
+          {
+            name: trimmedName,
+            ...(trimmedCode ? { employeeCode: trimmedCode } : {}),
+            position: extPosition,
+            affiliation: trimmedAff,
+            hours: numericHours,
+          },
+        ],
+        `บันทึกรายชื่อ "${trimmedName}" ไว้ใช้ครั้งถัดไปแล้ว`
+      );
+    }
+    setEditingExtPresetId(null);
     setExtEmployeeCode('');
     setExtName('');
     setExtAffiliation('');
     setExtOtHours(otHours);
+  };
+
+  // Standalone save/update remembered external staff preset without necessarily adding to current batch
+  const handleSaveExternalPresetOnly = async () => {
+    const trimmedName = extName.trim();
+    const trimmedAff = extAffiliation.trim();
+    const trimmedCode = extEmployeeCode.trim();
+    const numericHours =
+      Number.isFinite(extOtHours) && extOtHours > 0 ? Math.min(24, extOtHours) : otHours;
+    if (!trimmedName || !trimmedAff) {
+      setExtError('กรุณากรอกทั้ง ชื่อ-สกุล และ สังกัด ก่อนบันทึกรายชื่อที่จำไว้');
+      return;
+    }
+    setExtError('');
+    if (editingExtPresetId) {
+      const nowIso = new Date().toISOString();
+      const updated = localExternalPresets.map((p) =>
+        p.id === editingExtPresetId
+          ? {
+              ...p,
+              name: trimmedName.replace(/\s+/g, ' '),
+              ...(trimmedCode ? { employeeCode: trimmedCode } : { employeeCode: undefined }),
+              position: extPosition,
+              affiliation: trimmedAff.replace(/\s+/g, ' '),
+              defaultHours: numericHours,
+              lastUsedAt: nowIso,
+            }
+          : p
+      );
+      await persistExternalPresets(updated, `อัปเดตข้อมูล "${trimmedName}" ในรายชื่อที่จำไว้แล้ว`);
+      setEditingExtPresetId(null);
+      setExtEmployeeCode('');
+      setExtName('');
+      setExtAffiliation('');
+      setExtOtHours(otHours);
+      return;
+    }
+    await upsertRememberedExternalStaff(
+      [
+        {
+          name: trimmedName,
+          ...(trimmedCode ? { employeeCode: trimmedCode } : {}),
+          position: extPosition,
+          affiliation: trimmedAff,
+          hours: numericHours,
+        },
+      ],
+      `บันทึกรายชื่อ "${trimmedName}" ไว้ในรายการจำอัตโนมัติแล้ว`
+    );
+    setExtEmployeeCode('');
+    setExtName('');
+    setExtAffiliation('');
+    setExtOtHours(otHours);
+  };
+
+  const handleTogglePickRememberedExternal = (candidate: {
+    name: string;
+    employeeCode?: string;
+    position: StaffPosition;
+    affiliation: string;
+    defaultHours?: number;
+  }) => {
+    const cleanName = candidate.name.replace(/\s+/g, ' ').trim();
+    const cleanKey = normalizeStaffNameKey(cleanName) || cleanName.toLowerCase();
+    const alreadyPicked = externalOtStaff.some(
+      (x) => (normalizeStaffNameKey(x.name) || x.name.trim().toLowerCase()) === cleanKey
+    );
+    if (alreadyPicked) {
+      setExternalOtStaff((prev) =>
+        prev.filter((x) => (normalizeStaffNameKey(x.name) || x.name.trim().toLowerCase()) !== cleanKey)
+      );
+      setExtError('');
+      return;
+    }
+    const dupInOpd = selectedStaffIds.some((id) => {
+      const st = staffList.find((s) => s.staffId === id);
+      const sk = normalizeStaffNameKey(st?.name || '') || (st?.name || '').trim().toLowerCase();
+      return sk === cleanKey;
+    });
+    if (dupInOpd) {
+      setExtError(`ไม่สามารถเลือกซ้ำได้: ${cleanName} ถูกเลือกอยู่ในรายชื่อ OPD แล้ว`);
+      return;
+    }
+    const dupInDb = findOtConflictForName(cleanName, otDate, otShift, workClinic);
+    if (dupInDb) {
+      const exClinic = parseOtWorkClinic(dupInDb.workClinic).clinic || dupInDb.workClinic;
+      setExtError(
+        `ไม่สามารถเลือกซ้ำได้: ${cleanName} มีประวัติขึ้นเวร (${exClinic}) วันที่ ${formatThaiShortDate(otDate)} กะ "${otShift}" อยู่ในฐานข้อมูลแล้ว`
+      );
+      return;
+    }
+    setExtError('');
+    setOtFormError('');
+    const pickedHours =
+      candidate.defaultHours && Number.isFinite(candidate.defaultHours) && candidate.defaultHours > 0
+        ? candidate.defaultHours
+        : otHours;
+    setExternalOtStaff((prev) => [
+      ...prev,
+      {
+        tempId: `EXT-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        ...(candidate.employeeCode ? { employeeCode: candidate.employeeCode } : {}),
+        name: cleanName,
+        position: candidate.position,
+        affiliation: candidate.affiliation,
+        hours: pickedHours,
+      },
+    ]);
+  };
+
+  const handleEditSavedExternalPreset = (preset: ExternalOtStaffPreset) => {
+    setEditingExtPresetId(preset.id);
+    setExtName(preset.name);
+    setExtEmployeeCode(preset.employeeCode || '');
+    setExtPosition(preset.position);
+    setExtAffiliation(preset.affiliation);
+    setExtOtHours(preset.defaultHours ?? otHours);
+    setRememberExtOnAdd(true);
+    setExtError('');
+  };
+
+  const handleDeleteSavedExternalPreset = async (preset: ExternalOtStaffPreset) => {
+    const targetKey = normalizeStaffNameKey(preset.name) || preset.name.trim().toLowerCase();
+    const remaining = localExternalPresets.filter(
+      (p) =>
+        p.id !== preset.id &&
+        (normalizeStaffNameKey(p.name) || p.name.trim().toLowerCase()) !== targetKey
+    );
+    if (editingExtPresetId === preset.id) {
+      setEditingExtPresetId(null);
+    }
+    await persistExternalPresets(remaining, `ลบ "${preset.name}" ออกจากรายชื่อที่จำไว้แล้ว`);
   };
 
   // Handle Save Batch OT
@@ -991,6 +1335,25 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
     try {
       const saved = await Promise.resolve(onSaveBatchOT([...opdRecords, ...extRecords]));
       if (saved === false) return;
+      // Remember draft external staff (if checked) and refresh lastUsedAt for already-saved presets in this batch
+      const savedKeys = new Set(
+        localExternalPresets.map((p) => normalizeStaffNameKey(p.name) || p.name.trim().toLowerCase())
+      );
+      const toUpsert = effectiveExtList
+        .filter((ext) => {
+          const k = normalizeStaffNameKey(ext.name) || ext.name.trim().toLowerCase();
+          return rememberExtOnAdd || savedKeys.has(k);
+        })
+        .map((ext) => ({
+          name: ext.name,
+          ...(ext.employeeCode ? { employeeCode: ext.employeeCode } : {}),
+          position: ext.position,
+          affiliation: ext.affiliation,
+          hours: ext.hours,
+        }));
+      if (toUpsert.length > 0) {
+        void upsertRememberedExternalStaff(toUpsert);
+      }
       setOtCalAnchor(otDate);
       setSelectedStaffIds([]);
       setSelectedOtHoursByStaffId({});
@@ -3295,13 +3658,220 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
                 {/* Ad-hoc External Substitute Staff Box */}
                 <div className="p-3.5 rounded-xl bg-indigo-50/70 border border-indigo-200/90 space-y-2.5">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
-                    <UserPlus className="w-4 h-4 text-indigo-600" />
-                    <span>เจ้าหน้าที่เฉพาะกิจ (กรณีที่ไม่ใช่คนของ OPD)</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-indigo-950">
+                      <UserPlus className="w-4 h-4 text-indigo-600" />
+                      <span>เจ้าหน้าที่เฉพาะกิจ (กรณีที่ไม่ใช่คนของ OPD)</span>
+                    </div>
+                    {(savedExternalPresets.length > 0 || historicalExternalCandidates.length > 0) && (
+                      <span className="text-[10px] font-semibold text-indigo-700 bg-white/90 border border-indigo-200 px-2 py-0.5 rounded-full">
+                        จำไว้ {savedExternalPresets.length} คน
+                        {historicalExternalCandidates.length > 0
+                          ? ` • จากประวัติ ${historicalExternalCandidates.length}`
+                          : ''}
+                      </span>
+                    )}
                   </div>
                   <p className="text-[11px] text-indigo-800/90">
-                    ระบุชื่อ-สกุล, รหัสบุคลากร (ถ้ามี), จำนวนชั่วโมง และหน่วยงานต้นสังกัดของเจ้าหน้าที่ภายนอก
+                    เลือกรายชื่อที่มา OT บ่อยด้านล่างได้ทันที หรือกรอกเพิ่มใหม่เพื่อจำไว้ใช้ข้ามเครื่องอัตโนมัติ
                   </p>
+
+                  {/* Remembered & Frequent External OT Staff Quick-Picker */}
+                  {(savedExternalPresets.length > 0 || historicalExternalCandidates.length > 0) && (
+                    <div className="bg-white/90 border border-indigo-200/80 rounded-xl p-2.5 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-[11px] font-bold text-indigo-950">
+                          <Bookmark className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>รายชื่อที่มา OT บ่อย / ที่จำไว้</span>
+                          {isSavingExtPresets && (
+                            <span className="text-[10px] font-normal text-indigo-500">กำลังซิงค์...</span>
+                          )}
+                        </div>
+                        {savedExternalPresets.length + historicalExternalCandidates.length > 4 && (
+                          <div className="relative w-36 sm:w-44">
+                            <Search className="w-3 h-3 text-indigo-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                            <input
+                              type="text"
+                              value={extPresetSearch}
+                              onChange={(e) => setExtPresetSearch(e.target.value)}
+                              placeholder="ค้นหาชื่อ/สังกัด..."
+                              className="w-full text-[11px] pl-6 pr-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50/40 focus:bg-white outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      {extPresetNotice && (
+                        <div className="text-[10.5px] font-medium text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-lg px-2 py-1 flex items-center gap-1">
+                          <Check className="w-3 h-3 shrink-0" />
+                          <span>{extPresetNotice}</span>
+                        </div>
+                      )}
+
+                      <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
+                        {filteredSavedExternalPresets.map((preset) => {
+                          const pKey = normalizeStaffNameKey(preset.name) || preset.name.trim().toLowerCase();
+                          const isSelected = externalOtStaff.some(
+                            (x) => (normalizeStaffNameKey(x.name) || x.name.trim().toLowerCase()) === pKey
+                          );
+                          const isEditingThis = editingExtPresetId === preset.id;
+                          return (
+                            <div
+                              key={preset.id}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                                isSelected
+                                  ? 'bg-indigo-100/80 border-indigo-400'
+                                  : isEditingThis
+                                  ? 'bg-amber-50 border-amber-300'
+                                  : 'bg-indigo-50/40 border-indigo-100 hover:border-indigo-300 hover:bg-indigo-50'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePickRememberedExternal(preset)}
+                                className="flex-1 min-w-0 text-left cursor-pointer flex items-center gap-2"
+                              >
+                                <span
+                                  className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                    isSelected
+                                      ? 'bg-indigo-600 border-indigo-600 text-white'
+                                      : 'bg-white border-indigo-300 text-transparent'
+                                  }`}
+                                >
+                                  <Check className="w-3 h-3" />
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="font-bold text-gray-900 truncate flex items-center gap-1.5">
+                                    <span className="truncate">{preset.name}</span>
+                                    {preset.employeeCode ? (
+                                      <span className="text-[10px] font-mono font-normal text-indigo-700 shrink-0">
+                                        ({preset.employeeCode})
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                  <div className="text-[10px] text-indigo-700 truncate">
+                                    {formatPositionLabel(preset.position)} • สังกัด: {preset.affiliation}
+                                    {preset.defaultHours ? ` • ${formatOtHourNum(preset.defaultHours)} ชม.` : ''}
+                                  </div>
+                                </div>
+                              </button>
+                              <div className="flex items-center gap-1 shrink-0">
+                                <button
+                                  type="button"
+                                  title="แก้ไขข้อมูลที่จำไว้"
+                                  onClick={() => handleEditSavedExternalPreset(preset)}
+                                  className="p-1 rounded text-indigo-500 hover:text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title="ลบออกจากรายชื่อที่จำไว้"
+                                  onClick={() => void handleDeleteSavedExternalPreset(preset)}
+                                  className="p-1 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+
+                        {filteredHistoricalExternalCandidates.map((cand) => {
+                          const isSelected = externalOtStaff.some(
+                            (x) => (normalizeStaffNameKey(x.name) || x.name.trim().toLowerCase()) === cand.key
+                          );
+                          return (
+                            <div
+                              key={cand.key}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                                isSelected
+                                  ? 'bg-indigo-100/80 border-indigo-400'
+                                  : 'bg-slate-50/80 border-slate-200 hover:border-indigo-300 hover:bg-indigo-50/50'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleTogglePickRememberedExternal(cand)}
+                                className="flex-1 min-w-0 text-left cursor-pointer flex items-center gap-2"
+                              >
+                                <span
+                                  className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                                    isSelected
+                                      ? 'bg-indigo-600 border-indigo-600 text-white'
+                                      : 'bg-white border-slate-300 text-transparent'
+                                  }`}
+                                >
+                                  <Check className="w-3 h-3" />
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="font-semibold text-gray-800 truncate flex items-center gap-1.5">
+                                    <span className="truncate">{cand.name}</span>
+                                    <span className="text-[9.5px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 shrink-0">
+                                      เคยมา {cand.count} ครั้ง
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-600 truncate">
+                                    {formatPositionLabel(cand.position)} • สังกัด: {cand.affiliation} •{' '}
+                                    {formatOtHourNum(cand.defaultHours)} ชม.
+                                  </div>
+                                </div>
+                              </button>
+                              <button
+                                type="button"
+                                title="จำชื่อนี้ไว้ถาวร (ซิงค์ข้ามเครื่อง)"
+                                onClick={() =>
+                                  void upsertRememberedExternalStaff(
+                                    [
+                                      {
+                                        name: cand.name,
+                                        ...(cand.employeeCode ? { employeeCode: cand.employeeCode } : {}),
+                                        position: cand.position,
+                                        affiliation: cand.affiliation,
+                                        hours: cand.defaultHours,
+                                      },
+                                    ],
+                                    `จำชื่อ "${cand.name}" ไว้ถาวรแล้ว`
+                                  )
+                                }
+                                className="px-2 py-1 rounded-md text-[10px] font-semibold bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-600 hover:text-white transition-colors cursor-pointer shrink-0 flex items-center gap-1"
+                              >
+                                <Bookmark className="w-3 h-3" />
+                                <span>จำถาวร</span>
+                              </button>
+                            </div>
+                          );
+                        })}
+
+                        {filteredSavedExternalPresets.length === 0 &&
+                          filteredHistoricalExternalCandidates.length === 0 && (
+                            <div className="text-[11px] text-center text-gray-500 py-2">
+                              ไม่พบรายชื่อที่ค้นหา
+                            </div>
+                          )}
+                      </div>
+                    </div>
+                  )}
+
+                  {editingExtPresetId && (
+                    <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-300 text-[11px] text-amber-900 flex items-center justify-between gap-2">
+                      <span className="font-semibold">กำลังแก้ไขรายชื่อที่จำไว้</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingExtPresetId(null);
+                          setExtName('');
+                          setExtEmployeeCode('');
+                          setExtAffiliation('');
+                          setExtOtHours(otHours);
+                          setExtError('');
+                        }}
+                        className="text-amber-800 hover:underline font-medium cursor-pointer"
+                      >
+                        ยกเลิกแก้ไข
+                      </button>
+                    </div>
+                  )}
 
                   <div className="space-y-2">
                     <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -3358,20 +3928,56 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                         />
                       </div>
                     </div>
+
+                    <label className="flex items-center gap-2 text-[11px] text-indigo-900 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={rememberExtOnAdd}
+                        onChange={(e) => setRememberExtOnAdd(e.target.checked)}
+                        className="rounded border-indigo-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>จดจำรายชื่อนี้ไว้สำหรับครั้งถัดไป (ซิงค์ข้ามเครื่องอัตโนมัติ)</span>
+                    </label>
+
                     {extError && (
                       <p className="text-[11px] text-red-600 flex items-center gap-1">
                         <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                         <span>{extError}</span>
                       </p>
                     )}
-                    <button
-                      type="button"
-                      onClick={handleAddExternalStaff}
-                      className="w-full py-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5"
-                    >
-                      <BadgePlus className="w-3.5 h-3.5" />
-                      <span>เพิ่มชื่อเจ้าหน้าที่เฉพาะกิจเข้าชุดบันทึก</span>
-                    </button>
+
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      {editingExtPresetId ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleSaveExternalPresetOnly()}
+                          className="flex-1 py-1.5 px-3 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          <span>บันทึกการแก้ไขรายชื่อที่จำไว้</span>
+                        </button>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={handleAddExternalStaff}
+                            className="flex-1 py-1.5 px-3 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5"
+                          >
+                            <BadgePlus className="w-3.5 h-3.5" />
+                            <span>เพิ่มชื่อเจ้าหน้าที่เฉพาะกิจเข้าชุดบันทึก</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleSaveExternalPresetOnly()}
+                            title="บันทึกรายชื่อเข้าคลังจำไว้โดยยังไม่เพิ่มลงรอบเวรนี้"
+                            className="py-1.5 px-3 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-300 text-xs font-semibold rounded-lg transition-colors cursor-pointer flex items-center justify-center gap-1.5 shrink-0"
+                          >
+                            <Bookmark className="w-3.5 h-3.5" />
+                            <span>จำรายชื่อไว้</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
                   </div>
 
                   {externalOtStaff.length > 0 && (
@@ -3384,7 +3990,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                           key={ext.tempId}
                           className="flex items-center justify-between gap-2 bg-white px-2.5 py-1.5 rounded-lg border border-indigo-200 text-xs"
                         >
-                          <div className="min-w-0">
+                          <div className="min-w-0 flex-1">
                             <span className="font-bold text-gray-900 block truncate">
                               {ext.name}
                               {ext.employeeCode ? (
@@ -3394,21 +4000,41 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                               ) : null}
                             </span>
                             <span className="text-[10px] text-indigo-700">
-                              {formatPositionLabel(ext.position)} • สังกัด: {ext.affiliation} •{' '}
-                              <strong>{formatOtHourNum(ext.hours)} ชม.</strong>
+                              {formatPositionLabel(ext.position)} • สังกัด: {ext.affiliation}
                             </span>
                           </div>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExternalOtStaff((prev) =>
-                                prev.filter((item) => item.tempId !== ext.tempId)
-                              )
-                            }
-                            className="text-gray-400 hover:text-red-600 p-0.5 cursor-pointer shrink-0"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex items-center gap-1 bg-indigo-50 border border-indigo-200 rounded px-1.5 py-0.5">
+                              <input
+                                type="number"
+                                step="0.5"
+                                min="0.5"
+                                max="24"
+                                value={ext.hours}
+                                onChange={(e) => {
+                                  const nextHrs = Math.min(24, Math.max(0.5, Number(e.target.value) || 0.5));
+                                  setExternalOtStaff((prev) =>
+                                    prev.map((item) =>
+                                      item.tempId === ext.tempId ? { ...item, hours: nextHrs } : item
+                                    )
+                                  );
+                                }}
+                                className="w-10 text-[11px] font-bold text-center bg-transparent outline-none"
+                              />
+                              <span className="text-[10px] text-indigo-800">ชม.</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExternalOtStaff((prev) =>
+                                  prev.filter((item) => item.tempId !== ext.tempId)
+                                )
+                              }
+                              className="text-gray-400 hover:text-red-600 p-0.5 cursor-pointer shrink-0"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>

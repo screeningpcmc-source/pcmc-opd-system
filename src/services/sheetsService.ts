@@ -59,6 +59,8 @@ import {
   isOtDuplicateConflict,
   isExternalOpdOtRecord,
   normalizeClinicNhppdMap,
+  ExternalOtStaffPreset,
+  normalizeExternalOtStaffPresets,
 } from '../types';
 import {
   DEFAULT_GAS_URL,
@@ -382,6 +384,7 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['Clinic_Cost_Centers', JSON.stringify(settings.clinicCostCenters || {})],
     ['OT_Hourly_Rates', JSON.stringify(settings.otHourlyRates || {})],
     ['OT_Controller_Name', (settings.otControllerName || DEFAULT_OT_CONTROLLER_NAME).trim()],
+    ['External_OT_Staff_Presets', JSON.stringify(normalizeExternalOtStaffPresets(settings.externalOtStaffPresets))],
     ['Line_Auto_Enabled', settings.lineAutoEnabled ? 'true' : 'false'],
     ['Line_Auto_Time', normalizeLineTimeString(settings.lineAutoTime, DEFAULT_LINE_AUTO_TIME)],
     ['Line_Auto_Report_Day', settings.lineAutoReportDayMode || 'TODAY'],
@@ -2617,6 +2620,13 @@ export const syncAllWithGoogleSheet = async (
       : settingsMap['OT_Controller_Name'] ||
         db.settings.otControllerName ||
         DEFAULT_OT_CONTROLLER_NAME,
+    externalOtStaffPresets: settingsDirty
+      ? normalizeExternalOtStaffPresets(db.settings.externalOtStaffPresets)
+      : normalizeExternalOtStaffPresets(
+          settingsMap['External_OT_Staff_Presets'] !== undefined
+            ? settingsMap['External_OT_Staff_Presets']
+            : db.settings.externalOtStaffPresets
+        ),
     lineAutoEnabled: settingsDirty
       ? Boolean(db.settings.lineAutoEnabled)
       : settingsMap['Line_Auto_Enabled'] !== undefined
@@ -4279,6 +4289,13 @@ function mergeRemoteDataRows(
       : settingsMap['OT_Controller_Name'] ||
         db.settings.otControllerName ||
         DEFAULT_OT_CONTROLLER_NAME,
+    externalOtStaffPresets: settingsDirty
+      ? normalizeExternalOtStaffPresets(db.settings.externalOtStaffPresets)
+      : normalizeExternalOtStaffPresets(
+          settingsMap['External_OT_Staff_Presets'] !== undefined
+            ? settingsMap['External_OT_Staff_Presets']
+            : db.settings.externalOtStaffPresets
+        ),
     lineAutoEnabled: settingsDirty
       ? Boolean(db.settings.lineAutoEnabled)
       : settingsMap['Line_Auto_Enabled'] !== undefined
@@ -7582,6 +7599,26 @@ export const saveUnitCostCenterViaAppsScript = async (params: {
   });
   if (!gasRes.ok) {
     return { ok: false, error: String(gasRes.error || 'บันทึก Cost Center ไม่สำเร็จ') };
+  }
+  return { ok: true };
+};
+
+export const saveExternalOtPresetsViaAppsScript = async (params: {
+  gasUrl: string;
+  presets: ExternalOtStaffPreset[];
+}): Promise<{ ok: boolean; error?: string }> => {
+  const { gasUrl, presets } = params;
+  if (!gasUrl) return { ok: false, error: 'ไม่มี Web App URL' };
+  const normalized = normalizeExternalOtStaffPresets(presets);
+  const gasRes = await requestGasEndpoint(gasUrl, {
+    method: 'POST',
+    body: {
+      action: 'saveExternalOtStaffPresets',
+      payload: { presets: normalized },
+    },
+  });
+  if (!gasRes.ok) {
+    return { ok: false, error: String(gasRes.error || 'บันทึกรายชื่อเจ้าหน้าที่เฉพาะกิจไม่สำเร็จ') };
   }
   return { ok: true };
 };

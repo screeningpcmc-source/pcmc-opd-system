@@ -2560,6 +2560,14 @@ async function createAppServer(): Promise<void> {
           }
           break;
         }
+        case 'saveExternalOtStaffPresets': {
+          const rawPresets = Array.isArray(payload.presets) ? payload.presets : [];
+          next.settings = {
+            ...next.settings,
+            externalOtStaffPresets: rawPresets,
+          };
+          break;
+        }
         case 'resetAll': {
           const cleanDb = payload.db || {};
           next.staff = Array.isArray(cleanDb.staff) ? cleanDb.staff : [];

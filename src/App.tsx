@@ -65,6 +65,8 @@ import {
   collectAffectedDatesForLeaveRanges,
   filterLineTargetsForSchedule,
   LineReportDayRule,
+  ExternalOtStaffPreset,
+  normalizeExternalOtStaffPresets,
 } from './types';
 import type { AdjustPatientPatch } from './components/AdjustPatientModal';
 import { 
@@ -152,6 +154,7 @@ import {
   sendLineMessageViaServerProxy,
   uploadLineReportJpegViaAppsScript,
   saveUnitCostCenterViaAppsScript,
+  saveExternalOtPresetsViaAppsScript,
   fetchServerDatabaseSnapshot,
   pushServerMutation,
   pushServerSync,
@@ -6721,6 +6724,68 @@ export default function App() {
     });
   };
 
+  // Handler: Save Remembered External / Guest OT Staff Presets (Synced across machines via Supabase + Google Sheets backup)
+  const handleSaveExternalOtPresets = async (
+    presets: ExternalOtStaffPreset[]
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normalized = normalizeExternalOtStaffPresets(presets);
+    const baseDb = dbRef.current;
+    const prevSettings = baseDb.settings;
+    const nextSettings: SystemSettings = {
+      ...prevSettings,
+      externalOtStaffPresets: normalized,
+    };
+
+    try {
+      localStorage.setItem('pcmc_external_ot_presets', JSON.stringify(normalized));
+    } catch {
+      // ignore localStorage failure
+    }
+
+    mutationSeqRef.current += 1;
+    const nextDb: AppDatabase = { ...baseDb, settings: nextSettings };
+    dbRef.current = nextDb;
+    setDb(nextDb);
+
+    return enqueueSheetOperation(async () => {
+      await propagateServerMutation('saveExternalOtPresets', {
+        presets: normalized,
+      });
+
+      if (isSupabasePrimaryActive(dbRef.current.settings)) {
+        const sbCfg = resolveSupabaseConfig(dbRef.current.settings);
+        const sbRes = await saveSupabaseSettings(sbCfg, nextSettings);
+        if (sbRes.ok) {
+          return { ok: true };
+        }
+        showToast(
+          `จำรายชื่อเจ้าหน้าที่เฉพาะกิจไว้ในเครื่องแล้ว แต่ซิงค์ลง Supabase ไม่สำเร็จ (${sbRes.error || ''})`,
+          'info'
+        );
+        return { ok: true, error: sbRes.error };
+      }
+
+      const gasUrl = (dbRef.current.settings.gasUrl || '').trim();
+      if (gasUrl) {
+        const res = await saveExternalOtPresetsViaAppsScript({
+          gasUrl,
+          presets: normalized,
+        });
+        if (res.ok) {
+          await executeSheetSyncNow({ reason: 'save', ignoreSeqGuard: true });
+          return { ok: true };
+        }
+        showToast(
+          `จำรายชื่อเจ้าหน้าที่เฉพาะกิจไว้ในเครื่องแล้ว แต่ซิงค์ไปยัง Google Sheets ไม่สำเร็จ (${res.error || 'ตรวจสอบ Code.gs ล่าสุด'})`,
+          'info'
+        );
+        return { ok: true, error: res.error };
+      }
+
+      return { ok: true };
+    });
+  };
+
   // Handler: Configure LINE Group Daily Report Automation (Multi-Group + Multi-Schedule + .JPEG)
   const handleConfigureLineAutomation = async (config: {
     enabled: boolean;
@@ -8034,6 +8099,7 @@ export default function App() {
                 onUpdateOT={handleUpdateOT}
                 onDeleteOT={handleDeleteOT}
                 onSaveUnitCostCenter={handleSaveUnitCostCenter}
+                onSaveExternalOtPresets={handleSaveExternalOtPresets}
               />
             )}
 

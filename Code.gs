@@ -171,6 +171,7 @@ function setupOpdDatabase() {
         ['Gas_Web_App_URL', getSavedGasUrl_()],
         ['Default_Cost_Center', '2012000000'],
         ['Clinic_Cost_Centers', '{}'],
+        ['External_OT_Staff_Presets', '[]'],
         ['Line_Auto_Enabled', 'false'],
         ['Line_Auto_Time', DEFAULT_LINE_AUTO_TIME],
         ['Line_Auto_Report_Day', 'TODAY'],
@@ -352,6 +353,9 @@ function doPost(e) {
     }
     if (action === 'saveUnitCostCenter') {
       return jsonResponse_(saveUnitCostCenterFromApi_(payload || {}));
+    }
+    if (action === 'saveExternalOtStaffPresets') {
+      return jsonResponse_(saveExternalOtStaffPresetsFromApi_(payload || {}));
     }
     if (action === 'uploadLineReportJpeg') {
       return jsonResponse_(uploadLineReportJpegFromApi_(payload || {}));
@@ -1608,6 +1612,9 @@ function writeSettingsToSheet_(settings, opts) {
     ? JSON.stringify(settings.otHourlyRates)
     : (existingMap['OT_Hourly_Rates'] || '{}');
   var resolvedOtControllerName = String(settings.otControllerName || existingMap['OT_Controller_Name'] || 'นางสาว ประภัสสร พันธุ์วา').trim();
+  var resolvedExternalOtStaffPresets = Array.isArray(settings.externalOtStaffPresets)
+    ? JSON.stringify(settings.externalOtStaffPresets)
+    : (existingMap['External_OT_Staff_Presets'] || '[]');
   var resolvedStaffEmployeeCodes = settings.staffEmployeeCodes
     ? JSON.stringify(settings.staffEmployeeCodes)
     : (existingMap['Staff_Employee_Codes'] || '');
@@ -1653,6 +1660,7 @@ function writeSettingsToSheet_(settings, opts) {
     ['Gas_Web_App_URL', resolvedGasUrl],
     ['Default_Cost_Center', resolvedDefaultCostCenter],
     ['Clinic_Cost_Centers', resolvedClinicCostCenters],
+    ['External_OT_Staff_Presets', resolvedExternalOtStaffPresets],
     ['OT_Hourly_Rates', resolvedOtHourlyRates],
     ['OT_Controller_Name', resolvedOtControllerName],
     ['Line_Auto_Enabled', lineAutoEnabledVal],
@@ -2800,6 +2808,15 @@ function saveUnitCostCenterFromApi_(payload) {
   };
 }
 
+function saveExternalOtStaffPresetsFromApi_(payload) {
+  var rawPresets = (payload && Array.isArray(payload.presets)) ? payload.presets : [];
+  upsertSettingsEntriesGas_([['External_OT_Staff_Presets', JSON.stringify(rawPresets)]]);
+  return {
+    success: true,
+    presets: rawPresets
+  };
+}
+
 function getOrCreateLineReportFolderGas_() {
   var folders = DriveApp.getFoldersByName(LINE_REPORT_DRIVE_FOLDER_NAME);
   if (folders.hasNext()) {
@@ -3687,6 +3704,7 @@ function mergeSupabaseSystemSettingsIntoMapGas_(baseMap, sVal) {
   if (sVal.clinicCostCenters !== undefined) out['Clinic_Cost_Centers'] = JSON.stringify(sVal.clinicCostCenters || {});
   if (sVal.otHourlyRates !== undefined) out['OT_Hourly_Rates'] = JSON.stringify(sVal.otHourlyRates || {});
   if (sVal.otControllerName !== undefined) out['OT_Controller_Name'] = String(sVal.otControllerName || '');
+  if (Array.isArray(sVal.externalOtStaffPresets)) out['External_OT_Staff_Presets'] = JSON.stringify(sVal.externalOtStaffPresets);
   if (sVal.lineAutoEnabled !== undefined) out['Line_Auto_Enabled'] = sVal.lineAutoEnabled ? 'true' : 'false';
   if (sVal.lineAutoTime !== undefined) out['Line_Auto_Time'] = parseLineAutoTimeGas_(sVal.lineAutoTime).formatted;
   if (sVal.lineAutoReportDayMode !== undefined) out['Line_Auto_Report_Day'] = String(sVal.lineAutoReportDayMode || 'TODAY');

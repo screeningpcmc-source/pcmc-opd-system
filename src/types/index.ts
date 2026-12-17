@@ -653,6 +653,57 @@ export interface SystemSettings {
   supabaseUrl?: string;
   supabaseAnonKey?: string;
   supabaseLastSyncedAt?: string;
+  // Remembered Frequent External / Guest OT Staff (Synced across machines)
+  externalOtStaffPresets?: ExternalOtStaffPreset[];
+}
+
+export interface ExternalOtStaffPreset {
+  id: string;
+  name: string;
+  employeeCode?: string;
+  position: StaffPosition;
+  affiliation: string;
+  defaultHours?: number;
+  lastUsedAt?: string;
+}
+
+export function normalizeExternalOtStaffPresets(raw: unknown): ExternalOtStaffPreset[] {
+  let arr: unknown[] = [];
+  if (Array.isArray(raw)) {
+    arr = raw;
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) arr = parsed;
+    } catch {
+      arr = [];
+    }
+  }
+  const byName = new Map<string, ExternalOtStaffPreset>();
+  arr.forEach((item, idx) => {
+    if (!item || typeof item !== 'object') return;
+    const obj = item as Record<string, unknown>;
+    const cleanName = String(obj.name || '').replace(/\s+/g, ' ').trim();
+    const cleanAff = String(obj.affiliation || '').replace(/\s+/g, ' ').trim();
+    if (!cleanName || !cleanAff) return;
+    const cleanCode = String(obj.employeeCode || '').trim();
+    const rawHours = Number(obj.defaultHours);
+    const defaultHours =
+      Number.isFinite(rawHours) && rawHours > 0 ? Math.min(24, Math.max(0.5, rawHours)) : undefined;
+    const nameKey = normalizeStaffNameKey(cleanName) || cleanName.toLowerCase();
+    const cleanId = String(obj.id || '').trim() || `EXT-PRESET-${idx}-${nameKey}`;
+    const entry: ExternalOtStaffPreset = {
+      id: cleanId,
+      name: cleanName,
+      ...(cleanCode ? { employeeCode: cleanCode } : {}),
+      position: normalizeStaffPosition(String(obj.position || 'RN')),
+      affiliation: cleanAff,
+      ...(defaultHours !== undefined ? { defaultHours } : {}),
+      ...(obj.lastUsedAt ? { lastUsedAt: String(obj.lastUsedAt) } : {}),
+    };
+    byName.set(nameKey, entry);
+  });
+  return Array.from(byName.values());
 }
 
 export const DEFAULT_BOOBY_OWNER_NAME = 'คุณทรงยศ';
