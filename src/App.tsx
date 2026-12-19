@@ -197,6 +197,7 @@ import {
 import {
   buildDailyCensusLineMessage,
   getMissingInTimeClinicsForDate,
+  getMissingOutTimeClinicsForDate,
   resolveLineAutoReportDate,
 } from './utils/lineReport';
 import { renderDailyCensusReportJpegDataUrl } from './utils/censusJpegGenerator';
@@ -7185,7 +7186,11 @@ export default function App() {
       : typeof params.sendAsImage === 'boolean'
       ? resolveLineSendFormat(undefined, params.sendAsImage)
       : resolveLineSendFormat(baseDb.settings.lineSendFormat, baseDb.settings.lineSendAsImage);
-    const isInTimeReport = normalizeWorkloadShiftStr(resolvedShift) === 'ในเวลา 08:00-16:00';
+    const normResolvedShift = normalizeWorkloadShiftStr(resolvedShift);
+    const isInTimeReport = normResolvedShift === 'ในเวลา 08:00-16:00';
+    const isOutTimeReport =
+      normResolvedShift === 'นอกเวลาเย็น 16:00-20:00' ||
+      normResolvedShift === 'นอกเวลาวันหยุด 08:00-12:00';
     const missingInfoNow = isInTimeReport
       ? getMissingInTimeClinicsForDate({
           workloads: baseDb.workloads,
@@ -7193,7 +7198,20 @@ export default function App() {
           inTimeClinics: baseDb.settings.inTimeClinics,
           premiumSubClinics: premSubs,
         })
+      : isOutTimeReport
+      ? getMissingOutTimeClinicsForDate({
+          workloads: baseDb.workloads,
+          date: resolvedDate,
+          shift: normResolvedShift,
+          outTimeClinics: baseDb.settings.outTimeClinics,
+          outTimeWeeklySchedule: baseDb.settings.outTimeWeeklySchedule,
+          premiumSubClinics: premSubs,
+        })
       : null;
+    const missingOutWeekdayNow =
+      isOutTimeReport && missingInfoNow && 'weekdayLabel' in missingInfoNow
+        ? missingInfoNow.weekdayLabel
+        : '';
     const missingNoticeText = '';
     const messageToSend =
       resolvedSendFormat === 'IMAGE_ONLY'
@@ -7204,6 +7222,8 @@ export default function App() {
             date: resolvedDate,
             shiftFilter: resolvedShift,
             inTimeClinics: baseDb.settings.inTimeClinics,
+            outTimeClinics: baseDb.settings.outTimeClinics,
+            outTimeWeeklySchedule: baseDb.settings.outTimeWeeklySchedule,
             premiumSubClinics: premSubs,
             includeClinicBreakdown: true,
           });
@@ -7229,6 +7249,11 @@ export default function App() {
                   missingInTimeClinics: missingInfoNow.missingClinics,
                   reportedInTimeCount: missingInfoNow.reportedClinics.length,
                   expectedInTimeCount: missingInfoNow.expectedClinics.length,
+                  ...(isOutTimeReport
+                    ? {
+                        missingSectionTitle: `⏳ แจ้งเตือนแผนกนอกเวลาที่ยังไม่รายงาน (${missingInfoNow.missingClinics.length} แผนก • รายงานแล้ว ${missingInfoNow.reportedClinics.length}/${missingInfoNow.expectedClinics.length} แผนกที่เปิด${missingOutWeekdayNow}):`,
+                      }
+                    : {}),
                 }
               : {}),
           });
@@ -7539,7 +7564,11 @@ export default function App() {
           // Proceed standalone if backend unavailable
         }
 
-        const isInTimeSch = normalizeWorkloadShiftStr(sch.shift) === 'ในเวลา 08:00-16:00';
+        const normSchShift = normalizeWorkloadShiftStr(sch.shift);
+        const isInTimeSch = normSchShift === 'ในเวลา 08:00-16:00';
+        const isOutTimeSch =
+          normSchShift === 'นอกเวลาเย็น 16:00-20:00' ||
+          normSchShift === 'นอกเวลาวันหยุด 08:00-12:00';
         const targetIds = filterLineTargetsForSchedule(
           freshSt.lineTargetGroups,
           freshSt.lineTargetId,
@@ -7555,7 +7584,20 @@ export default function App() {
               inTimeClinics: freshSt.inTimeClinics,
               premiumSubClinics: premSubs,
             })
+          : isOutTimeSch
+          ? getMissingOutTimeClinicsForDate({
+              workloads: freshDb.workloads,
+              date: targetDate,
+              shift: normSchShift,
+              outTimeClinics: freshSt.outTimeClinics,
+              outTimeWeeklySchedule: freshSt.outTimeWeeklySchedule,
+              premiumSubClinics: premSubs,
+            })
           : null;
+        const missingOutWeekdaySch =
+          isOutTimeSch && missingInfoSch && 'weekdayLabel' in missingInfoSch
+            ? missingInfoSch.weekdayLabel
+            : '';
         const missingNoticeText = '';
         const msg =
           schedSendFormat === 'IMAGE_ONLY'
@@ -7565,6 +7607,8 @@ export default function App() {
                 date: targetDate,
                 shiftFilter: sch.shift,
                 inTimeClinics: freshSt.inTimeClinics,
+                outTimeClinics: freshSt.outTimeClinics,
+                outTimeWeeklySchedule: freshSt.outTimeWeeklySchedule,
                 premiumSubClinics: premSubs,
                 includeClinicBreakdown: true,
               });
@@ -7586,6 +7630,11 @@ export default function App() {
                     missingInTimeClinics: missingInfoSch.missingClinics,
                     reportedInTimeCount: missingInfoSch.reportedClinics.length,
                     expectedInTimeCount: missingInfoSch.expectedClinics.length,
+                    ...(isOutTimeSch
+                      ? {
+                          missingSectionTitle: `⏳ แจ้งเตือนแผนกนอกเวลาที่ยังไม่รายงาน (${missingInfoSch.missingClinics.length} แผนก • รายงานแล้ว ${missingInfoSch.reportedClinics.length}/${missingInfoSch.expectedClinics.length} แผนกที่เปิด${missingOutWeekdaySch}):`,
+                        }
+                      : {}),
                   }
                 : {}),
             });

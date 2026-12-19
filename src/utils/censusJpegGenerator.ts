@@ -28,6 +28,8 @@ export interface RenderCensusJpegOptions {
   missingInTimeClinics?: string[];
   reportedInTimeCount?: number;
   expectedInTimeCount?: number;
+  /** Optional banner heading override (e.g. for after-hours missing clinics) */
+  missingSectionTitle?: string;
   /** Optional override when exporting filtered/sorted rows directly from Menu 3 */
   preserveOrder?: boolean;
   /** Optional subtitle notice (e.g. search filter active in Menu 3) */
@@ -939,11 +941,10 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
       typeof options.expectedInTimeCount === 'number' && options.expectedInTimeCount > 0
         ? ` (รายงานแล้ว ${options.reportedInTimeCount ?? 0}/${options.expectedInTimeCount} แผนก)`
         : '';
-    ctx.fillText(
-      `⏳ แจ้งเตือนแผนกในเวลาราชการที่ยังไม่รายงาน (${missingList.length} แผนก)${completenessNote}:`,
-      padX + 16,
-      boxTop + 20
-    );
+    const bannerHeading =
+      (options.missingSectionTitle || '').trim() ||
+      `⏳ แจ้งเตือนแผนกในเวลาราชการที่ยังไม่รายงาน (${missingList.length} แผนก)${completenessNote}:`;
+    ctx.fillText(bannerHeading, padX + 16, boxTop + 20);
 
     ctx.font = `600 16px ${FONT_FAMILY}`;
     ctx.fillStyle = '#78350f';

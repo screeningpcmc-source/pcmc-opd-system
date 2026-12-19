@@ -3614,7 +3614,7 @@ async function createAppServer(): Promise<void> {
       ];
       const DEFAULT_OUT_CLINICS_SERVER = [
         'ตรวจโรคทั่วไป', 'กุมารเวชกรรม', 'สูติ-นรีเวชกรรม', 'ศัลยกรรมกระดูก', 'ศัลยกรรม',
-        'จักษุวิทยา', 'โสต ศอ นาสิก', 'อายุรกรรม', 'คลินิกหัวใจ', 'หน่วยคัดกรอง',
+        'จักษุวิทยา', 'โสต ศอ นาสิก', 'อายุรกรรม', 'คลินิกหัวใจ', 'หน่วยคัดกรอง', 'ศูนย์ปัญญาภิรมย์',
       ];
 
       const getHolidaysMapServer = (
@@ -4659,14 +4659,39 @@ async function createAppServer(): Promise<void> {
                 const outClinicsRaw: string[] = Array.isArray(settingsObj?.outTimeClinics) && settingsObj.outTimeClinics.length > 0
                   ? [...settingsObj.outTimeClinics]
                   : [...DEFAULT_OUT_CLINICS_SERVER];
-                const outClinicsCfg = Array.from(
+                const outClinicsAll = Array.from(
                   new Set(
                     outClinicsRaw
                       .map((c) => String(c || '').replace(/\s+/g, ' ').trim())
                       .filter((c) => Boolean(c) && c !== 'หัวหน้าหน่วย OPD')
+                      .map((c) =>
+                        c.includes('ปัญญาภิรมย์') || /-Premium$/i.test(c) || c === 'คลินิกพิเศษ PREMIUM'
+                          ? 'ศูนย์ปัญญาภิรมย์'
+                          : c
+                      )
                   )
                 );
-                const expectedClinics = effShift === 'ในเวลา 08:00-16:00' ? inClinicsCfg : outClinicsCfg;
+                const outWeeklyRaw =
+                  settingsObj?.outTimeWeeklySchedule && typeof settingsObj.outTimeWeeklySchedule === 'object'
+                    ? settingsObj.outTimeWeeklySchedule
+                    : {};
+                const chkDateParts = String(targetCheckDate || '').match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+                const chkJsDay = chkDateParts
+                  ? new Date(Date.UTC(Number(chkDateParts[1]), Number(chkDateParts[2]) - 1, Number(chkDateParts[3]))).getUTCDay()
+                  : null;
+                const chkIsoWd = chkJsDay === null ? null : chkJsDay === 0 ? 7 : chkJsDay;
+                const weekdayNamesTh = ['', 'วันจันทร์', 'วันอังคาร', 'วันพุธ', 'วันพฤหัสบดี', 'วันศุกร์', 'วันเสาร์', 'วันอาทิตย์'];
+                const outWeekdayLabel = chkIsoWd ? weekdayNamesTh[chkIsoWd] : '';
+                const outClinicsCfg: string[] = [];
+                const closedOutBySched: string[] = [];
+                outClinicsAll.forEach((c) => {
+                  const hasCustom = Object.prototype.hasOwnProperty.call(outWeeklyRaw, c) && Array.isArray(outWeeklyRaw[c]);
+                  const openDays = hasCustom ? outWeeklyRaw[c].map((d: any) => Number(d)) : [1, 2, 3, 4, 5, 6, 7];
+                  if (!chkIsoWd || openDays.includes(chkIsoWd)) outClinicsCfg.push(c);
+                  else closedOutBySched.push(c);
+                });
+                const isOutCheck = effShift !== 'ในเวลา 08:00-16:00';
+                const expectedClinics = isOutCheck ? outClinicsCfg : inClinicsCfg;
 
                 const dayShiftRows = workloadsArr.filter((w: any) => {
                   const wd = normalizeDbDateServer(w.date);
@@ -4695,15 +4720,18 @@ async function createAppServer(): Promise<void> {
                 const missingLines = missingClinics.map((c, idx) => `${idx + 1}. ${c}`);
                 const offDutyList = Array.from(reportedOffDutySet);
                 sections.push(
-                  `📋 ตรวจสอบความครบถ้วนการรายงานภาระงาน ประจำ${formatThaiShortServer(targetCheckDate)} (${effShift}):\n` +
+                  `📋 ตรวจสอบความครบถ้วนการรายงานภาระงาน ประจำ${formatThaiShortServer(targetCheckDate)}${isOutCheck && outWeekdayLabel ? ` (${outWeekdayLabel})` : ''} (${effShift}):\n` +
                     `• รายงานแล้ว: ${reportedTotal}/${expectedClinics.length} หน่วยงาน` +
                     (reportedActiveSet.size > 0 ? ` (เปิดตรวจ ${reportedActiveSet.size}` : '') +
                     (offDutyList.length > 0 ? `${reportedActiveSet.size > 0 ? ', ' : ' ('}Off เวร ${offDutyList.length}` : '') +
                     (reportedActiveSet.size > 0 || offDutyList.length > 0 ? ')' : '') +
                     `\n` +
-                    (missingClinics.length === 0
-                      ? `✅ ส่งข้อมูลครบทุกหน่วยงานแล้วครับ!`
+                    (expectedClinics.length === 0
+                      ? `ℹ️ ไม่มีแผนกที่เปิดตรวจนอกเวลาตามตารางประจำสัปดาห์`
+                      : missingClinics.length === 0
+                      ? `✅ ส่งข้อมูลครบทุกหน่วยงานที่เปิดบริการแล้วครับ!`
                       : `⏳ ยังไม่ได้รายงาน (${missingClinics.length} หน่วยงาน):\n${missingLines.join('\n')}`) +
+                    (isOutCheck && closedOutBySched.length > 0 ? `\n🗓️ ปิดตามตารางประจำสัปดาห์: ${closedOutBySched.join(', ')}` : '') +
                     (offDutyList.length > 0 ? `\n🏖️ แจ้ง Off เวร/ปิดคลินิก: ${offDutyList.join(', ')}` : '')
                 );
               }

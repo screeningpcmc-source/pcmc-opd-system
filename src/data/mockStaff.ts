@@ -59,8 +59,10 @@ export const INITIAL_SETTINGS: SystemSettings = {
     'โสต ศอ นาสิก',
     'อายุรกรรม',
     'คลินิกหัวใจ',
-    'หน่วยคัดกรอง'
+    'หน่วยคัดกรอง',
+    'ศูนย์ปัญญาภิรมย์'
   ],
+  outTimeWeeklySchedule: {},
   premiumSubClinics: [...DEFAULT_PREMIUM_SUB_CLINICS],
   leaveTypes: [...LEAVE_TYPES],
   customHolidays: [],

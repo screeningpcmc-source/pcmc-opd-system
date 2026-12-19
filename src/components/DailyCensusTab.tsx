@@ -32,7 +32,12 @@ import {
 } from '../types';
 import { formatThaiFullDate, formatThaiShortDate, formatThaiDateTime, THAI_MONTHS, THAI_SHORT_MONTHS, getLocalTodayIso } from '../utils/thaiDate';
 import { isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
-import { buildDailyCensusLineMessage, getMissingInTimeClinicsForDate } from '../utils/lineReport';
+import {
+  buildDailyCensusLineMessage,
+  getMissingInTimeClinicsForDate,
+  getMissingOutTimeClinicsForDate,
+  buildOutTimeMissingClinicsAlert,
+} from '../utils/lineReport';
 import { downloadJpegDataUrl } from '../utils/exportImage';
 import { renderDailyCensusReportJpegDataUrl } from '../utils/censusJpegGenerator';
 import { exportEyeOutTimeReportLineJpeg } from '../utils/lineJpegExports';
@@ -149,6 +154,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     resolveLineSendFormat(settings?.lineSendFormat, settings?.lineSendAsImage)
   );
   const [copied, setCopied] = useState<boolean>(false);
+  const [copiedOutMissing, setCopiedOutMissing] = useState<boolean>(false);
   const [isSendingLine, setIsSendingLine] = useState<boolean>(false);
   const [isExportingJpeg, setIsExportingJpeg] = useState<boolean>(false);
   const [censusQuery, setCensusQuery] = useState<string>('');
@@ -440,16 +446,33 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         .flatMap((grp) => [...grp.poolRows, ...grp.subRows]);
 
       const exportWorkloads = [...displayedRegularWorkloads, ...filteredPremiumWorkloads];
+      const normShiftExp = normalizeWorkloadShiftStr(shiftFilter);
+      const isOutShiftExp =
+        normShiftExp === 'นอกเวลาเย็น 16:00-20:00' ||
+        normShiftExp === 'นอกเวลาวันหยุด 08:00-12:00';
       const includeMissingBanner =
-        !q && (shiftFilter === 'ALL' || normalizeWorkloadShiftStr(shiftFilter) === 'ในเวลา 08:00-16:00');
+        !q && (shiftFilter === 'ALL' || normShiftExp === 'ในเวลา 08:00-16:00' || isOutShiftExp);
       const missingInfo = includeMissingBanner
-        ? getMissingInTimeClinicsForDate({
-            workloads,
-            date,
-            inTimeClinics: settings?.inTimeClinics,
-            premiumSubClinics,
-          })
+        ? isOutShiftExp
+          ? getMissingOutTimeClinicsForDate({
+              workloads,
+              date,
+              shift: normShiftExp,
+              outTimeClinics: settings?.outTimeClinics,
+              outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
+              premiumSubClinics,
+            })
+          : getMissingInTimeClinicsForDate({
+              workloads,
+              date,
+              inTimeClinics: settings?.inTimeClinics,
+              premiumSubClinics,
+            })
         : null;
+      const missingOutWd =
+        isOutShiftExp && missingInfo && 'weekdayLabel' in missingInfo
+          ? missingInfo.weekdayLabel
+          : '';
 
       const { dataUrl } = renderDailyCensusReportJpegDataUrl({
         workloads: exportWorkloads,
@@ -463,6 +486,11 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
               missingInTimeClinics: missingInfo.missingClinics,
               reportedInTimeCount: missingInfo.reportedClinics.length,
               expectedInTimeCount: missingInfo.expectedClinics.length,
+              ...(isOutShiftExp
+                ? {
+                    missingSectionTitle: `⏳ แจ้งเตือนแผนกนอกเวลาที่ยังไม่รายงาน (${missingInfo.missingClinics.length} แผนก • รายงานแล้ว ${missingInfo.reportedClinics.length}/${missingInfo.expectedClinics.length} แผนกที่เปิด${missingOutWd}):`,
+                  }
+                : {}),
             }
           : {}),
       });
@@ -601,6 +629,47 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     document.body.removeChild(link);
   };
 
+  const normActiveShift = normalizeWorkloadShiftStr(shiftFilter);
+  const isViewingOutTimeShift =
+    normActiveShift === 'นอกเวลาเย็น 16:00-20:00' ||
+    normActiveShift === 'นอกเวลาวันหยุด 08:00-12:00';
+
+  const outTimeMissingInfo = useMemo(() => {
+    if (!isViewingOutTimeShift) return null;
+    return getMissingOutTimeClinicsForDate({
+      workloads,
+      date,
+      shift: normActiveShift,
+      outTimeClinics: settings?.outTimeClinics,
+      outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
+      premiumSubClinics,
+    });
+  }, [
+    isViewingOutTimeShift,
+    workloads,
+    date,
+    normActiveShift,
+    settings?.outTimeClinics,
+    settings?.outTimeWeeklySchedule,
+    premiumSubClinics,
+  ]);
+
+  const handleCopyOutTimeMissingAlert = () => {
+    if (!isViewingOutTimeShift) return;
+    const msg = buildOutTimeMissingClinicsAlert({
+      workloads,
+      date,
+      shift: normActiveShift,
+      outTimeClinics: settings?.outTimeClinics,
+      outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
+      premiumSubClinics,
+    });
+    navigator.clipboard.writeText(msg).then(() => {
+      setCopiedOutMissing(true);
+      setTimeout(() => setCopiedOutMissing(false), 2500);
+    });
+  };
+
   const currentLineMessage = useMemo(
     () =>
       buildDailyCensusLineMessage({
@@ -608,10 +677,20 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         date,
         shiftFilter,
         inTimeClinics: settings?.inTimeClinics,
+        outTimeClinics: settings?.outTimeClinics,
+        outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
         premiumSubClinics,
         includeClinicBreakdown: true,
       }),
-    [workloads, date, shiftFilter, settings?.inTimeClinics, premiumSubClinics]
+    [
+      workloads,
+      date,
+      shiftFilter,
+      settings?.inTimeClinics,
+      settings?.outTimeClinics,
+      settings?.outTimeWeeklySchedule,
+      premiumSubClinics,
+    ]
   );
 
   // Copy Summary text for LINE message
@@ -634,15 +713,28 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
             await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 300))]);
           }
           const includeMissingBanner =
-            shiftFilter === 'ALL' || normalizeWorkloadShiftStr(shiftFilter) === 'ในเวลา 08:00-16:00';
+            shiftFilter === 'ALL' || normActiveShift === 'ในเวลา 08:00-16:00' || isViewingOutTimeShift;
           const missingInfo = includeMissingBanner
-            ? getMissingInTimeClinicsForDate({
-                workloads,
-                date,
-                inTimeClinics: settings?.inTimeClinics,
-                premiumSubClinics,
-              })
+            ? isViewingOutTimeShift
+              ? getMissingOutTimeClinicsForDate({
+                  workloads,
+                  date,
+                  shift: normActiveShift,
+                  outTimeClinics: settings?.outTimeClinics,
+                  outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
+                  premiumSubClinics,
+                })
+              : getMissingInTimeClinicsForDate({
+                  workloads,
+                  date,
+                  inTimeClinics: settings?.inTimeClinics,
+                  premiumSubClinics,
+                })
             : null;
+          const missingOutWd =
+            isViewingOutTimeShift && missingInfo && 'weekdayLabel' in missingInfo
+              ? missingInfo.weekdayLabel
+              : '';
           imageDataUrl = renderDailyCensusReportJpegDataUrl({
             workloads: filteredWorkloads,
             date,
@@ -653,6 +745,11 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                   missingInTimeClinics: missingInfo.missingClinics,
                   reportedInTimeCount: missingInfo.reportedClinics.length,
                   expectedInTimeCount: missingInfo.expectedClinics.length,
+                  ...(isViewingOutTimeShift
+                    ? {
+                        missingSectionTitle: `⏳ แจ้งเตือนแผนกนอกเวลาที่ยังไม่รายงาน (${missingInfo.missingClinics.length} แผนก • รายงานแล้ว ${missingInfo.reportedClinics.length}/${missingInfo.expectedClinics.length} แผนกที่เปิด${missingOutWd}):`,
+                      }
+                    : {}),
                 }
               : {}),
           }).dataUrl;
@@ -1032,6 +1129,103 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Out-of-Hours Completeness Banner (Weekly Operating Schedule Aware, Hidden on Print) */}
+      {isViewingOutTimeShift && outTimeMissingInfo && (
+        <div
+          className={`no-print rounded-2xl border p-4 shadow-2xs transition-colors ${
+            outTimeMissingInfo.expectedClinics.length === 0
+              ? 'bg-slate-50 border-slate-200 text-slate-700'
+              : outTimeMissingInfo.missingClinics.length > 0
+              ? 'bg-amber-50/90 border-amber-300 text-amber-950'
+              : 'bg-emerald-50/90 border-emerald-300 text-emerald-950'
+          }`}
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              {outTimeMissingInfo.expectedClinics.length === 0 ? (
+                <Clock className="w-5 h-5 text-slate-500 shrink-0 mt-0.5" />
+              ) : outTimeMissingInfo.missingClinics.length > 0 ? (
+                <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              ) : (
+                <Check className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-bold">
+                  {outTimeMissingInfo.expectedClinics.length === 0 ? (
+                    <span>
+                      ไม่มีแผนกที่ตั้งค่าเปิดตรวจนอกเวลาใน{outTimeMissingInfo.weekdayLabel || 'วันนี้'} ({normActiveShift})
+                    </span>
+                  ) : outTimeMissingInfo.missingClinics.length > 0 ? (
+                    <span>
+                      แจ้งเตือนแผนกนอกเวลาที่ยังไม่รายงาน ({outTimeMissingInfo.missingClinics.length} แผนก) — รายงานแล้ว{' '}
+                      {outTimeMissingInfo.reportedClinics.length}/{outTimeMissingInfo.expectedClinics.length} แผนกที่เปิด
+                      {outTimeMissingInfo.weekdayLabel}
+                    </span>
+                  ) : (
+                    <span>
+                      รายงานภาระงานนอกเวลาครบแล้ว {outTimeMissingInfo.reportedClinics.length}/
+                      {outTimeMissingInfo.expectedClinics.length} แผนกที่เปิด{outTimeMissingInfo.weekdayLabel}
+                    </span>
+                  )}
+                  <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white/80 border border-current/15">
+                    {normActiveShift}
+                  </span>
+                </div>
+
+                {outTimeMissingInfo.missingClinics.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {outTimeMissingInfo.missingClinics.map((clinicName) => (
+                      <span
+                        key={clinicName}
+                        className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-white border border-amber-300 text-amber-900 shadow-2xs"
+                      >
+                        {clinicName}
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                {outTimeMissingInfo.offDutyClinics.length > 0 && (
+                  <p className="text-[11px] text-violet-800 font-medium pt-0.5">
+                    แผนกที่บันทึก Off เวร ({outTimeMissingInfo.offDutyClinics.length}):{' '}
+                    {outTimeMissingInfo.offDutyClinics.join(', ')}
+                  </p>
+                )}
+
+                {outTimeMissingInfo.closedByScheduleClinics.length > 0 && (
+                  <p className="text-[11px] text-gray-600 pt-0.5">
+                    ไม่ได้เปิดตามตารางประจำสัปดาห์ใน{outTimeMissingInfo.weekdayLabel || 'วันนี้'} (ไม่นำมาคิดเป็นยอดค้าง):{' '}
+                    <span className="font-medium text-gray-700">
+                      {outTimeMissingInfo.closedByScheduleClinics.join(', ')}
+                    </span>
+                  </p>
+                )}
+              </div>
+            </div>
+
+            {outTimeMissingInfo.missingClinics.length > 0 && (
+              <button
+                type="button"
+                onClick={handleCopyOutTimeMissingAlert}
+                className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white shadow-xs transition-colors cursor-pointer"
+              >
+                {copiedOutMissing ? (
+                  <>
+                    <Check className="w-3.5 h-3.5" />
+                    <span>คัดลอกแล้ว</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>คัดลอกแจ้งเตือน LINE</span>
+                  </>
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Main Census Report Sheet (Print A4 Landscape & JPEG Optimized) */}
       <div className="bg-white rounded-2xl shadow-xs border border-gray-200/90 p-4 sm:p-5 overflow-x-auto print:overflow-visible print:p-0 print:border-none print:shadow-none">

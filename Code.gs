@@ -69,7 +69,7 @@ var DEFAULT_IN_TIME_CLINICS = [
 
 var DEFAULT_OUT_TIME_CLINICS = [
   'ตรวจโรคทั่วไป', 'กุมารเวชกรรม', 'สูติ-นรีเวชกรรม', 'ศัลยกรรมกระดูก', 'ศัลยกรรม',
-  'จักษุวิทยา', 'โสต ศอ นาสิก', 'อายุรกรรม', 'คลินิกหัวใจ', 'หน่วยคัดกรอง'
+  'จักษุวิทยา', 'โสต ศอ นาสิก', 'อายุรกรรม', 'คลินิกหัวใจ', 'หน่วยคัดกรอง', 'ศูนย์ปัญญาภิรมย์'
 ];
 
 var DEFAULT_PREMIUM_SUB_CLINICS = [
@@ -165,6 +165,7 @@ function setupOpdDatabase() {
         ['Admin_Emails', 'screening.pcmc@gmail.com, admin.opd@pcmc.ac.th, headnurse@pcmc.ac.th'],
         ['In_Time_Clinics', DEFAULT_IN_TIME_CLINICS.join(', ')],
         ['Out_Time_Clinics', DEFAULT_OUT_TIME_CLINICS.join(', ')],
+        ['Out_Time_Weekly_Schedule', '{}'],
         ['Premium_Sub_Clinics', DEFAULT_PREMIUM_SUB_CLINICS.join(', ')],
         ['Leave_Types', DEFAULT_LEAVE_TYPES.join(', ')],
         ['Custom_Holidays', '[]'],
@@ -1615,6 +1616,10 @@ function writeSettingsToSheet_(settings, opts) {
   var resolvedExternalOtStaffPresets = Array.isArray(settings.externalOtStaffPresets)
     ? JSON.stringify(settings.externalOtStaffPresets)
     : (existingMap['External_OT_Staff_Presets'] || '[]');
+  var resolvedOutTimeWeeklySchedule =
+    settings.outTimeWeeklySchedule && typeof settings.outTimeWeeklySchedule === 'object'
+      ? JSON.stringify(settings.outTimeWeeklySchedule)
+      : (existingMap['Out_Time_Weekly_Schedule'] || '{}');
   var resolvedStaffEmployeeCodes = settings.staffEmployeeCodes
     ? JSON.stringify(settings.staffEmployeeCodes)
     : (existingMap['Staff_Employee_Codes'] || '');
@@ -1652,6 +1657,7 @@ function writeSettingsToSheet_(settings, opts) {
     ['Work_Days', String(settings.workDays || 245)],
     ['In_Time_Clinics', Array.isArray(settings.inTimeClinics) ? settings.inTimeClinics.join(', ') : DEFAULT_IN_TIME_CLINICS.join(', ')],
     ['Out_Time_Clinics', Array.isArray(settings.outTimeClinics) ? settings.outTimeClinics.join(', ') : DEFAULT_OUT_TIME_CLINICS.join(', ')],
+    ['Out_Time_Weekly_Schedule', resolvedOutTimeWeeklySchedule],
     ['Premium_Sub_Clinics', Array.isArray(settings.premiumSubClinics) ? settings.premiumSubClinics.join(', ') : DEFAULT_PREMIUM_SUB_CLINICS.join(', ')],
     ['Leave_Types', Array.isArray(settings.leaveTypes) ? settings.leaveTypes.join(', ') : DEFAULT_LEAVE_TYPES.join(', ')],
     ['Custom_Holidays', JSON.stringify(settings.customHolidays || [])],
@@ -3697,6 +3703,7 @@ function mergeSupabaseSystemSettingsIntoMapGas_(baseMap, sVal) {
   if (sVal.workDays !== undefined) out['Work_Days'] = String(sVal.workDays);
   if (Array.isArray(sVal.inTimeClinics) && sVal.inTimeClinics.length > 0) out['In_Time_Clinics'] = sVal.inTimeClinics.join(', ');
   if (Array.isArray(sVal.outTimeClinics) && sVal.outTimeClinics.length > 0) out['Out_Time_Clinics'] = sVal.outTimeClinics.join(', ');
+  if (sVal.outTimeWeeklySchedule && typeof sVal.outTimeWeeklySchedule === 'object') out['Out_Time_Weekly_Schedule'] = JSON.stringify(sVal.outTimeWeeklySchedule);
   if (Array.isArray(sVal.premiumSubClinics) && sVal.premiumSubClinics.length > 0) out['Premium_Sub_Clinics'] = sVal.premiumSubClinics.join(', ');
   if (Array.isArray(sVal.leaveTypes) && sVal.leaveTypes.length > 0) out['Leave_Types'] = sVal.leaveTypes.join(', ');
   if (Array.isArray(sVal.customHolidays)) out['Custom_Holidays'] = JSON.stringify(sVal.customHolidays);
@@ -4350,6 +4357,116 @@ function getMissingInTimeClinicsForDateGas_(targetDate, settingsMap, liveDb) {
   };
 }
 
+function parseOutTimeWeeklyScheduleGas_(raw) {
+  var obj = raw;
+  if (typeof raw === 'string') {
+    var trimmed = raw.trim();
+    if (!trimmed) return {};
+    try { obj = JSON.parse(trimmed); } catch (e) { return {}; }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  var out = {};
+  Object.keys(obj).forEach(function(k) {
+    var ck = String(k || '').replace(/\s+/g, ' ').trim();
+    var arr = obj[k];
+    if (!ck || !Array.isArray(arr)) return;
+    var days = [];
+    arr.forEach(function(d) {
+      var n = Number(d);
+      if (Math.floor(n) === n && n >= 1 && n <= 7 && days.indexOf(n) === -1) days.push(n);
+    });
+    days.sort(function(a, b) { return a - b; });
+    out[ck] = days;
+  });
+  return out;
+}
+
+function getIsoWeekdayFromDateGas_(isoDate) {
+  var m = String(isoDate || '').trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (!m) return null;
+  var jsDay = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))).getUTCDay();
+  return jsDay === 0 ? 7 : jsDay;
+}
+
+function getThaiWeekdayLabelGas_(isoWeekday) {
+  var names = ['', 'วันจันทร์', 'วันอังคาร', 'วันพุธ', 'วันพฤหัสบดี', 'วันศุกร์', 'วันเสาร์', 'วันอาทิตย์'];
+  return names[isoWeekday] || '';
+}
+
+function getExpectedOutTimeClinicsForDateGas_(targetDate, settingsMap) {
+  var rawOut = String((settingsMap && settingsMap['Out_Time_Clinics']) || '').split(',').map(function(s) {
+    return s.replace(/\s+/g, ' ').trim();
+  }).filter(Boolean);
+  var base = rawOut.length > 0 ? rawOut : DEFAULT_OUT_TIME_CLINICS.slice();
+  var premRaw = String((settingsMap && settingsMap['Premium_Sub_Clinics']) || DEFAULT_PREMIUM_SUB_CLINICS.join(', '));
+  var premSubs = premRaw.split(',').map(function(s) { return s.replace(/\s+/g, ' ').trim(); }).filter(Boolean);
+  var sched = parseOutTimeWeeklyScheduleGas_(settingsMap && settingsMap['Out_Time_Weekly_Schedule']);
+  var wd = getIsoWeekdayFromDateGas_(targetDate);
+  var seen = {};
+  var openClinics = [];
+  var closedClinics = [];
+  base.forEach(function(rawName) {
+    var nm = String(rawName || '').replace(/\s+/g, ' ').trim();
+    if (!nm || isExcludedFromMissingReportGas_(nm)) return;
+    var canonical = (
+      nm === 'ศูนย์ปัญญาภิรมย์' ||
+      nm === 'คลินิกพิเศษ PREMIUM' ||
+      nm.indexOf('ศูนย์ปัญญาภิรมย์') === 0 ||
+      /-Premium$/i.test(nm) ||
+      premSubs.indexOf(nm) !== -1
+    ) ? 'ศูนย์ปัญญาภิรมย์' : nm;
+    if (seen[canonical]) return;
+    seen[canonical] = true;
+    var hasCustom = Object.prototype.hasOwnProperty.call(sched, canonical);
+    var isOpen = !hasCustom || !wd || sched[canonical].indexOf(wd) !== -1;
+    if (isOpen) openClinics.push(canonical);
+    else closedClinics.push(canonical);
+  });
+  return {
+    openClinics: openClinics,
+    closedClinics: closedClinics,
+    weekday: wd,
+    weekdayLabel: getThaiWeekdayLabelGas_(wd)
+  };
+}
+
+function getMissingOutTimeClinicsForDateGas_(targetDate, shiftNorm, settingsMap, liveDb) {
+  var normDate = normalizeSheetDateGas_(targetDate) || String(targetDate || '').trim();
+  var exp = getExpectedOutTimeClinicsForDateGas_(normDate, settingsMap);
+  var premRaw = String((settingsMap && settingsMap['Premium_Sub_Clinics']) || DEFAULT_PREMIUM_SUB_CLINICS.join(', '));
+  var premSubs = premRaw.split(',').map(function(s) { return normGasKeyText_(s); }).filter(Boolean);
+
+  var wlData = liveDb ? liveDb.getWorkloadData() : getLiveDatabaseForBotGas_(settingsMap, true).getWorkloadData();
+  var hasId = wlData.headers[0] === 'Record_ID';
+  var off = hasId ? 1 : 0;
+  var reportedMap = {};
+
+  wlData.rows.forEach(function(r) {
+    var d = normalizeSheetDateGas_(r[off]);
+    var sh = normGasKeyText_(r[off + 1]);
+    var cl = normGasKeyText_(r[off + 2]);
+    if (!d || !cl) return;
+    if (d !== normDate || sh !== shiftNorm) return;
+    var clinicGroup = normGasKeyText_(r[off + 15]);
+    var recordType = String(r[off + 17] || '').trim().toUpperCase();
+    var isPrem = recordType === 'PREMIUM_POOL' || recordType === 'PREMIUM_SUB' ||
+      clinicGroup === 'ศูนย์ปัญญาภิรมย์' || clinicGroup === 'คลินิกพิเศษ PREMIUM' ||
+      cl.indexOf('ศูนย์ปัญญาภิรมย์') === 0 || /-Premium$/i.test(cl) || premSubs.indexOf(cl) !== -1;
+    var canonical = isPrem ? 'ศูนย์ปัญญาภิรมย์' : cl;
+    reportedMap[canonical] = true;
+  });
+
+  var reportedClinics = exp.openClinics.filter(function(c) { return Boolean(reportedMap[c]); });
+  var missingClinics = exp.openClinics.filter(function(c) { return !reportedMap[c]; });
+  return {
+    expectedClinics: exp.openClinics,
+    closedClinics: exp.closedClinics,
+    reportedClinics: reportedClinics,
+    missingClinics: missingClinics,
+    weekdayLabel: exp.weekdayLabel
+  };
+}
+
 function buildInTimeMissingClinicsAlertGas_(targetDate, settingsMap, liveDb) {
   var info = getMissingInTimeClinicsForDateGas_(targetDate, settingsMap, liveDb);
   if (!info.missingClinics || info.missingClinics.length === 0) return '';
@@ -4595,6 +4712,15 @@ function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap, l
     if (missingInfoGas.missingClinics.length > 0) {
       missingInTimeSection = '\n──────────────────\n⏳ แผนกที่ยังไม่รายงาน (' + missingInfoGas.missingClinics.length + ' แผนก):\n' +
         missingInfoGas.missingClinics.map(function(c, idx) { return (idx + 1) + '. ' + c; }).join('\n');
+    }
+  } else if (shiftTarget === 'นอกเวลาเย็น 16:00-20:00' || shiftTarget === 'นอกเวลาวันหยุด 08:00-12:00') {
+    var missingOutGas = getMissingOutTimeClinicsForDateGas_(normTargetDate, shiftTarget, settingsMap, activeLiveDb);
+    if (missingOutGas.missingClinics.length > 0) {
+      var closedOutNote = missingOutGas.closedClinics.length > 0
+        ? '\n(ปิดตามตารางสัปดาห์ ' + missingOutGas.closedClinics.length + ' แผนก)'
+        : '';
+      missingInTimeSection = '\n──────────────────\n⏳ แผนกนอกเวลาที่ยังไม่รายงาน (' + missingOutGas.missingClinics.length + '/' + missingOutGas.expectedClinics.length + ' แผนกที่เปิด' + (missingOutGas.weekdayLabel || '') + '):\n' +
+        missingOutGas.missingClinics.map(function(c, idx) { return (idx + 1) + '. ' + c; }).join('\n') + closedOutNote;
     }
   }
 
@@ -6374,12 +6500,9 @@ function handleLineWebhookEvents_(events) {
       var premCheckSubs = String(settingsMap['Premium_Sub_Clinics'] || DEFAULT_PREMIUM_SUB_CLINICS.join(', '))
         .split(',').map(function(s) { return normGasKeyText_(s); }).filter(Boolean);
       var inClinicsCfg = getExpectedInTimeClinicsGas_(settingsMap);
-      var outClinicsRaw = String(settingsMap['Out_Time_Clinics'] || '').split(',').map(function(s) { return normGasKeyText_(s); }).filter(function(s) {
-        return Boolean(s) && !isExcludedFromMissingReportGas_(s);
-      });
-      var outClinicsCfg = outClinicsRaw.length > 0 ? outClinicsRaw.slice() : DEFAULT_OUT_TIME_CLINICS.filter(function(c) {
-        return !isExcludedFromMissingReportGas_(c);
-      });
+      var outExpObj = getExpectedOutTimeClinicsForDateGas_(targetCheckDate, settingsMap);
+      var outClinicsCfg = outExpObj.openClinics;
+      var closedOutBySched = (effShiftNorm !== 'ในเวลา 08:00-16:00') ? outExpObj.closedClinics : [];
       var expectedClinics = (effShiftNorm === 'ในเวลา 08:00-16:00') ? inClinicsCfg : outClinicsCfg;
 
       var wlChk = getWlDataGas();
@@ -6417,15 +6540,20 @@ function handleLineWebhookEvents_(events) {
       var reportedTotal = expectedClinics.length - missingClinics.length;
       var missingLines = missingClinics.map(function(c, idx) { return (idx + 1) + '. ' + c; });
       replySections.push(
-        '📋 ตรวจสอบความครบถ้วนการรายงานภาระงาน ประจำ' + formatShortThaiDate(targetCheckDate) + ' (' + effShift + '):\n' +
+        '📋 ตรวจสอบความครบถ้วนการรายงานภาระงาน ประจำ' + formatShortThaiDate(targetCheckDate) +
+        (effShiftNorm !== 'ในเวลา 08:00-16:00' && outExpObj.weekdayLabel ? ' (' + outExpObj.weekdayLabel + ')' : '') +
+        ' (' + effShift + '):\n' +
         '• รายงานแล้ว: ' + reportedTotal + '/' + expectedClinics.length + ' หน่วยงาน' +
         ((reportedActCnt > 0 || offDutyKeys.length > 0)
           ? (' (' + (reportedActCnt > 0 ? 'เปิดตรวจ ' + reportedActCnt : '') +
             (offDutyKeys.length > 0 ? (reportedActCnt > 0 ? ', ' : '') + 'Off เวร ' + offDutyKeys.length : '') + ')')
           : '') + '\n' +
-        (missingClinics.length === 0
-          ? '✅ ส่งข้อมูลครบทุกหน่วยงานแล้วครับ!'
+        (expectedClinics.length === 0
+          ? 'ℹ️ ไม่มีแผนกที่เปิดตรวจนอกเวลาตามตารางประจำสัปดาห์'
+          : missingClinics.length === 0
+          ? '✅ ส่งข้อมูลครบทุกหน่วยงานที่เปิดบริการแล้วครับ!'
           : ('⏳ ยังไม่ได้รายงาน (' + missingClinics.length + ' หน่วยงาน):\n' + missingLines.join('\n'))) +
+        (closedOutBySched.length > 0 ? '\n🗓️ ปิดตามตารางประจำสัปดาห์: ' + closedOutBySched.join(', ') : '') +
         (offDutyKeys.length > 0 ? '\n🏖️ แจ้ง Off เวร/ปิดคลินิก: ' + offDutyKeys.join(', ') : '')
       );
     }

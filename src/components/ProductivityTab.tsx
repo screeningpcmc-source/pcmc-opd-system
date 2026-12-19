@@ -44,11 +44,18 @@ import {
   normalizeWorkloadUnitName,
   normalizeStaffNameKey,
   isExternalOpdOtRecord,
+  getOutTimeClinicOperatingDays,
+  isOutTimeClinicOpenOnDate,
+  formatOutTimeOperatingDaysShort,
+  getThaiWeekdayNameFromDate,
 } from '../types';
 import { ThaiMonthInput } from './ThaiDateInput';
 import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso, getLocalTodayIso } from '../utils/thaiDate';
 import { getHolidaysForYear, isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
-import { getExpectedInTimeClinicsForCompleteness } from '../utils/lineReport';
+import {
+  getExpectedInTimeClinicsForCompleteness,
+  getCanonicalOutTimeClinicsList,
+} from '../utils/lineReport';
 import { exportElementAsJpeg } from '../utils/exportImage';
 import { exportEyeOutTimeReportLineJpeg } from '../utils/lineJpegExports';
 import {
@@ -130,6 +137,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   const [missingReportViewMode, setMissingReportViewMode] = useState<'byClinic' | 'byDate'>('byClinic');
   const [showOnlyIncompleteClinics, setShowOnlyIncompleteClinics] = useState<boolean>(true);
   const [copiedMissingSummary, setCopiedMissingSummary] = useState<boolean>(false);
+  const [outMissingViewMode, setOutMissingViewMode] = useState<'byClinic' | 'byDate'>('byClinic');
+  const [showOnlyIncompleteOutClinics, setShowOnlyIncompleteOutClinics] = useState<boolean>(true);
+  const [copiedOutMissingSummary, setCopiedOutMissingSummary] = useState<boolean>(false);
   const [isExportingJpeg, setIsExportingJpeg] = useState<boolean>(false);
   const [eyeNaMappingMode, setEyeNaMappingMode] = useState<EyeNaMappingMode>('auto');
   const [includeEyeInPrint, setIncludeEyeInPrint] = useState<boolean>(true);
@@ -273,6 +283,159 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     navigator.clipboard.writeText(`${header}\n──────────────────\n${body}`).then(() => {
       setCopiedMissingSummary(true);
       setTimeout(() => setCopiedMissingSummary(false), 2500);
+    });
+  };
+
+  // After-hours completeness audit across all elapsed calendar days in selectedMonth (respects per-clinic Mon-Sun schedule)
+  const outTimeMissingReport = useMemo(() => {
+    const customHols = settings.customHolidays || [];
+    const schedule = settings.outTimeWeeklySchedule;
+    const allOutClinics = getCanonicalOutTimeClinicsList(outTimeClinics, premiumSubClinics);
+    const todayIso = getLocalTodayIso();
+    const mMatch = (selectedMonth || '').match(/^(\d{4})-(\d{2})$/);
+    if (!mMatch) {
+      return {
+        allOutClinics,
+        elapsedDays: [] as Array<{ date: string; shift: string; weekdayLabel: string }>,
+        byClinic: [] as Array<{
+          clinic: string;
+          openDaysLabel: string;
+          expectedDays: number;
+          reportedDays: number;
+          missingDates: string[];
+          completionPct: number;
+        }>,
+        byDate: [] as Array<{
+          date: string;
+          shift: string;
+          weekdayLabel: string;
+          expectedCount: number;
+          reportedCount: number;
+          missingClinics: string[];
+          closedCount: number;
+        }>,
+        incompleteClinicsCount: 0,
+        completeClinicsCount: allOutClinics.length,
+        totalMissingSlots: 0,
+      };
+    }
+
+    const year = Number(mMatch[1]);
+    const month = Number(mMatch[2]);
+    const daysInMonth = new Date(year, month, 0).getDate();
+    const elapsedDays: Array<{ date: string; shift: string; weekdayLabel: string }> = [];
+    for (let day = 1; day <= daysInMonth; day++) {
+      const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      if (iso > todayIso) break;
+      const shift = isWeekendOrThaiHoliday(iso, customHols)
+        ? 'นอกเวลาวันหยุด 08:00-12:00'
+        : 'นอกเวลาเย็น 16:00-20:00';
+      elapsedDays.push({
+        date: iso,
+        shift,
+        weekdayLabel: getThaiWeekdayNameFromDate(iso),
+      });
+    }
+
+    const reportedByDateShift = new Map<string, Set<string>>();
+    elapsedDays.forEach((d) => reportedByDateShift.set(`${d.date}|${d.shift}`, new Set<string>()));
+
+    workloads.forEach((w) => {
+      const wDate = normalizeWorkloadDateStr(w.date);
+      const wShift = normalizeWorkloadShiftStr(w.shift);
+      const key = `${wDate}|${wShift}`;
+      if (!reportedByDateShift.has(key)) return;
+      const unit = isPremiumWorkloadRecord(w, premiumSubClinics)
+        ? PREMIUM_CLINIC_GROUP
+        : normalizeWorkloadUnitName(w.clinic).replace(/\s+/g, ' ').trim();
+      if (!unit) return;
+      reportedByDateShift.get(key)!.add(unit);
+    });
+
+    const byDate = elapsedDays.map((d) => {
+      const repSet = reportedByDateShift.get(`${d.date}|${d.shift}`) || new Set<string>();
+      const openList = allOutClinics.filter((c) => isOutTimeClinicOpenOnDate(c, d.date, schedule));
+      const missingClinics = openList.filter((c) => !repSet.has(c));
+      return {
+        date: d.date,
+        shift: d.shift,
+        weekdayLabel: d.weekdayLabel,
+        expectedCount: openList.length,
+        reportedCount: openList.length - missingClinics.length,
+        missingClinics,
+        closedCount: allOutClinics.length - openList.length,
+      };
+    });
+
+    const byClinic = allOutClinics
+      .map((clinic) => {
+        const openDays = getOutTimeClinicOperatingDays(clinic, schedule);
+        const missingDates: string[] = [];
+        let expectedDays = 0;
+        elapsedDays.forEach((d) => {
+          if (!isOutTimeClinicOpenOnDate(clinic, d.date, schedule)) return;
+          expectedDays += 1;
+          const repSet = reportedByDateShift.get(`${d.date}|${d.shift}`);
+          if (!repSet || !repSet.has(clinic)) {
+            missingDates.push(d.date);
+          }
+        });
+        const reportedDays = expectedDays - missingDates.length;
+        const completionPct = expectedDays > 0 ? (reportedDays / expectedDays) * 100 : 100;
+        return {
+          clinic,
+          openDaysLabel: formatOutTimeOperatingDaysShort(openDays),
+          expectedDays,
+          reportedDays,
+          missingDates,
+          completionPct,
+        };
+      })
+      .sort((a, b) => {
+        if (b.missingDates.length !== a.missingDates.length) {
+          return b.missingDates.length - a.missingDates.length;
+        }
+        return a.clinic.localeCompare(b.clinic, 'th');
+      });
+
+    const incompleteClinicsCount = byClinic.filter((c) => c.missingDates.length > 0).length;
+    const totalMissingSlots = byClinic.reduce((sum, c) => sum + c.missingDates.length, 0);
+
+    return {
+      allOutClinics,
+      elapsedDays,
+      byClinic,
+      byDate,
+      incompleteClinicsCount,
+      completeClinicsCount: allOutClinics.length - incompleteClinicsCount,
+      totalMissingSlots,
+    };
+  }, [
+    workloads,
+    selectedMonth,
+    outTimeClinics,
+    premiumSubClinics,
+    settings.customHolidays,
+    settings.outTimeWeeklySchedule,
+  ]);
+
+  const handleCopyOutTimeMissingSummary = () => {
+    const incompleteRows = outTimeMissingReport.byClinic.filter((c) => c.missingDates.length > 0);
+    const header = `⏳ สรุปแผนกที่รายงานภาระงานนอกเวลายังไม่ครบ (ตามตารางเปิดบริการ จ.–อา.)\nประจำเดือน ${officialReportMeta?.monthLabel || selectedMonth} (ตรวจ ${outTimeMissingReport.elapsedDays.length} วัน)`;
+    const body =
+      incompleteRows.length === 0
+        ? '✅ ทุกแผนกนอกเวลารายงานครบตามวันที่เปิดให้บริการแล้ว'
+        : incompleteRows
+            .map(
+              (item, idx) =>
+                `${idx + 1}. ${item.clinic} [${item.openDaysLabel}] (ขาด ${item.missingDates.length} วัน): ${item.missingDates
+                  .map((d) => formatThaiShortDate(d))
+                  .join(', ')}`
+            )
+            .join('\n');
+    navigator.clipboard.writeText(`${header}\n──────────────────\n${body}`).then(() => {
+      setCopiedOutMissingSummary(true);
+      setTimeout(() => setCopiedOutMissingSummary(false), 2500);
     });
   };
 
@@ -3786,6 +3949,279 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                           </div>
                         ) : (
                           <span className="text-[11px] text-emerald-700 font-medium">รายงานครบแล้วทุกแผนก</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Incomplete Out-Time Workload Reporting Audit (Respects per-clinic Mon-Sun weekly schedule) */}
+      <div className="no-print bg-white rounded-2xl shadow-xs border border-teal-200/90 p-5 space-y-4">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-teal-100 pb-3.5">
+          <div className="flex items-start gap-2.5">
+            <div
+              className={`p-2 rounded-xl shrink-0 ${
+                outTimeMissingReport.incompleteClinicsCount > 0
+                  ? 'bg-teal-100 text-teal-800'
+                  : 'bg-emerald-100 text-emerald-800'
+              }`}
+            >
+              <Clock className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-xs sm:text-sm font-bold text-gray-900">
+                รายงานแผนกที่รายงานภาระงานนอกเวลายังไม่ครบ (ตามตารางเปิดบริการประจำสัปดาห์ จ.–อา.)
+              </h3>
+              <p className="text-[11px] text-gray-500 mt-0.5">
+                ตรวจเฉพาะวันที่แผนกเปิดให้บริการตามที่ตั้งค่าในหน้าผู้ดูแลระบบ • วันธรรมดาตรวจกะเย็น 16:00-20:00 น. / วันหยุดตรวจกะ 08:00-12:00 น.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-gray-300 bg-slate-50 p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => setOutMissingViewMode('byClinic')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                  outMissingViewMode === 'byClinic'
+                    ? 'bg-white text-teal-900 shadow-2xs border border-gray-200'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                มุมมองตามแผนก
+              </button>
+              <button
+                type="button"
+                onClick={() => setOutMissingViewMode('byDate')}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors cursor-pointer ${
+                  outMissingViewMode === 'byDate'
+                    ? 'bg-white text-teal-900 shadow-2xs border border-gray-200'
+                    : 'text-gray-600 hover:text-gray-900'
+                }`}
+              >
+                มุมมองตามวันที่
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setShowOnlyIncompleteOutClinics((v) => !v)}
+              className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors cursor-pointer ${
+                showOnlyIncompleteOutClinics
+                  ? 'bg-teal-50 text-teal-900 border-teal-300'
+                  : 'bg-white text-gray-700 border-gray-300 hover:bg-slate-50'
+              }`}
+            >
+              {showOnlyIncompleteOutClinics ? 'เฉพาะรายการที่ยังไม่ครบ' : 'แสดงทุกแผนก/ทุกวัน'}
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCopyOutTimeMissingSummary}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-800 hover:bg-teal-700 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+            >
+              {copiedOutMissingSummary ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>คัดลอกสรุปแล้ว</span>
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>คัดลอกสรุปแจ้งเตือน</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+
+        {/* Summary KPI Strip */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-slate-600">วันที่ตรวจสอบทั้งหมด</div>
+            <div className="text-lg font-extrabold text-slate-900">
+              {outTimeMissingReport.elapsedDays.length}{' '}
+              <span className="text-[11px] font-normal text-slate-500">วัน</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-emerald-800">ส่งครบตามตารางเปิด</div>
+            <div className="text-lg font-extrabold text-emerald-950">
+              {outTimeMissingReport.completeClinicsCount}{' '}
+              <span className="text-[11px] font-normal text-emerald-700">
+                / {outTimeMissingReport.allOutClinics.length} แผนก
+              </span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-amber-800">แผนกนอกเวลาที่ค้างส่ง</div>
+            <div className="text-lg font-extrabold text-amber-950">
+              {outTimeMissingReport.incompleteClinicsCount}{' '}
+              <span className="text-[11px] font-normal text-amber-700">แผนก</span>
+            </div>
+          </div>
+          <div className="rounded-xl border border-teal-200 bg-teal-50/70 px-3 py-2">
+            <div className="text-[10.5px] font-semibold text-teal-800">รวมวันค้างรายงานทั้งหมด</div>
+            <div className="text-lg font-extrabold text-teal-950">
+              {outTimeMissingReport.totalMissingSlots}{' '}
+              <span className="text-[11px] font-normal text-teal-700">ครั้ง-วัน</span>
+            </div>
+          </div>
+        </div>
+
+        {outTimeMissingReport.elapsedDays.length === 0 ? (
+          <div className="py-6 text-center text-xs text-gray-500 bg-slate-50 rounded-xl border border-dashed border-gray-200">
+            ยังไม่มีวันที่ผ่านมาในเดือนที่เลือก
+          </div>
+        ) : outTimeMissingReport.incompleteClinicsCount === 0 && showOnlyIncompleteOutClinics ? (
+          <div className="py-5 px-4 text-center text-xs font-semibold text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span>
+              ทุกแผนกนอกเวลา ({outTimeMissingReport.allOutClinics.length} แผนก) รายงานครบตามตารางเปิดให้บริการแล้ว!
+            </span>
+          </div>
+        ) : outMissingViewMode === 'byClinic' ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border border-gray-200 rounded-xl overflow-hidden">
+              <thead className="bg-slate-50 text-slate-700 font-semibold border-b border-gray-200">
+                <tr>
+                  <th className="py-2 px-2.5 w-10 text-center">#</th>
+                  <th className="py-2 px-3 whitespace-nowrap">แผนกนอกเวลา (วันเปิด/สัปดาห์)</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">รายงานแล้ว / วันที่เปิด</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">ค้างรายงาน</th>
+                  <th className="py-2 px-3">วันที่ยังไม่รายงาน</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {(showOnlyIncompleteOutClinics
+                  ? outTimeMissingReport.byClinic.filter((c) => c.missingDates.length > 0)
+                  : outTimeMissingReport.byClinic
+                ).map((item, idx) => {
+                  const hasMissing = item.missingDates.length > 0;
+                  return (
+                    <tr
+                      key={item.clinic}
+                      className={hasMissing ? 'bg-amber-50/35 hover:bg-amber-50/60 align-top' : 'bg-emerald-50/20 align-top'}
+                    >
+                      <td className="py-2 px-2.5 text-center text-gray-500 font-semibold">{idx + 1}</td>
+                      <td className="py-2 px-3 font-bold text-gray-900 whitespace-nowrap">
+                        <div>{item.clinic}</div>
+                        <div className="text-[10px] font-medium text-teal-700">
+                          เปิด: {item.openDaysLabel}
+                        </div>
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        <span className="font-bold text-slate-800">{item.reportedDays}</span>
+                        <span className="text-gray-400"> / {item.expectedDays} วัน</span>
+                        <span className="ml-1.5 text-[10px] text-gray-500">
+                          ({item.completionPct.toFixed(0)}%)
+                        </span>
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        {hasMissing ? (
+                          <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px]">
+                            ขาด {item.missingDates.length} วัน
+                          </span>
+                        ) : (
+                          <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[11px]">
+                            ครบแล้ว
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        {hasMissing ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {item.missingDates.map((d) => (
+                              <span
+                                key={d}
+                                className="inline-block px-2 py-0.5 rounded-md bg-white border border-amber-200 text-amber-900 text-[11px] font-medium"
+                              >
+                                {formatThaiShortDate(d)}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-emerald-700 font-medium">
+                            {item.expectedDays === 0 ? 'ไม่ได้กำหนดวันเปิดตรวจ' : 'รายงานครบตามตารางแล้ว'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border border-gray-200 rounded-xl overflow-hidden">
+              <thead className="bg-slate-50 text-slate-700 font-semibold border-b border-gray-200">
+                <tr>
+                  <th className="py-2 px-3 whitespace-nowrap">วันที่ / กะนอกเวลา</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">รายงานแล้ว / เปิด</th>
+                  <th className="py-2 px-2.5 text-center whitespace-nowrap">ยังไม่รายงาน</th>
+                  <th className="py-2 px-3">รายชื่อแผนกที่เปิดแต่ยังไม่รายงาน</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {(showOnlyIncompleteOutClinics
+                  ? outTimeMissingReport.byDate.filter((d) => d.missingClinics.length > 0)
+                  : outTimeMissingReport.byDate
+                ).map((dayItem) => {
+                  const hasMissing = dayItem.missingClinics.length > 0;
+                  return (
+                    <tr
+                      key={dayItem.date}
+                      className={hasMissing ? 'bg-amber-50/35 hover:bg-amber-50/60 align-top' : 'bg-emerald-50/20 align-top'}
+                    >
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <div className="font-bold text-gray-900">
+                          {formatThaiShortDate(dayItem.date)}{' '}
+                          <span className="text-[10.5px] font-medium text-teal-700">
+                            ({dayItem.weekdayLabel})
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-gray-500">{dayItem.shift}</div>
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap font-semibold text-slate-800">
+                        {dayItem.reportedCount} / {dayItem.expectedCount}
+                        {dayItem.closedCount > 0 && (
+                          <div className="text-[10px] font-normal text-gray-400">
+                            ปิดตามตาราง {dayItem.closedCount}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-2 px-2.5 text-center whitespace-nowrap">
+                        {hasMissing ? (
+                          <span className="inline-block px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 font-bold text-[11px]">
+                            {dayItem.missingClinics.length} แผนก
+                          </span>
+                        ) : (
+                          <span className="inline-block px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 font-bold text-[11px]">
+                            ครบทุกแผนก
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 px-3">
+                        {hasMissing ? (
+                          <div className="flex flex-wrap gap-1.5">
+                            {dayItem.missingClinics.map((c) => (
+                              <span
+                                key={c}
+                                className="inline-block px-2 py-0.5 rounded-md bg-white border border-amber-200 text-amber-900 text-[11px] font-medium"
+                              >
+                                {c}
+                              </span>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[11px] text-emerald-700 font-medium">รายงานครบแล้วทุกแผนกที่เปิด</span>
                         )}
                       </td>
                     </tr>

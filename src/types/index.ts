@@ -620,6 +620,7 @@ export interface SystemSettings {
   isUnlinked?: boolean;
   inTimeClinics?: string[];
   outTimeClinics?: string[];
+  outTimeWeeklySchedule?: Record<string, IsoWeekday[]>;
   premiumSubClinics?: string[];
   leaveTypes?: string[];
   customHolidays?: CustomHoliday[];
@@ -655,6 +656,119 @@ export interface SystemSettings {
   supabaseLastSyncedAt?: string;
   // Remembered Frequent External / Guest OT Staff (Synced across machines)
   externalOtStaffPresets?: ExternalOtStaffPreset[];
+}
+
+export type IsoWeekday = 1 | 2 | 3 | 4 | 5 | 6 | 7; // 1 = จันทร์ ... 7 = อาทิตย์
+
+export const ALL_ISO_WEEKDAYS: IsoWeekday[] = [1, 2, 3, 4, 5, 6, 7];
+
+export const WEEKDAY_OPTIONS: ReadonlyArray<{
+  day: IsoWeekday;
+  short: string;
+  label: string;
+}> = [
+  { day: 1, short: 'จ', label: 'จันทร์' },
+  { day: 2, short: 'อ', label: 'อังคาร' },
+  { day: 3, short: 'พ', label: 'พุธ' },
+  { day: 4, short: 'พฤ', label: 'พฤหัสบดี' },
+  { day: 5, short: 'ศ', label: 'ศุกร์' },
+  { day: 6, short: 'ส', label: 'เสาร์' },
+  { day: 7, short: 'อา', label: 'อาทิตย์' },
+];
+
+export function normalizeOutTimeWeeklySchedule(
+  raw: unknown
+): Record<string, IsoWeekday[]> {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+  const out: Record<string, IsoWeekday[]> = {};
+  Object.entries(obj as Record<string, unknown>).forEach(([clinicKey, val]) => {
+    const cleanKey = String(clinicKey || '').replace(/\s+/g, ' ').trim();
+    if (!cleanKey || !Array.isArray(val)) return;
+    const validDays = Array.from(
+      new Set(
+        val
+          .map((d) => Number(d))
+          .filter((d): d is IsoWeekday => Number.isInteger(d) && d >= 1 && d <= 7)
+      )
+    ).sort((a, b) => a - b);
+    out[cleanKey] = validDays;
+  });
+  return out;
+}
+
+export function getIsoWeekdayFromDate(isoDate: string): IsoWeekday | null {
+  const m = String(isoDate || '').trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  if (!y || mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  const jsDay = new Date(Date.UTC(y, mo - 1, d)).getUTCDay(); // 0=Sun..6=Sat
+  return (jsDay === 0 ? 7 : jsDay) as IsoWeekday;
+}
+
+export function getThaiWeekdayNameFromDate(isoDate: string): string {
+  const wd = getIsoWeekdayFromDate(isoDate);
+  if (!wd) return '';
+  const match = WEEKDAY_OPTIONS.find((w) => w.day === wd);
+  return match ? `วัน${match.label}` : '';
+}
+
+export function getOutTimeClinicOperatingDays(
+  clinicName: string,
+  schedule?: Record<string, number[]>
+): IsoWeekday[] {
+  const clean = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!schedule || !Object.prototype.hasOwnProperty.call(schedule, clean)) {
+    return [...ALL_ISO_WEEKDAYS];
+  }
+  const rawArr = schedule[clean];
+  if (!Array.isArray(rawArr)) return [...ALL_ISO_WEEKDAYS];
+  return Array.from(
+    new Set(
+      rawArr
+        .map((d) => Number(d))
+        .filter((d): d is IsoWeekday => Number.isInteger(d) && d >= 1 && d <= 7)
+    )
+  ).sort((a, b) => a - b);
+}
+
+export function isOutTimeClinicOpenOnDate(
+  clinicName: string,
+  isoDate: string,
+  schedule?: Record<string, number[]>
+): boolean {
+  const wd = getIsoWeekdayFromDate(isoDate);
+  if (!wd) return true;
+  const openDays = getOutTimeClinicOperatingDays(clinicName, schedule);
+  return openDays.includes(wd);
+}
+
+export function formatOutTimeOperatingDaysShort(days: readonly number[]): string {
+  const clean = Array.from(
+    new Set(
+      days
+        .map((d) => Number(d))
+        .filter((d): d is IsoWeekday => Number.isInteger(d) && d >= 1 && d <= 7)
+    )
+  ).sort((a, b) => a - b);
+  if (clean.length === 0) return 'ยังไม่เปิดวันใดเลย';
+  if (clean.length === 7) return 'ทุกวัน (จ–อา)';
+  if (clean.length === 5 && clean[0] === 1 && clean[4] === 5) return 'จ–ศ';
+  if (clean.length === 2 && clean[0] === 6 && clean[1] === 7) return 'ส–อา';
+  return clean
+    .map((d) => WEEKDAY_OPTIONS.find((w) => w.day === d)?.short || String(d))
+    .join(', ');
 }
 
 export interface ExternalOtStaffPreset {
@@ -1127,7 +1241,8 @@ export const OUT_TIME_CLINICS = [
   'โสต ศอ นาสิก',
   'อายุรกรรม',
   'คลินิกหัวใจ',
-  'หน่วยคัดกรอง'
+  'หน่วยคัดกรอง',
+  'ศูนย์ปัญญาภิรมย์'
 ] as const;
 
 export const ALL_POSITIONS: StaffPosition[] = [

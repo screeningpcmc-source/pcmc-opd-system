@@ -45,7 +45,13 @@ import {
   getClinicNhppd,
   normalizeClinicNhppdMap,
   PREMIUM_CLINIC_GROUP,
-  SCREENING_CLINIC_NAME
+  SCREENING_CLINIC_NAME,
+  IsoWeekday,
+  ALL_ISO_WEEKDAYS,
+  WEEKDAY_OPTIONS,
+  normalizeOutTimeWeeklySchedule,
+  getOutTimeClinicOperatingDays,
+  formatOutTimeOperatingDaysShort
 } from '../types';
 import {
   markReferralClinicRemovedByAdmin,
@@ -1113,6 +1119,62 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       outTimeClinics: [...outTimeClinics, trimmed],
     });
     setNewOutClinicName('');
+  };
+
+  const outTimeWeeklySchedule = useMemo(
+    () => normalizeOutTimeWeeklySchedule(settings.outTimeWeeklySchedule),
+    [settings.outTimeWeeklySchedule]
+  );
+
+  const isPremiumInOutTime = outTimeClinics.includes(PREMIUM_CLINIC_GROUP);
+
+  const handleToggleOutTimeClinicWeekday = (clinicName: string, day: IsoWeekday) => {
+    setInlineError('');
+    const currentDays = getOutTimeClinicOperatingDays(clinicName, outTimeWeeklySchedule);
+    const exists = currentDays.includes(day);
+    const nextDays = exists
+      ? currentDays.filter((d) => d !== day)
+      : [...currentDays, day].sort((a, b) => a - b);
+    const nextOutClinics =
+      clinicName === PREMIUM_CLINIC_GROUP && !outTimeClinics.includes(PREMIUM_CLINIC_GROUP)
+        ? [...outTimeClinics, PREMIUM_CLINIC_GROUP]
+        : outTimeClinics;
+    onSaveSettings({
+      ...settings,
+      inTimeClinics,
+      outTimeClinics: nextOutClinics,
+      outTimeWeeklySchedule: {
+        ...outTimeWeeklySchedule,
+        [clinicName]: nextDays,
+      },
+    });
+  };
+
+  const handleSetOutTimeClinicWeekdaysPreset = (clinicName: string, presetDays: IsoWeekday[]) => {
+    setInlineError('');
+    const nextOutClinics =
+      clinicName === PREMIUM_CLINIC_GROUP && !outTimeClinics.includes(PREMIUM_CLINIC_GROUP)
+        ? [...outTimeClinics, PREMIUM_CLINIC_GROUP]
+        : outTimeClinics;
+    onSaveSettings({
+      ...settings,
+      inTimeClinics,
+      outTimeClinics: nextOutClinics,
+      outTimeWeeklySchedule: {
+        ...outTimeWeeklySchedule,
+        [clinicName]: [...presetDays].sort((a, b) => a - b),
+      },
+    });
+  };
+
+  const handleQuickAddPremiumToOutTime = () => {
+    setInlineError('');
+    if (outTimeClinics.includes(PREMIUM_CLINIC_GROUP)) return;
+    onSaveSettings({
+      ...settings,
+      inTimeClinics,
+      outTimeClinics: [...outTimeClinics, PREMIUM_CLINIC_GROUP],
+    });
   };
 
   const handleRemoveOutTimeClinic = (clinicName: string) => {
@@ -2895,12 +2957,27 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             </div>
           </div>
 
-          {/* Out-Time Clinics */}
+          {/* Out-Time Clinics + Weekly Mon–Sun Operating Schedule */}
           <div className="bg-teal-50/40 border border-teal-200/80 rounded-xl p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <h4 className="text-xs font-bold text-teal-950">
-                แผนกตรวจนอกเวลา / OT ({outTimeClinics.length} แผนก)
-              </h4>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-xs font-bold text-teal-950">
+                  แผนกตรวจนอกเวลา / OT ({outTimeClinics.length} แผนก)
+                </h4>
+                <p className="text-[10.5px] text-teal-800/80 mt-0.5">
+                  ติ๊กวันเปิดตรวจประจำสัปดาห์ (จ.–อา.) เพื่อให้ระบบแจ้งเฉพาะแผนกที่เปิดในวันนั้นแต่ยังไม่ส่งภาระงาน
+                </p>
+              </div>
+              {!isPremiumInOutTime && (
+                <button
+                  type="button"
+                  onClick={handleQuickAddPremiumToOutTime}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 bg-orange-600 hover:bg-orange-500 text-white text-[11px] font-semibold rounded-lg transition-colors cursor-pointer shrink-0 shadow-2xs"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>+ เพิ่มศูนย์ปัญญาภิรมย์</span>
+                </button>
+              )}
             </div>
 
             <form onSubmit={handleAddOutTimeClinic} className="flex gap-2">
@@ -2920,23 +2997,112 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               </button>
             </form>
 
-            <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pt-1">
-              {outTimeClinics.map((c) => (
-                <div
-                  key={c}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-teal-200 rounded-lg text-xs font-medium text-teal-950 shadow-2xs"
-                >
-                  <span>{c}</span>
-                  <button
-                    type="button"
-                    onClick={() => handleRemoveOutTimeClinic(c)}
-                    className="text-gray-400 hover:text-red-600 transition-colors cursor-pointer"
-                    title={`ลบแผนก ${c}`}
+            <div className="space-y-2 max-h-96 overflow-y-auto pt-1 pr-0.5">
+              {outTimeClinics.map((c) => {
+                const isPremUnit = c === PREMIUM_CLINIC_GROUP;
+                const openDays = getOutTimeClinicOperatingDays(c, outTimeWeeklySchedule);
+                const shortLabel = formatOutTimeOperatingDaysShort(openDays);
+                return (
+                  <div
+                    key={c}
+                    className={`rounded-xl border px-3 py-2 shadow-2xs space-y-2 ${
+                      isPremUnit
+                        ? 'bg-orange-50/70 border-orange-200'
+                        : 'bg-white border-teal-200/90'
+                    }`}
                   >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {isPremUnit && <Sparkles className="w-3.5 h-3.5 text-orange-600 shrink-0" />}
+                        <span
+                          className={`text-xs font-bold truncate ${
+                            isPremUnit ? 'text-orange-950' : 'text-teal-950'
+                          }`}
+                        >
+                          {c}
+                        </span>
+                        <span
+                          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded border shrink-0 ${
+                            openDays.length === 0
+                              ? 'bg-rose-50 text-rose-700 border-rose-200'
+                              : isPremUnit
+                              ? 'bg-orange-100/80 text-orange-900 border-orange-200'
+                              : 'bg-teal-50 text-teal-800 border-teal-200'
+                          }`}
+                        >
+                          {shortLabel} ({openDays.length}/7)
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleSetOutTimeClinicWeekdaysPreset(c, [...ALL_ISO_WEEKDAYS])}
+                          className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-gray-200 bg-slate-50 hover:bg-teal-100 hover:text-teal-900 text-gray-600 cursor-pointer transition-colors"
+                          title="เลือกครบ 7 วัน (จันทร์-อาทิตย์)"
+                        >
+                          ทุกวัน
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSetOutTimeClinicWeekdaysPreset(c, [1, 2, 3, 4, 5])}
+                          className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-gray-200 bg-slate-50 hover:bg-teal-100 hover:text-teal-900 text-gray-600 cursor-pointer transition-colors"
+                          title="เลือกจันทร์-ศุกร์"
+                        >
+                          จ-ศ
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSetOutTimeClinicWeekdaysPreset(c, [6, 7])}
+                          className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-gray-200 bg-slate-50 hover:bg-teal-100 hover:text-teal-900 text-gray-600 cursor-pointer transition-colors"
+                          title="เลือกเสาร์-อาทิตย์"
+                        >
+                          ส-อา
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRemoveOutTimeClinic(c)}
+                          className="ml-1 text-gray-400 hover:text-red-600 transition-colors cursor-pointer p-0.5"
+                          title={`ลบแผนก ${c}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-7 gap-1">
+                      {WEEKDAY_OPTIONS.map((wd) => {
+                        const checked = openDays.includes(wd.day);
+                        const isWeekend = wd.day >= 6;
+                        return (
+                          <label
+                            key={wd.day}
+                            className={`flex flex-col sm:flex-row items-center justify-center gap-1 py-1 px-1 rounded-lg border text-[10.5px] font-bold cursor-pointer select-none transition-colors ${
+                              checked
+                                ? isPremUnit
+                                  ? 'bg-orange-600 border-orange-600 text-white'
+                                  : isWeekend
+                                  ? 'bg-sky-700 border-sky-700 text-white'
+                                  : 'bg-teal-700 border-teal-700 text-white'
+                                : 'bg-white border-gray-200 text-gray-400 hover:border-teal-300 hover:text-gray-700'
+                            }`}
+                            title={`${c} — วัน${wd.label} (${checked ? 'เปิดตรวจนอกเวลา' : 'ปิด'})`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => handleToggleOutTimeClinicWeekday(c, wd.day)}
+                              className="sr-only"
+                            />
+                            <Check className={`w-2.5 h-2.5 hidden sm:inline shrink-0 ${checked ? 'opacity-100' : 'opacity-20'}`} />
+                            <span>{wd.short}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -2963,12 +3129,87 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             </button>
           </div>
 
+          {/* ศูนย์ปัญญาภิรมย์ Out-Time Weekly Schedule Bar */}
+          <div className="bg-white/90 border border-orange-200 rounded-xl p-3 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-[11px] font-bold text-orange-950 flex items-center gap-1">
+                  <Clock className="w-3.5 h-3.5 text-orange-600" />
+                  <span>วันเปิดตรวจนอกเวลาของศูนย์ปัญญาภิรมย์ (จ.–อา.)</span>
+                </span>
+                {isPremiumInOutTime ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                    เปิดติดตามรายงานนอกเวลาแล้ว ({formatOutTimeOperatingDaysShort(getOutTimeClinicOperatingDays(PREMIUM_CLINIC_GROUP, outTimeWeeklySchedule))})
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleQuickAddPremiumToOutTime}
+                    className="text-[10.5px] font-bold px-2.5 py-0.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white cursor-pointer transition-colors"
+                  >
+                    + เปิดเป็นแผนกตรวจนอกเวลา
+                  </button>
+                )}
+              </div>
+              {isPremiumInOutTime && (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleSetOutTimeClinicWeekdaysPreset(PREMIUM_CLINIC_GROUP, [...ALL_ISO_WEEKDAYS])}
+                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-900 cursor-pointer"
+                  >
+                    ทุกวัน
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetOutTimeClinicWeekdaysPreset(PREMIUM_CLINIC_GROUP, [1, 2, 3, 4, 5])}
+                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-900 cursor-pointer"
+                  >
+                    จ-ศ
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSetOutTimeClinicWeekdaysPreset(PREMIUM_CLINIC_GROUP, [6, 7])}
+                    className="px-1.5 py-0.5 text-[10px] font-semibold rounded border border-orange-200 bg-orange-50 hover:bg-orange-100 text-orange-900 cursor-pointer"
+                  >
+                    ส-อา
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="grid grid-cols-7 gap-1.5">
+              {WEEKDAY_OPTIONS.map((wd) => {
+                const openDays = getOutTimeClinicOperatingDays(PREMIUM_CLINIC_GROUP, outTimeWeeklySchedule);
+                const checked = isPremiumInOutTime && openDays.includes(wd.day);
+                return (
+                  <label
+                    key={wd.day}
+                    className={`flex items-center justify-center gap-1 py-1 px-1.5 rounded-lg border text-[11px] font-bold cursor-pointer select-none transition-colors ${
+                      checked
+                        ? 'bg-orange-600 border-orange-600 text-white'
+                        : 'bg-orange-50/40 border-orange-200 text-orange-900/50 hover:border-orange-400 hover:text-orange-900'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => handleToggleOutTimeClinicWeekday(PREMIUM_CLINIC_GROUP, wd.day)}
+                      className="sr-only"
+                    />
+                    <Check className={`w-3 h-3 shrink-0 ${checked ? 'opacity-100' : 'opacity-20'}`} />
+                    <span>{wd.short}</span>
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
           <form onSubmit={handleAddPremiumSubClinic} className="flex flex-col sm:flex-row gap-2">
             <input
               type="text"
               value={newPremiumClinicName}
               onChange={(e) => setNewPremiumClinicName(e.target.value)}
-              placeholder="พิมพ์ชื่อแผนกย่อยศูนย์ปัญญาภิรมย์ (เช่น อายุรกรรม-Premium)..."
+              placeholder="พิมพ์ชื่อแผนกย่อยศูนย์ปัญญาภิรมย์ (เช่น อายุรกรรม-Premium หรือ แผนกตรวจนอกเวลา)..."
               className="flex-1 text-xs rounded-lg border border-orange-300 bg-white px-3 py-1.5 outline-none focus:ring-2 focus:ring-orange-200"
             />
             <button
@@ -2981,22 +3222,29 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
           </form>
 
           <div className="flex flex-wrap gap-1.5 max-h-48 overflow-y-auto pt-1">
-            {premiumSubClinics.map((c) => (
-              <div
-                key={c}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-orange-200 rounded-lg text-xs font-medium text-orange-950 shadow-2xs"
-              >
-                <span>{c}</span>
-                <button
-                  type="button"
-                  onClick={() => handleRemovePremiumSubClinic(c)}
-                  className="text-gray-400 hover:text-red-600 transition-colors cursor-pointer"
-                  title={`ลบแผนก ${c}`}
+            {premiumSubClinics.map((c) => {
+              const isOutTimeTagged = /นอกเวลา/.test(c);
+              return (
+                <div
+                  key={c}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium shadow-2xs border ${
+                    isOutTimeTagged
+                      ? 'bg-amber-100/80 border-amber-300 text-amber-950'
+                      : 'bg-white border-orange-200 text-orange-950'
+                  }`}
                 >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </div>
-            ))}
+                  <span>{c}</span>
+                  <button
+                    type="button"
+                    onClick={() => handleRemovePremiumSubClinic(c)}
+                    className="text-gray-400 hover:text-red-600 transition-colors cursor-pointer"
+                    title={`ลบแผนก ${c}`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </div>
       </div>

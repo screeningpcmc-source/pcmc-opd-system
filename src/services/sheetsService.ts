@@ -61,6 +61,7 @@ import {
   normalizeClinicNhppdMap,
   ExternalOtStaffPreset,
   normalizeExternalOtStaffPresets,
+  normalizeOutTimeWeeklySchedule,
 } from '../types';
 import {
   DEFAULT_GAS_URL,
@@ -374,6 +375,7 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['Admin_Emails', settings.adminEmails.join(', ')],
     ['In_Time_Clinics', (settings.inTimeClinics || []).join(', ')],
     ['Out_Time_Clinics', (settings.outTimeClinics || []).join(', ')],
+    ['Out_Time_Weekly_Schedule', JSON.stringify(normalizeOutTimeWeeklySchedule(settings.outTimeWeeklySchedule))],
     ['Premium_Sub_Clinics', (settings.premiumSubClinics || [...DEFAULT_PREMIUM_SUB_CLINICS]).join(', ')],
     ['Leave_Types', (settings.leaveTypes || [...LEAVE_TYPES]).join(', ')],
     ['Custom_Holidays', JSON.stringify(settings.customHolidays || [])],
@@ -1085,6 +1087,7 @@ export const loadLocalDatabase = (): AppDatabase => {
           Array.isArray(parsed.settings?.outTimeClinics) && parsed.settings.outTimeClinics.length > 0
             ? parsed.settings.outTimeClinics
             : INITIAL_SETTINGS.outTimeClinics,
+        outTimeWeeklySchedule: normalizeOutTimeWeeklySchedule(parsed.settings?.outTimeWeeklySchedule),
         premiumSubClinics: mergedPremiumClinics,
         leaveTypes:
           Array.isArray(parsed.settings?.leaveTypes) && parsed.settings.leaveTypes.length > 0
@@ -1285,6 +1288,9 @@ export const normalizeIncomingServerDb = (
       Array.isArray(rawSettings.outTimeClinics) && rawSettings.outTimeClinics.length > 0
         ? rawSettings.outTimeClinics
         : fallbackDb.settings.outTimeClinics,
+    outTimeWeeklySchedule: normalizeOutTimeWeeklySchedule(
+      rawSettings.outTimeWeeklySchedule ?? fallbackDb.settings.outTimeWeeklySchedule
+    ),
     premiumSubClinics: mergedPremiumClinics,
     leaveTypes:
       Array.isArray(rawSettings.leaveTypes) && rawSettings.leaveTypes.length > 0
@@ -2569,6 +2575,11 @@ export const syncAllWithGoogleSheet = async (
         : settingsMap['Out_Time_Clinics']
         ? settingsMap['Out_Time_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
         : [...OUT_TIME_CLINICS],
+    outTimeWeeklySchedule: settingsDirty
+      ? normalizeOutTimeWeeklySchedule(db.settings.outTimeWeeklySchedule)
+      : settingsMap['Out_Time_Weekly_Schedule'] !== undefined
+      ? normalizeOutTimeWeeklySchedule(settingsMap['Out_Time_Weekly_Schedule'])
+      : normalizeOutTimeWeeklySchedule(db.settings.outTimeWeeklySchedule),
     premiumSubClinics: settingsDirty
       ? db.settings.premiumSubClinics && db.settings.premiumSubClinics.length > 0
         ? db.settings.premiumSubClinics
@@ -4236,6 +4247,11 @@ function mergeRemoteDataRows(
       : settingsMap['Out_Time_Clinics']
       ? settingsMap['Out_Time_Clinics'].split(',').map((s) => s.trim()).filter(Boolean)
       : db.settings.outTimeClinics,
+    outTimeWeeklySchedule: settingsDirty
+      ? normalizeOutTimeWeeklySchedule(db.settings.outTimeWeeklySchedule)
+      : settingsMap['Out_Time_Weekly_Schedule'] !== undefined
+      ? normalizeOutTimeWeeklySchedule(settingsMap['Out_Time_Weekly_Schedule'])
+      : normalizeOutTimeWeeklySchedule(db.settings.outTimeWeeklySchedule),
     premiumSubClinics: settingsDirty
       ? db.settings.premiumSubClinics && db.settings.premiumSubClinics.length > 0
         ? db.settings.premiumSubClinics
