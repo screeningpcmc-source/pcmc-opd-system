@@ -59,7 +59,18 @@ import {
   isStaffActiveOnDate,
   CustomHoliday,
   isExternalOpdOtRecord,
+  SystemSettings,
+  ExternalOtStaffPreset,
+  getDefaultOtHoursForShift,
+  isOtDuplicateConflict,
+  getStaffEmployeeCode,
+  normalizeExternalOtStaffPresets,
 } from '../types';
+import {
+  InlineOutTimeOtPanel,
+  InlineExternalOtDraft,
+  OtHeadcountBreakdown,
+} from './InlineOutTimeOtPanel';
 import {
   formatThaiShortDate,
   formatThaiDateTime,
@@ -144,6 +155,7 @@ interface DailyWorkloadTabProps {
   premiumSubClinics?: string[];
   leaveTypes?: string[];
   customHolidays?: CustomHoliday[];
+  settings?: SystemSettings;
   onSaveWorkload: (
     entry: DailyWorkload, 
     leaveData?: WorkloadLeavePayload[] | null,
@@ -156,6 +168,11 @@ interface DailyWorkloadTabProps {
     crossCoverageData?: WorkloadCrossCoveragePayload | WorkloadCrossCoveragePayload[] | null,
     trainingData?: WorkloadTrainingPayload[] | null
   ) => boolean | Promise<boolean> | void;
+  onSaveBatchOT?: (records: OTAttendance[]) => boolean | Promise<boolean> | void;
+  onDeleteOT?: (id: string, reason: string) => void;
+  onSaveExternalOtPresets?: (
+    presets: ExternalOtStaffPreset[]
+  ) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string } | void;
   onUpdateWorkload?: (updated: DailyWorkload, reason: string) => void;
   onAdjustWorkloadPatients?: (
     target: DailyWorkload,
@@ -179,8 +196,12 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
   leaveTypes = [...LEAVE_TYPES],
   customHolidays = [],
+  settings,
   onSaveWorkload,
   onSaveBatchWorkloads,
+  onSaveBatchOT,
+  onDeleteOT,
+  onSaveExternalOtPresets,
   onUpdateWorkload,
   onAdjustWorkloadPatients,
   onDeleteWorkload,
@@ -239,7 +260,39 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     leaveData: WorkloadLeavePayload[] | null;
     crossCoverageData: WorkloadCrossCoveragePayload[] | null;
     trainingData: WorkloadTrainingPayload[] | null;
+    pendingOtRecords: OTAttendance[];
+    rememberedExternalPresetsToUpsert: {
+      name: string;
+      employeeCode?: string;
+      position: StaffPosition;
+      affiliation: string;
+      hours: number;
+    }[];
   } | null>(null);
+
+  // Embedded After-Hours OT Staff Entry State (Required for นอกเวลาเย็น & นอกเวลาวันหยุด)
+  const [otHours, setOtHours] = useState<number>(() =>
+    getDefaultOtHoursForShift(
+      getDefaultWorkloadShiftForDateTime(todayStr, customHolidays),
+      settings?.stdHr
+    )
+  );
+  const [selectedOtStaffIds, setSelectedOtStaffIds] = useState<string[]>([]);
+  const [selectedOtHoursByStaffId, setSelectedOtHoursByStaffId] = useState<Record<string, number>>({});
+  const [externalOtStaff, setExternalOtStaff] = useState<InlineExternalOtDraft[]>([]);
+  const [extEmployeeCode, setExtEmployeeCode] = useState<string>('');
+  const [extName, setExtName] = useState<string>('');
+  const [extPosition, setExtPosition] = useState<StaffPosition>('RN');
+  const [extAffiliation, setExtAffiliation] = useState<string>('');
+  const [extOtHours, setExtOtHours] = useState<number>(() =>
+    getDefaultOtHoursForShift(
+      getDefaultWorkloadShiftForDateTime(todayStr, customHolidays),
+      settings?.stdHr
+    )
+  );
+  const [rememberExtOnAdd, setRememberExtOnAdd] = useState<boolean>(true);
+  const [otValidationError, setOtValidationError] = useState<string>('');
+  const otPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Off เวรเจ้าหน้าที่ตำแหน่งรายวัน (กรณียอดผู้ป่วยน้อยลง — รองรับทั้งในเวลาและนอกเวลาราชการ)
   const [hasStaffOffDuty, setHasStaffOffDuty] = useState<boolean>(false);
@@ -503,7 +556,12 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       setSelectedLeaveItems([]);
       setHasTraining(false);
       setSelectedTrainingItems([]);
+      const defaultHrs = getDefaultOtHoursForShift(newShift, settings?.stdHr);
+      setOtHours(defaultHrs);
+      setExtOtHours(defaultHrs);
+      setSelectedOtHoursByStaffId({});
     }
+    setOtValidationError('');
     setFormError('');
     const newClinics = (newShift !== 'ในเวลา 08:00-16:00' ? outTimeClinics : inTimeClinics).filter(
       c => c !== PREMIUM_CLINIC_GROUP && c !== LEGACY_PREMIUM_CLINIC_GROUP
@@ -1269,14 +1327,169 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     setter(prev => Math.max(0, Math.round((prev + delta) * 10) / 10));
   };
 
+  // --- After-Hours OT Staff Aggregation & Validation Helpers ---
+  const existingOtForSlot = useMemo(() => {
+    if (!isOutTime) return [] as OTAttendance[];
+    const normDate = normalizeWorkloadDateStr(date) || date;
+    const normShift = normalizeWorkloadShiftStr(shift) || shift;
+    const targetUnit = normalizeWorkloadUnitName(clinic, premiumSubClinics);
+    return otRecords.filter((o) => {
+      if ((normalizeWorkloadDateStr(o.date) || o.date) !== normDate) return false;
+      if ((normalizeWorkloadShiftStr(o.shift) || o.shift) !== normShift) return false;
+      const wClinic = parseOtWorkClinic(o.workClinic).clinic || o.workClinic;
+      return normalizeWorkloadUnitName(wClinic, premiumSubClinics) === targetUnit;
+    });
+  }, [isOutTime, otRecords, date, shift, clinic, premiumSubClinics]);
+
+  const readyExtDraft = useMemo(() => {
+    const trimmedName = extName.trim().replace(/\s+/g, ' ');
+    const trimmedAff = extAffiliation.trim().replace(/\s+/g, ' ');
+    if (!trimmedName || !trimmedAff) return null;
+    const safeHrs =
+      Number.isFinite(extOtHours) && extOtHours > 0 ? Math.min(24, extOtHours) : otHours;
+    return {
+      tempId: 'EXT-DRAFT-ACTIVE',
+      ...(extEmployeeCode.trim() ? { employeeCode: extEmployeeCode.trim() } : {}),
+      name: trimmedName,
+      position: extPosition,
+      affiliation: trimmedAff,
+      hours: safeHrs,
+    };
+  }, [extName, extAffiliation, extEmployeeCode, extPosition, extOtHours, otHours]);
+
+  const newOtDraftCount =
+    selectedOtStaffIds.length + externalOtStaff.length + (readyExtDraft ? 1 : 0);
+  const totalCoveredOtCount = existingOtForSlot.length + newOtDraftCount;
+
+  const otHeadcountBreakdown = useMemo<OtHeadcountBreakdown>(() => {
+    const counts: OtHeadcountBreakdown = {
+      rn: 0,
+      pn: 0,
+      na: 0,
+      clerk: 0,
+      serviceWorker: 0,
+      totalPeople: 0,
+      totalUnits: 0,
+    };
+    const addPerson = (pos: StaffPosition | string, amt: number) => {
+      const bucket = getWorkloadRolePosition(pos);
+      if (bucket === 'RN') counts.rn += amt;
+      else if (bucket === 'PN') counts.pn += amt;
+      else if (bucket === 'NA') counts.na += amt;
+      else if (bucket === 'Clerk') counts.clerk += amt;
+      else if (bucket === 'Service Worker') counts.serviceWorker += amt;
+      counts.totalPeople += 1;
+      counts.totalUnits += amt;
+    };
+    const seenKeys = new Set<string>();
+    existingOtForSlot.forEach((o) => {
+      const key = normalizeStaffNameKey(o.staffName) || (o.staffName || '').trim().toLowerCase();
+      if (key) seenKeys.add(key);
+      const parsed = parseOtWorkClinic(o.workClinic);
+      addPerson(o.position, parsed.amount === 0.5 ? 0.5 : 1);
+    });
+    selectedOtStaffIds.forEach((id) => {
+      const st = staffList.find((s) => s.staffId === id);
+      if (!st) return;
+      const key = normalizeStaffNameKey(st.name) || st.name.trim().toLowerCase();
+      if (key && seenKeys.has(key)) return;
+      if (key) seenKeys.add(key);
+      addPerson(st.position, 1);
+    });
+    [...externalOtStaff, ...(readyExtDraft ? [readyExtDraft] : [])].forEach((ext) => {
+      const key = normalizeStaffNameKey(ext.name) || ext.name.trim().toLowerCase();
+      if (key && seenKeys.has(key)) return;
+      if (key) seenKeys.add(key);
+      addPerson(ext.position, 1);
+    });
+    return counts;
+  }, [existingOtForSlot, selectedOtStaffIds, externalOtStaff, readyExtDraft, staffList]);
+
+  const applyHeadcountFromOt = () => {
+    setRn(Math.round(otHeadcountBreakdown.rn * 10) / 10);
+    setPn(Math.round(otHeadcountBreakdown.pn * 10) / 10);
+    setNa(Math.round(otHeadcountBreakdown.na * 10) / 10);
+    setClerk(Math.round(otHeadcountBreakdown.clerk * 10) / 10);
+    setServiceWorker(Math.round(otHeadcountBreakdown.serviceWorker * 10) / 10);
+    setFormError('');
+  };
+
+  const resetInlineOtDrafts = () => {
+    setSelectedOtStaffIds([]);
+    setSelectedOtHoursByStaffId({});
+    setExternalOtStaff([]);
+    setExtEmployeeCode('');
+    setExtName('');
+    setExtAffiliation('');
+    const defaultHrs = getDefaultOtHoursForShift(shift, settings?.stdHr);
+    setOtHours(defaultHrs);
+    setExtOtHours(defaultHrs);
+    setOtValidationError('');
+  };
+
+  const upsertSavedPresetsAfterInlineOt = async (
+    items: {
+      name: string;
+      employeeCode?: string;
+      position: StaffPosition;
+      affiliation: string;
+      hours: number;
+    }[]
+  ) => {
+    if (!items.length || !onSaveExternalOtPresets) return;
+    const basePresets = Array.isArray(settings?.externalOtStaffPresets)
+      ? normalizeExternalOtStaffPresets(settings.externalOtStaffPresets)
+      : (() => {
+          try {
+            const raw = localStorage.getItem('pcmc_external_ot_presets');
+            return raw ? normalizeExternalOtStaffPresets(JSON.parse(raw)) : [];
+          } catch {
+            return [];
+          }
+        })();
+    const savedKeys = new Set(
+      basePresets.map((p) => normalizeStaffNameKey(p.name) || p.name.trim().toLowerCase())
+    );
+    const toUpsert = items.filter((item) => {
+      const k = normalizeStaffNameKey(item.name) || item.name.trim().toLowerCase();
+      return rememberExtOnAdd || savedKeys.has(k);
+    });
+    if (!toUpsert.length) return;
+    const map = new Map<string, ExternalOtStaffPreset>();
+    basePresets.forEach((p) => {
+      map.set(normalizeStaffNameKey(p.name) || p.name.trim().toLowerCase(), p);
+    });
+    const nowIso = new Date().toISOString();
+    toUpsert.forEach((it) => {
+      const k = normalizeStaffNameKey(it.name) || it.name.trim().toLowerCase();
+      const prev = map.get(k);
+      map.set(k, {
+        id: prev?.id || `EXTP-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: it.name,
+        ...(it.employeeCode
+          ? { employeeCode: it.employeeCode }
+          : prev?.employeeCode
+          ? { employeeCode: prev.employeeCode }
+          : {}),
+        position: it.position,
+        affiliation: it.affiliation,
+        defaultHours: it.hours,
+        lastUsedAt: nowIso,
+      });
+    });
+    await Promise.resolve(onSaveExternalOtPresets(Array.from(map.values())));
+  };
+
   const formErrorRef = useRef<HTMLDivElement | null>(null);
   const reporterInputRef = useRef<HTMLInputElement | null>(null);
 
-  const scrollToFormError = (focusReporter = false) => {
+  const scrollToFormError = (focusReporter = false, focusOtPanel = false) => {
     setTimeout(() => {
       if (focusReporter) {
         reporterInputRef.current?.focus();
         reporterInputRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      } else if (focusOtPanel && otPanelRef.current) {
+        otPanelRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' });
       } else {
         formErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
@@ -1316,6 +1529,121 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       );
       scrollToFormError();
       return;
+    }
+
+    // --- Mandatory OT Staff Validation for After-Hours & Weekend/Holiday Shifts ---
+    let pendingOutTimeOtRecords: OTAttendance[] = [];
+    let extItemsForPresetUpsert: {
+      name: string;
+      employeeCode?: string;
+      position: StaffPosition;
+      affiliation: string;
+      hours: number;
+    }[] = [];
+
+    if (isOutTime) {
+      const trimmedDraftName = extName.trim();
+      const trimmedDraftAff = extAffiliation.trim();
+      if ((trimmedDraftName && !trimmedDraftAff) || (!trimmedDraftName && trimmedDraftAff)) {
+        const msg = 'กรุณากรอกทั้ง ชื่อ-สกุล และ สังกัด ของเจ้าหน้าที่เฉพาะกิจให้ครบก่อนบันทึก';
+        setOtValidationError(msg);
+        setFormError(msg);
+        scrollToFormError(false, true);
+        return;
+      }
+
+      const normDate = normalizeWorkloadDateStr(date) || date;
+      const normShift = normalizeWorkloadShiftStr(shift) || shift;
+      const findConflict = (name: string) =>
+        otRecords.find((o) =>
+          isOtDuplicateConflict(
+            {
+              ...o,
+              date: normalizeWorkloadDateStr(o.date) || o.date,
+              shift: (normalizeWorkloadShiftStr(o.shift) || o.shift) as WorkShift,
+            },
+            { date: normDate, shift: normShift as WorkShift, staffName: name, workClinic: clinic }
+          )
+        ) || null;
+
+      const effectiveExtList = readyExtDraft ? [...externalOtStaff, readyExtDraft] : externalOtStaff;
+      if (existingOtForSlot.length + selectedOtStaffIds.length + effectiveExtList.length === 0) {
+        const msg = `ไม่สามารถบันทึกภาระงานช่วง${shift}ได้: กรุณาระบุเจ้าหน้าที่ที่มาทำงาน OT อย่างน้อย 1 คนก่อนลงยอด`;
+        setOtValidationError(msg);
+        setFormError(msg);
+        scrollToFormError(false, true);
+        return;
+      }
+
+      const conflictNames: string[] = [];
+      selectedOtStaffIds.forEach((id) => {
+        const st = staffList.find((s) => s.staffId === id);
+        if (!st) return;
+        const c = findConflict(st.name);
+        if (c) {
+          const exClinic = parseOtWorkClinic(c.workClinic).clinic || c.workClinic;
+          conflictNames.push(`${st.name} (${exClinic})`);
+        }
+      });
+      effectiveExtList.forEach((ext) => {
+        const c = findConflict(ext.name);
+        if (c) {
+          const exClinic = parseOtWorkClinic(c.workClinic).clinic || c.workClinic;
+          conflictNames.push(`${ext.name} (${exClinic})`);
+        }
+      });
+      if (conflictNames.length > 0) {
+        const msg = `ไม่สามารถบันทึก OT ซ้ำในวันที่ ${formatThaiShortDate(date)} กะ "${shift}" ได้: ${conflictNames.join(', ')}`;
+        setOtValidationError(msg);
+        setFormError(msg);
+        scrollToFormError(false, true);
+        return;
+      }
+
+      const ts = Date.now();
+      const opdOtRecs: OTAttendance[] = selectedOtStaffIds.map((id) => {
+        const staff = staffList.find((s) => s.staffId === id);
+        const pickedHrs = Number(selectedOtHoursByStaffId[id] ?? otHours);
+        const effectiveHrs =
+          Number.isFinite(pickedHrs) && pickedHrs > 0
+            ? pickedHrs
+            : getDefaultOtHoursForShift(shift, settings?.stdHr);
+        const empCode = getStaffEmployeeCode(staff);
+        return {
+          id: `OT-${ts}-${id}`,
+          date,
+          shift,
+          staffName: staff ? staff.name : id,
+          ...(empCode ? { employeeCode: empCode } : {}),
+          position: staff ? staff.position : 'RN',
+          homeClinic: staff ? staff.homeClinic : 'OPD',
+          workClinic: clinic,
+          hours: effectiveHrs,
+          isExternal: false,
+        };
+      });
+      const extOtRecs: OTAttendance[] = effectiveExtList.map((ext, idx) => ({
+        id: `OT-EXT-${ts}-${idx}`,
+        date,
+        shift,
+        staffName: ext.name,
+        ...(ext.employeeCode ? { employeeCode: ext.employeeCode } : {}),
+        position: ext.position,
+        homeClinic: ext.affiliation,
+        workClinic: clinic,
+        hours: Number.isFinite(ext.hours) && ext.hours > 0 ? ext.hours : otHours,
+        isExternal: true,
+        affiliation: ext.affiliation,
+      }));
+      pendingOutTimeOtRecords = [...opdOtRecs, ...extOtRecs];
+      extItemsForPresetUpsert = effectiveExtList.map((ext) => ({
+        name: ext.name,
+        ...(ext.employeeCode ? { employeeCode: ext.employeeCode } : {}),
+        position: ext.position,
+        affiliation: ext.affiliation,
+        hours: ext.hours,
+      }));
+      setOtValidationError('');
     }
 
     if (!isOutTime && hasStaffLeave && selectedLeaveItems.length > 0) {
@@ -1507,6 +1835,16 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       setIsSubmitting(true);
       let batchSaved = true;
       try {
+        if (pendingOutTimeOtRecords.length > 0 && onSaveBatchOT) {
+          const otSaved = await Promise.resolve(onSaveBatchOT(pendingOutTimeOtRecords));
+          if (otSaved === false) {
+            batchSaved = false;
+            return;
+          }
+          if (extItemsForPresetUpsert.length > 0) {
+            void upsertSavedPresetsAfterInlineOt(extItemsForPresetUpsert);
+          }
+        }
         if (onSaveBatchWorkloads) {
           const res = await Promise.resolve(
             onSaveBatchWorkloads(recordsToSave, leaveData, crossCoverageData, trainingData)
@@ -1534,6 +1872,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       }
       if (!batchSaved) return;
 
+      resetInlineOtDrafts();
       setPremiumInputs({});
       setNote('');
       setHasStaffOffDuty(false);
@@ -1604,13 +1943,31 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       entryToSave: DailyWorkload,
       lvData: WorkloadLeavePayload[] | null,
       ccData: WorkloadCrossCoveragePayload[] | null,
-      trData: WorkloadTrainingPayload[] | null
+      trData: WorkloadTrainingPayload[] | null,
+      otRecsToSave: OTAttendance[],
+      extUpsertList: {
+        name: string;
+        employeeCode?: string;
+        position: StaffPosition;
+        affiliation: string;
+        hours: number;
+      }[]
     ) => {
       if (submittingRef.current) return;
       submittingRef.current = true;
       setIsSubmitting(true);
       let saved = true;
       try {
+        if (otRecsToSave.length > 0 && onSaveBatchOT) {
+          const otSaved = await Promise.resolve(onSaveBatchOT(otRecsToSave));
+          if (otSaved === false) {
+            saved = false;
+            return;
+          }
+          if (extUpsertList.length > 0) {
+            void upsertSavedPresetsAfterInlineOt(extUpsertList);
+          }
+        }
         const res = await Promise.resolve(
           onSaveWorkload(entryToSave, lvData, ccData, trData)
         );
@@ -1622,6 +1979,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       if (!saved) return;
 
       // Reset sensitive fields & restore active clinic roster defaults
+      resetInlineOtDrafts();
       setHasStaffOffDuty(false);
       setSelectedOffDutyStaffItems([]);
       setOffDutyStaffSearch('');
@@ -1661,11 +2019,20 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         leaveData,
         crossCoverageData,
         trainingData,
+        pendingOtRecords: pendingOutTimeOtRecords,
+        rememberedExternalPresetsToUpsert: extItemsForPresetUpsert,
       });
       return;
     }
 
-    await executeConfirmedStandardSave(newEntry, leaveData, crossCoverageData, trainingData);
+    await executeConfirmedStandardSave(
+      newEntry,
+      leaveData,
+      crossCoverageData,
+      trainingData,
+      pendingOutTimeOtRecords,
+      extItemsForPresetUpsert
+    );
   };
 
   // Filter workloads for selected date
@@ -2275,9 +2642,20 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   <Users className="w-4 h-4 text-emerald-600" />
                   จำนวนบุคลากรปฏิบัติงานจริง (รองรับ 0.5 แรง ช่วยข้ามห้องตรวจ)
                 </h4>
-                <span className="text-[11px] font-semibold text-emerald-800">
-                  กำลังคนการพยาบาล (RN+PN+NA): {(rn + pn + na).toFixed(1)} แรง
-                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {isOutTime && totalCoveredOtCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={applyHeadcountFromOt}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-teal-700 hover:bg-teal-600 text-white text-[11px] font-bold shadow-2xs cursor-pointer transition-colors"
+                    >
+                      <span>ดึงกำลังคนจาก OT ({otHeadcountBreakdown.totalUnits.toFixed(1)} แรง)</span>
+                    </button>
+                  )}
+                  <span className="text-[11px] font-semibold text-emerald-800">
+                    กำลังคนการพยาบาล (RN+PN+NA): {(rn + pn + na).toFixed(1)} แรง
+                  </span>
+                </div>
               </div>
 
               {dailyWageClinicStaffCount > 0 && (
@@ -2555,6 +2933,52 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
               </div>
             </div>
               </>
+            )}
+
+            {/* Inline After-Hours OT Staff Section (Shown ONLY for นอกเวลาเย็น & นอกเวลาวันหยุด) */}
+            {isOutTime && (
+              <InlineOutTimeOtPanel
+                panelRef={otPanelRef}
+                date={date}
+                shift={shift}
+                clinic={clinic}
+                staffList={staffList}
+                otRecords={otRecords}
+                existingOtForSlot={existingOtForSlot}
+                premiumSubClinics={premiumSubClinics}
+                settings={settings}
+                isAdmin={isAdmin}
+                otHours={otHours}
+                onOtHoursChange={setOtHours}
+                selectedStaffIds={selectedOtStaffIds}
+                onSelectedStaffIdsChange={setSelectedOtStaffIds}
+                selectedOtHoursByStaffId={selectedOtHoursByStaffId}
+                onSelectedOtHoursByStaffIdChange={setSelectedOtHoursByStaffId}
+                externalOtStaff={externalOtStaff}
+                onExternalOtStaffChange={setExternalOtStaff}
+                extEmployeeCode={extEmployeeCode}
+                onExtEmployeeCodeChange={setExtEmployeeCode}
+                extName={extName}
+                onExtNameChange={setExtName}
+                extPosition={extPosition}
+                onExtPositionChange={setExtPosition}
+                extAffiliation={extAffiliation}
+                onExtAffiliationChange={setExtAffiliation}
+                extOtHours={extOtHours}
+                onExtOtHoursChange={setExtOtHours}
+                rememberExtOnAdd={rememberExtOnAdd}
+                onRememberExtOnAddChange={setRememberExtOnAdd}
+                otValidationError={otValidationError}
+                onClearValidationError={() => {
+                  setOtValidationError('');
+                  if (formError) setFormError('');
+                }}
+                onSaveExternalOtPresets={onSaveExternalOtPresets}
+                onDeleteOT={onDeleteOT}
+                headcountBreakdown={otHeadcountBreakdown}
+                currentEnteredStaffSum={rn + pn + na + clerk + serviceWorker}
+                onApplyHeadcountFromOt={applyHeadcountFromOt}
+              />
             )}
 
             {/* Row 4: Redesigned Cohesive Section — Staff Leave, Training/Meeting, Cross-Coverage */}
@@ -3809,12 +4233,20 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
             )}
 
             {/* Submit Button */}
-            <div className="mt-auto pt-2 flex justify-end">
+            <div className="mt-auto pt-2 flex flex-col sm:flex-row sm:items-center justify-end gap-2">
+              {isOutTime && !existingDuplicateWorkload && totalCoveredOtCount === 0 && (
+                <span className="text-[11px] font-semibold text-amber-800 flex items-center gap-1">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>กรุณาระบุรายชื่อเจ้าหน้าที่ OT ด้านบนก่อนบันทึก</span>
+                </span>
+              )}
               <button
                 type="submit"
                 disabled={Boolean(existingDuplicateWorkload) || isSubmitting}
-                className={`inline-flex items-center gap-2 px-6 py-2.5 text-white font-semibold text-sm rounded-xl shadow-md transition-all cursor-pointer hover:shadow-lg disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed disabled:shadow-none ${
-                  isPremiumClinic
+                className={`inline-flex items-center justify-center gap-2 px-6 py-2.5 text-white font-semibold text-sm rounded-xl shadow-md transition-all cursor-pointer hover:shadow-lg disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed disabled:shadow-none ${
+                  isOutTime && totalCoveredOtCount === 0
+                    ? 'bg-amber-600 hover:bg-amber-500 active:bg-amber-700'
+                    : isPremiumClinic
                     ? 'bg-orange-600 hover:bg-orange-500 active:bg-orange-700'
                     : isReferralClinic
                     ? 'bg-indigo-700 hover:bg-indigo-600 active:bg-indigo-800'
@@ -3824,9 +4256,11 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 <FileCheck2 className="w-4 h-4" />
                 <span>
                   {isSubmitting
-                    ? 'กำลังบันทึกและยืนยันจาก Google Sheets...'
+                    ? 'กำลังบันทึกและยืนยันข้อมูล...'
                     : existingDuplicateWorkload
                     ? 'มีข้อมูลภาระงานกะนี้แล้ว (บันทึกซ้ำไม่ได้)'
+                    : isOutTime && newOtDraftCount > 0
+                    ? `บันทึก OT (${newOtDraftCount} คน) และภาระงานนอกเวลา`
                     : isPremiumClinic
                     ? 'บันทึกข้อมูลศูนย์ปัญญาภิรมย์ (กำลังคน + ยอดผู้ป่วย)'
                     : isReferralClinic
@@ -4874,6 +5308,20 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   setIsSubmitting(true);
                   let saved = true;
                   try {
+                    if (payload.pendingOtRecords && payload.pendingOtRecords.length > 0 && onSaveBatchOT) {
+                      const otSaved = await Promise.resolve(onSaveBatchOT(payload.pendingOtRecords));
+                      if (otSaved === false) {
+                        saved = false;
+                        setPendingZeroPatientSubmit(null);
+                        return;
+                      }
+                      if (
+                        payload.rememberedExternalPresetsToUpsert &&
+                        payload.rememberedExternalPresetsToUpsert.length > 0
+                      ) {
+                        void upsertSavedPresetsAfterInlineOt(payload.rememberedExternalPresetsToUpsert);
+                      }
+                    }
                     const res = await Promise.resolve(
                       onSaveWorkload(
                         payload.entry,
@@ -4892,6 +5340,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                     return;
                   }
                   setPendingZeroPatientSubmit(null);
+                  resetInlineOtDrafts();
                   setHasStaffOffDuty(false);
                   setSelectedOffDutyStaffItems([]);
                   setOffDutyStaffSearch('');

@@ -8115,9 +8115,13 @@ export default function App() {
                 outTimeClinics={outTimeClinics}
                 premiumSubClinics={premiumSubClinics}
                 customHolidays={db.settings.customHolidays || []}
+                settings={db.settings}
                 leaveTypes={leaveTypes}
                 onSaveWorkload={handleSaveWorkload}
                 onSaveBatchWorkloads={handleSaveBatchWorkloads}
+                onSaveBatchOT={handleSaveBatchOT}
+                onDeleteOT={handleDeleteOT}
+                onSaveExternalOtPresets={handleSaveExternalOtPresets}
                 onUpdateWorkload={handleUpdateWorkload}
                 onAdjustWorkloadPatients={handleAdjustWorkloadPatients}
                 onDeleteWorkload={handleDeleteWorkload}
