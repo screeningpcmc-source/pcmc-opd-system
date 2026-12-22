@@ -6218,7 +6218,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* Admin Edit Leave Modal (Mandatory Reason + Timestamp) */}
       {editingLeave && onUpdateLeave && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+        <div data-modal-dialog="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-white rounded-2xl max-w-xl w-full max-h-[92vh] overflow-y-auto shadow-2xl border border-gray-200 p-6 space-y-4">
             <div className="flex items-center justify-between border-b pb-3">
               <div className="flex items-center gap-2">
@@ -6552,7 +6552,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* Admin Delete Leave Confirmation Modal (Mandatory Reason + Timestamp) */}
       {deletingLeave && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+        <div data-modal-dialog="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-red-200 p-6 space-y-4">
             <div className="flex items-center justify-between border-b pb-3">
               <div className="flex items-center gap-2">
@@ -6654,7 +6654,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* Admin Edit OT Modal (Mandatory Reason + Timestamp) */}
       {editingOT && onUpdateOT && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+        <div data-modal-dialog="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-white rounded-2xl max-w-xl w-full max-h-[92vh] overflow-y-auto shadow-2xl border border-gray-200 p-6 space-y-4">
             <div className="flex items-center justify-between border-b pb-3">
               <div className="flex items-center gap-2">
@@ -6957,7 +6957,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
 
       {/* Admin Delete OT Confirmation Modal (Mandatory Reason + Timestamp) */}
       {deletingOT && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+        <div data-modal-dialog="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-white rounded-2xl max-w-md w-full shadow-2xl border border-red-200 p-6 space-y-4">
             <div className="flex items-center justify-between border-b pb-3">
               <div className="flex items-center gap-2">

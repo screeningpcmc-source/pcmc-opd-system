@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   OTAttendance,
   LeaveRecord,
@@ -102,8 +103,16 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
     return staffList.find((s) => normalizeStaffNameKey(s.name) === key) || null;
   }, [otRecord, staffList]);
 
+  const initializedForIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!otRecord) return;
+    if (!otRecord) {
+      initializedForIdRef.current = null;
+      return;
+    }
+    if (initializedForIdRef.current === otRecord.id) return;
+    initializedForIdRef.current = otRecord.id;
+
     const parsed = parseOtWorkClinic(otRecord.workClinic);
     const key = normalizeStaffNameKey(otRecord.staffName);
     const staff = staffList.find((s) => normalizeStaffNameKey(s.name) === key) || null;
@@ -125,6 +134,22 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
     setError('');
     setIsSaving(false);
   }, [otRecord, staffList, regularLeaveTypes]);
+
+  useEffect(() => {
+    if (!otRecord || typeof document === 'undefined') return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !isSaving) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [otRecord, isSaving, onClose]);
 
   if (!otRecord) return null;
 
@@ -253,13 +278,16 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
     }
   };
 
-  return (
+  const modalContent = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-4"
+      data-modal-dialog="true"
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 backdrop-blur-[2px] p-3 sm:p-4 overflow-y-auto"
       onClick={() => !isSaving && onClose()}
     >
       <div
-        className="w-full max-w-lg rounded-2xl bg-white shadow-2xl border border-gray-200 overflow-hidden"
+        className="w-full max-w-xl rounded-2xl bg-white shadow-2xl border border-gray-200 overflow-hidden my-auto max-h-[92dvh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -324,7 +352,7 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
                 <button
                   type="button"
                   onClick={() => { setMode('edit_ot'); setError(''); }}
-                  className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                  className={`py-2 px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-all cursor-pointer ${
                     mode === 'edit_ot'
                       ? 'bg-white text-emerald-800 shadow-xs'
                       : 'text-gray-600 hover:text-gray-900'
@@ -336,31 +364,31 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
                 <button
                   type="button"
                   onClick={() => { setMode('convert_training'); setError(''); }}
-                  className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                  className={`py-2 px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-all cursor-pointer ${
                     mode === 'convert_training'
                       ? 'bg-white text-cyan-800 shadow-xs'
                       : 'text-gray-600 hover:text-gray-900'
                   }`}
                 >
                   <GraduationCap className="w-3.5 h-3.5 shrink-0" />
-                  <span>ไปอบรม/ประชุม</span>
+                  <span>อบรม/ประชุม</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => { setMode('convert_leave'); setError(''); }}
-                  className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                  className={`py-2 px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-all cursor-pointer ${
                     mode === 'convert_leave'
                       ? 'bg-white text-amber-800 shadow-xs'
                       : 'text-gray-600 hover:text-gray-900'
                   }`}
                 >
                   <CalendarOff className="w-3.5 h-3.5 shrink-0" />
-                  <span>เปลี่ยนเป็นวันลา</span>
+                  <span>เป็นวันลา</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => { setMode('delete_ot'); setError(''); }}
-                  className={`py-2 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-all cursor-pointer ${
+                  className={`py-2 px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-all cursor-pointer ${
                     mode === 'delete_ot'
                       ? 'bg-white text-red-700 shadow-xs'
                       : 'text-gray-600 hover:text-gray-900'
@@ -713,4 +741,8 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalContent, document.body)
+    : modalContent;
 };

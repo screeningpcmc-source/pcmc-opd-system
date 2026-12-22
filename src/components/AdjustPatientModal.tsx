@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   DailyWorkload,
   ReferralCenterData,
@@ -86,8 +87,16 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
     [workload]
   );
 
+  const initializedForIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!workload) return;
+    if (!workload) {
+      initializedForIdRef.current = null;
+      return;
+    }
+    if (initializedForIdRef.current === workload.id) return;
+    initializedForIdRef.current = workload.id;
+
     const origAdult = Math.max(0, Number(workload.adultPt || 0));
     const origChild = Math.max(0, Number(workload.childPt || 0));
     const origTotal = getEffectiveTotalPt(workload);
@@ -260,9 +269,12 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
     Number(workload.na !== undefined ? workload.na : workload.pca || 0)
   ).toFixed(1);
 
-  return (
+  const modalNode = (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
+      data-modal-dialog="true"
+      role="dialog"
+      aria-modal="true"
+      className="fixed inset-0 z-[100] bg-slate-900/55 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
       onClick={(e) => {
         if (e.target === e.currentTarget && !isSubmitting) onClose();
       }}
@@ -665,4 +677,8 @@ export const AdjustPatientModal: React.FC<AdjustPatientModalProps> = ({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined'
+    ? createPortal(modalNode, document.body)
+    : modalNode;
 };

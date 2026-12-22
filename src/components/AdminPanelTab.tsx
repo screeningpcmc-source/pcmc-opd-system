@@ -5120,7 +5120,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
 
       {/* Edit Staff Modal (Name, Position, Clinic, Status, Start Date & End Date) */}
       {editingStaff && onUpdateStaff && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
+        <div data-modal-dialog="true" className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs">
           <div className="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-gray-200 p-6 space-y-4">
             <div className="flex items-center justify-between border-b pb-3">
               <div className="flex items-center gap-2">

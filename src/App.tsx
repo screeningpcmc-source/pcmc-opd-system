@@ -1709,6 +1709,10 @@ export default function App() {
       }
       supabaseRealtimeTimerRef.current = window.setTimeout(() => {
         supabaseRealtimeTimerRef.current = null;
+        const hasOpenModal =
+          typeof document !== 'undefined' &&
+          Boolean(document.querySelector('[data-modal-dialog="true"]'));
+        if (hasOpenModal) return;
         if (!isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
           void performBackgroundSync('focus');
         }
@@ -1732,8 +1736,17 @@ export default function App() {
   useEffect(() => {
     const runCatchUp = (triggerSheet: boolean) => {
       if (typeof document !== 'undefined' && document.hidden) return;
+      // Do not disturb the user while an edit modal/dialog is actively open
+      const hasOpenModal =
+        typeof document !== 'undefined' &&
+        Boolean(document.querySelector('[data-modal-dialog="true"]'));
+      if (hasOpenModal) return;
       if (isServerBackendAvailable()) {
         void fetchServerDatabaseSnapshot().then((snap) => {
+          const modalStillOpen =
+            typeof document !== 'undefined' &&
+            Boolean(document.querySelector('[data-modal-dialog="true"]'));
+          if (modalStillOpen) return;
           if (snap && snap.ok && snap.version > serverVersionRef.current) {
             applyAuthoritativeServerSnapshot(snap, 'ws');
           }
