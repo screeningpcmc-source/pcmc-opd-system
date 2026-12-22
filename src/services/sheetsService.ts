@@ -89,7 +89,8 @@ function healDefaultGasUrl(raw?: string): string {
 }
 import {
   DEFAULT_PRIMARY_ADMIN_OWNER,
-  buildDefaultAdditionalAdminPins
+  buildDefaultAdditionalAdminPins,
+  buildDefaultUnitAdminPins
 } from './adminSecurity';
 import {
   isExplicitSheetsOverrideActive,
@@ -381,6 +382,7 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['Custom_Holidays', JSON.stringify(settings.customHolidays || [])],
     ['Primary_Admin_Owner', settings.primaryAdminOwner || DEFAULT_PRIMARY_ADMIN_OWNER],
     ['Additional_Admin_Pins', JSON.stringify(settings.additionalAdminPins || buildDefaultAdditionalAdminPins())],
+    ['Unit_Admin_Pins', JSON.stringify(normalizeUnitAdminPins(settings.unitAdminPins))],
     ['Gas_Web_App_URL', settings.gasUrl || ''],
     ['Default_Cost_Center', (settings.defaultCostCenter || DEFAULT_OT_COST_CENTER).trim()],
     ['Clinic_Cost_Centers', JSON.stringify(settings.clinicCostCenters || {})],
@@ -985,8 +987,37 @@ function normalizeAdditionalAdminPins(raw: unknown): AdminPinEntry[] {
         ? found.ownerName.trim()
         : def.ownerName,
       pin: typeof found?.pin === 'string' ? found.pin.trim() : '',
+      role: 'system',
     };
   });
+}
+
+function normalizeUnitAdminPins(raw: unknown): AdminPinEntry[] {
+  const defaults = buildDefaultUnitAdminPins();
+  if (!Array.isArray(raw) || raw.length === 0) return defaults;
+  const cleaned: AdminPinEntry[] = [];
+  const seenIds = new Set<string>();
+  raw.forEach((item: any, idx: number) => {
+    if (!item || typeof item !== 'object') return;
+    const rawId = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `unit-custom-${idx + 1}`;
+    const id = seenIds.has(rawId) ? `${rawId}-${idx + 1}` : rawId;
+    seenIds.add(id);
+    const clinic = typeof item.clinic === 'string' ? item.clinic.trim() : '';
+    const ownerName =
+      typeof item.ownerName === 'string' && item.ownerName.trim()
+        ? item.ownerName.trim()
+        : clinic
+        ? `แอดมิน ${clinic}`
+        : `แอดมินหน่วยงาน ${idx + 1}`;
+    cleaned.push({
+      id,
+      ownerName,
+      clinic,
+      pin: typeof item.pin === 'string' ? item.pin.trim() : '',
+      role: 'unit',
+    });
+  });
+  return cleaned.length > 0 ? cleaned : defaults;
 }
 
 export const loadLocalDatabase = (): AppDatabase => {
@@ -1101,6 +1132,7 @@ export const loadLocalDatabase = (): AppDatabase => {
             ? parsed.settings.primaryAdminOwner.trim()
             : INITIAL_SETTINGS.primaryAdminOwner || DEFAULT_PRIMARY_ADMIN_OWNER,
         additionalAdminPins: normalizeAdditionalAdminPins(parsed.settings?.additionalAdminPins),
+        unitAdminPins: normalizeUnitAdminPins(parsed.settings?.unitAdminPins),
         spreadsheetId: isUnlinked
           ? undefined
           : storedSpreadsheetId || INITIAL_SETTINGS.spreadsheetId,
@@ -1305,6 +1337,9 @@ export const normalizeIncomingServerDb = (
         : fallbackDb.settings.primaryAdminOwner || DEFAULT_PRIMARY_ADMIN_OWNER,
     additionalAdminPins: normalizeAdditionalAdminPins(
       rawSettings.additionalAdminPins || fallbackDb.settings.additionalAdminPins
+    ),
+    unitAdminPins: normalizeUnitAdminPins(
+      rawSettings.unitAdminPins ?? fallbackDb.settings.unitAdminPins
     ),
     spreadsheetId: isUnlinked
       ? undefined
@@ -2545,6 +2580,19 @@ export const syncAllWithGoogleSheet = async (
     return null;
   })();
 
+  const parsedRemoteUnitAdminPins = (() => {
+    try {
+      const raw = settingsMap['Unit_Admin_Pins'];
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return normalizeUnitAdminPins(parsed);
+      }
+    } catch {
+      // ignore malformed JSON
+    }
+    return null;
+  })();
+
   const finalSettings: SystemSettings = {
     ...db.settings,
     nhppd: settingsDirty
@@ -2608,6 +2656,9 @@ export const syncAllWithGoogleSheet = async (
     additionalAdminPins: settingsDirty
       ? normalizeAdditionalAdminPins(db.settings.additionalAdminPins)
       : parsedRemoteAdminPins || normalizeAdditionalAdminPins(db.settings.additionalAdminPins),
+    unitAdminPins: settingsDirty
+      ? normalizeUnitAdminPins(db.settings.unitAdminPins)
+      : parsedRemoteUnitAdminPins || normalizeUnitAdminPins(db.settings.unitAdminPins),
     gasUrl: settingsDirty
       ? db.settings.gasUrl || ''
       : db.settings.gasUrl || settingsMap['Gas_Web_App_URL'] || '',
@@ -4212,6 +4263,19 @@ function mergeRemoteDataRows(
     return null;
   })();
 
+  const parsedUnitPins = (() => {
+    try {
+      const raw = settingsMap['Unit_Admin_Pins'];
+      if (raw) {
+        const p = JSON.parse(raw);
+        if (Array.isArray(p)) return normalizeUnitAdminPins(p);
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  })();
+
   const finalSettings: SystemSettings = {
     ...db.settings,
     nhppd: settingsDirty
@@ -4277,6 +4341,9 @@ function mergeRemoteDataRows(
     additionalAdminPins: settingsDirty
       ? normalizeAdditionalAdminPins(db.settings.additionalAdminPins)
       : parsedPins || normalizeAdditionalAdminPins(db.settings.additionalAdminPins),
+    unitAdminPins: settingsDirty
+      ? normalizeUnitAdminPins(db.settings.unitAdminPins)
+      : parsedUnitPins || normalizeUnitAdminPins(db.settings.unitAdminPins),
     gasUrl: db.settings.isUnlinked
       ? ''
       : settingsDirty

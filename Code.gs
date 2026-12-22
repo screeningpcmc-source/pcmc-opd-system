@@ -1663,6 +1663,7 @@ function writeSettingsToSheet_(settings, opts) {
     ['Custom_Holidays', JSON.stringify(settings.customHolidays || [])],
     ['Primary_Admin_Owner', String(settings.primaryAdminOwner || 'หัวหน้าพยาบาล')],
     ['Additional_Admin_Pins', JSON.stringify(settings.additionalAdminPins || [])],
+    ['Unit_Admin_Pins', JSON.stringify(settings.unitAdminPins || [])],
     ['Gas_Web_App_URL', resolvedGasUrl],
     ['Default_Cost_Center', resolvedDefaultCostCenter],
     ['Clinic_Cost_Centers', resolvedClinicCostCenters],
@@ -4286,6 +4287,63 @@ function syncLineAutomationTriggers_(enabled, timeStr, settingsMapOverride) {
 
 var EXCLUDED_MISSING_REPORT_UNITS_GAS = ['หัวหน้าหน่วย OPD'];
 
+var CANONICAL_REPORT_CLINIC_ORDER_GAS_ = [
+  'กุมารเวชกรรม',
+  'สูติ-นรีเวชกรรม',
+  'ศัลยกรรมกระดูก',
+  'เวชศาสตร์ฟื้นฟู',
+  'ศัลยกรรม',
+  'จักษุวิทยา',
+  'ศูนย์เลสิก',
+  'โสต ศอ นาสิก',
+  'อายุรกรรม',
+  'ตรวจโรคทั่วไป',
+  'คลินิกหัวใจ',
+  'AAIRC',
+  'ODS',
+  'ประกันสังคม',
+  'หน่วยคัดกรอง',
+  'ศูนย์รับ - ส่งต่อผู้ป่วย',
+  'ศูนย์ปัญญาภิรมย์'
+];
+
+function getReportClinicOrderIndexGas_(clinicName, premiumSubs) {
+  var raw = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return 9999;
+  var premList = Array.isArray(premiumSubs) ? premiumSubs : [];
+  if (
+    raw === 'ศูนย์ปัญญาภิรมย์' ||
+    raw === 'คลินิกพิเศษ PREMIUM' ||
+    raw.indexOf('ศูนย์ปัญญาภิรมย์') === 0 ||
+    /-Premium$/i.test(raw) ||
+    premList.indexOf(raw) !== -1
+  ) {
+    return CANONICAL_REPORT_CLINIC_ORDER_GAS_.indexOf('ศูนย์ปัญญาภิรมย์');
+  }
+  if (/^echo$/i.test(raw)) {
+    return CANONICAL_REPORT_CLINIC_ORDER_GAS_.indexOf('คลินิกหัวใจ');
+  }
+  var exact = CANONICAL_REPORT_CLINIC_ORDER_GAS_.indexOf(raw);
+  if (exact !== -1) return exact;
+  var dashNorm = raw.replace(/\s*-\s*/g, ' - ');
+  var dashIdx = CANONICAL_REPORT_CLINIC_ORDER_GAS_.indexOf(dashNorm);
+  if (dashIdx !== -1) return dashIdx;
+  var lower = raw.toLowerCase();
+  for (var i = 0; i < CANONICAL_REPORT_CLINIC_ORDER_GAS_.length; i++) {
+    if (CANONICAL_REPORT_CLINIC_ORDER_GAS_[i].toLowerCase() === lower) return i;
+  }
+  return 999;
+}
+
+function sortClinicsByReportOrderGas_(list, premiumSubs) {
+  return (list || []).slice().sort(function(a, b) {
+    var ia = getReportClinicOrderIndexGas_(a, premiumSubs);
+    var ib = getReportClinicOrderIndexGas_(b, premiumSubs);
+    if (ia !== ib) return ia - ib;
+    return String(a || '').localeCompare(String(b || ''), 'th');
+  });
+}
+
 function isExcludedFromMissingReportGas_(clinicName) {
   var norm = String(clinicName || '').replace(/\s+/g, ' ').trim();
   if (!norm) return true;
@@ -4319,7 +4377,7 @@ function getExpectedInTimeClinicsGas_(settingsMap) {
   base.forEach(addUnit);
   addUnit('ศูนย์ปัญญาภิรมย์');
   addUnit('ศูนย์รับ - ส่งต่อผู้ป่วย');
-  return out;
+  return sortClinicsByReportOrderGas_(out, premSubs);
 }
 
 function getMissingInTimeClinicsForDateGas_(targetDate, settingsMap, liveDb) {
@@ -4423,8 +4481,8 @@ function getExpectedOutTimeClinicsForDateGas_(targetDate, settingsMap) {
     else closedClinics.push(canonical);
   });
   return {
-    openClinics: openClinics,
-    closedClinics: closedClinics,
+    openClinics: sortClinicsByReportOrderGas_(openClinics, premSubs),
+    closedClinics: sortClinicsByReportOrderGas_(closedClinics, premSubs),
     weekday: wd,
     weekdayLabel: getThaiWeekdayLabelGas_(wd)
   };
@@ -4497,6 +4555,7 @@ function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap, l
     var sh = normGasKeyText_(r[off + 1]);
     var cl = normGasKeyText_(r[off + 2]);
     if (!d || !cl) return;
+    if (isExcludedFromMissingReportGas_(cl)) return;
     if (d !== normTargetDate) return;
     if (shiftTarget !== 'ALL' && sh !== shiftTarget) return;
 
@@ -4590,6 +4649,13 @@ function buildDailyCensusLineMessageGas_(targetDate, shiftFilter, settingsMap, l
     }
     if (w.recordType === 'PREMIUM_POOL') premiumGroupsMap[gKey].poolRows.push(w);
     else premiumGroupsMap[gKey].subRows.push(w);
+  });
+
+  regularRows.sort(function(a, b) {
+    var ia = getReportClinicOrderIndexGas_(a.clinic, premiumSubs);
+    var ib = getReportClinicOrderIndexGas_(b.clinic, premiumSubs);
+    if (ia !== ib) return ia - ib;
+    return String(a.clinic || '').localeCompare(String(b.clinic || ''), 'th');
   });
 
   var refKeys = [

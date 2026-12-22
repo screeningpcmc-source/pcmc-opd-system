@@ -9,7 +9,7 @@ import {
   DEFAULT_LINE_AUTO_TIME,
   DEFAULT_LINE_GROUP_ID
 } from '../types';
-import { DEFAULT_PRIMARY_ADMIN_OWNER, buildDefaultAdditionalAdminPins } from '../services/adminSecurity';
+import { DEFAULT_PRIMARY_ADMIN_OWNER, buildDefaultAdditionalAdminPins, buildDefaultUnitAdminPins } from '../services/adminSecurity';
 
 export const DEFAULT_SPREADSHEET_ID = '1eldsoTvmVIDsKo9BJO2_Nvzjnemi805jpIa5Qdc1Ys8';
 export const DEFAULT_SPREADSHEET_URL = `https://docs.google.com/spreadsheets/d/${DEFAULT_SPREADSHEET_ID}/edit`;
@@ -27,6 +27,7 @@ export const INITIAL_SETTINGS: SystemSettings = {
   adminPin: '',
   primaryAdminOwner: DEFAULT_PRIMARY_ADMIN_OWNER,
   additionalAdminPins: buildDefaultAdditionalAdminPins(),
+  unitAdminPins: buildDefaultUnitAdminPins(),
   spreadsheetId: DEFAULT_SPREADSHEET_ID,
   spreadsheetUrl: DEFAULT_SPREADSHEET_URL,
   gasUrl: DEFAULT_GAS_URL,

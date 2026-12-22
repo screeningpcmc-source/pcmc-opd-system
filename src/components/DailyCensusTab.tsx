@@ -29,6 +29,8 @@ import {
   OFF_DUTY_STAFF_REASON_PRESETS,
   normalizeWorkloadDateStr,
   normalizeWorkloadShiftStr,
+  isExcludedFromCensusReport,
+  compareClinicsByReportOrder,
 } from '../types';
 import { formatThaiFullDate, formatThaiShortDate, formatThaiDateTime, THAI_MONTHS, THAI_SHORT_MONTHS, getLocalTodayIso } from '../utils/thaiDate';
 import { isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
@@ -189,6 +191,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     const targetDateNorm = normalizeWorkloadDateStr(date);
     const shiftNorm = normalizeWorkloadShiftStr(shiftFilter);
     return workloads.filter(w => {
+      if (isExcludedFromCensusReport(w.clinic)) return false;
       const matchDate = normalizeWorkloadDateStr(w.date) === targetDateNorm;
       const matchShift = shiftNorm === 'ALL' || normalizeWorkloadShiftStr(w.shift) === shiftNorm;
       return matchDate && matchShift;
@@ -258,6 +261,12 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         reporter: reporters[0] || '-',
         note: notes.join(' / '),
       };
+    });
+
+    regular.sort((a, b) => {
+      const cmp = compareClinicsByReportOrder(a.clinic, b.clinic, premiumSubClinics);
+      if (cmp !== 0) return cmp;
+      return String(a.shift || '').localeCompare(String(b.shift || ''), 'th');
     });
 
     return { regularWorkloads: regular, premiumGroups: groups };

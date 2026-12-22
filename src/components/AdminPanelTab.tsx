@@ -79,10 +79,13 @@ import {
 } from '../utils/lineReport';
 import { getHolidaysForYear } from '../utils/thaiHolidays';
 import {
+  AdminRole,
   verifyAdminPinWithOwner,
   DEFAULT_PRIMARY_ADMIN_OWNER,
   DEFAULT_ADDITIONAL_ADMIN_SLOTS,
-  buildDefaultAdditionalAdminPins
+  buildDefaultAdditionalAdminPins,
+  buildDefaultUnitAdminPins,
+  findDuplicateAdminPinConflict,
 } from '../services/adminSecurity';
 import { ThaiDateInput } from './ThaiDateInput';
 import { 
@@ -141,7 +144,10 @@ interface AdminPanelTabProps {
   leaveTypes: string[];
   isAdmin: boolean;
   isAdminUnlocked?: boolean;
+  adminRole?: AdminRole;
+  adminUnitClinic?: string;
   adminOwnerName?: string;
+  onNavigateTab?: (tab: 'workload' | 'leave_ot' | 'census' | 'productivity' | 'admin') => void;
   user: User | null;
   onLogin: () => void;
   onLogout: () => void;
@@ -218,8 +224,12 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   outTimeClinics,
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
   leaveTypes,
+  isAdmin,
   isAdminUnlocked = false,
+  adminRole = 'none',
+  adminUnitClinic = '',
   adminOwnerName = '',
+  onNavigateTab,
   user: _user,
   onLogin: _onLogin,
   onLogout: _onLogout,
@@ -357,7 +367,17 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       ? settings.additionalAdminPins
       : buildDefaultAdditionalAdminPins()
   );
+  const [unitAdminPins, setUnitAdminPins] = useState<AdminPinEntry[]>(() =>
+    settings.unitAdminPins && settings.unitAdminPins.length > 0
+      ? settings.unitAdminPins
+      : buildDefaultUnitAdminPins()
+  );
   const [showAdminPinSetting, setShowAdminPinSetting] = useState<boolean>(false);
+  const [showSystemAdminSection, setShowSystemAdminSection] = useState<boolean>(false);
+  const [showUnitAdminSection, setShowUnitAdminSection] = useState<boolean>(false);
+  const [showUnitAdminPins, setShowUnitAdminPins] = useState<boolean>(false);
+  const [unitAdminSearch, setUnitAdminSearch] = useState<string>('');
+  const [adminPinSaveError, setAdminPinSaveError] = useState<string>('');
 
   // Settings form state (kept in sync with persisted settings)
   const [nhppd, setNhppd] = useState<number>(settings.nhppd);
@@ -489,6 +509,11 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       settings.additionalAdminPins && settings.additionalAdminPins.length > 0
         ? settings.additionalAdminPins
         : buildDefaultAdditionalAdminPins()
+    );
+    setUnitAdminPins(
+      settings.unitAdminPins && settings.unitAdminPins.length > 0
+        ? settings.unitAdminPins
+        : buildDefaultUnitAdminPins()
     );
     setCustomSheetUrl(settings.spreadsheetUrl || '');
     setCustomGasUrl(settings.gasUrl || '');
@@ -943,7 +968,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
     } else if (val === 'BACK') {
       setPinInput(prev => prev.slice(0, -1));
     } else {
-      if (pinInput.length < 8) {
+      if (pinInput.length < 10) {
         const next = pinInput + val;
         setPinInput(next);
         if (next.length === 4 && verifyAdminPinWithOwner(next, settings).valid) {
@@ -1541,14 +1566,40 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       .map(e => e.trim().toLowerCase())
       .filter(e => e.length > 0);
 
-    const normalizedExtraPins = DEFAULT_ADDITIONAL_ADMIN_SLOTS.map((slot, idx) => {
+    const normalizedExtraPins: AdminPinEntry[] = DEFAULT_ADDITIONAL_ADMIN_SLOTS.map((slot, idx) => {
       const current = additionalAdminPins.find(item => item.id === slot.id) || additionalAdminPins[idx];
       return {
         id: slot.id,
         ownerName: current?.ownerName?.trim() || slot.defaultOwnerName,
         pin: current?.pin?.trim() || '',
+        role: 'system',
       };
     });
+
+    const normalizedUnitPins: AdminPinEntry[] = unitAdminPins.map((u, idx) => {
+      const clinic = (u.clinic || '').trim();
+      return {
+        id: (u.id || '').trim() || `unit-custom-${idx + 1}`,
+        ownerName: (u.ownerName || '').trim() || (clinic ? `แอดมิน ${clinic}` : `แอดมินหน่วยงาน ${idx + 1}`),
+        clinic,
+        pin: (u.pin || '').trim(),
+        role: 'unit',
+      };
+    });
+
+    const duplicatePinError = findDuplicateAdminPinConflict({
+      primaryPin: adminPinSetting.trim(),
+      primaryOwner: primaryAdminOwner.trim() || DEFAULT_PRIMARY_ADMIN_OWNER,
+      additionalPins: normalizedExtraPins,
+      unitPins: normalizedUnitPins,
+    });
+    if (duplicatePinError) {
+      setAdminPinSaveError(duplicatePinError);
+      setShowSystemAdminSection(true);
+      setShowUnitAdminSection(true);
+      return;
+    }
+    setAdminPinSaveError('');
 
     const nurseRate = Number(otRateNurse) > 0 ? Number(otRateNurse) : DEFAULT_OT_HOURLY_RATES.RN;
     const pnRate = Number(otRatePn) > 0 ? Number(otRatePn) : DEFAULT_OT_HOURLY_RATES.PN;
@@ -1571,6 +1622,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       adminPin: adminPinSetting.trim(),
       primaryAdminOwner: primaryAdminOwner.trim() || DEFAULT_PRIMARY_ADMIN_OWNER,
       additionalAdminPins: normalizedExtraPins,
+      unitAdminPins: normalizedUnitPins,
       inTimeClinics,
       outTimeClinics,
       premiumSubClinics,
@@ -1614,18 +1666,18 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
           <div className="w-16 h-16 rounded-2xl bg-white/10 backdrop-blur border border-white/20 mx-auto flex items-center justify-center mb-3 shadow-inner">
             <Lock className="w-8 h-8 text-rose-300" />
           </div>
-          <h2 className="text-lg font-bold">ระบบความปลอดภัย Admin</h2>
+          <h2 className="text-lg font-bold">ระบบความปลอดภัย Admin (2 ระดับ)</h2>
           <p className="text-xs text-rose-200 mt-1">
-            เมนูที่ 5: จัดการบุคลากร & ตั้งค่า (จำกัดสิทธิ์เฉพาะผู้ดูแลระบบ)
+            แอดมินระบบ (4 ท่าน) เข้าถึงได้ทั้งระบบ • แอดมินหน่วยงาน (17 หน่วยงาน+) แก้ไขเมนู 1–4
           </p>
         </div>
 
         {/* Content */}
         <div className="p-6 space-y-5">
           <div className="text-center space-y-1">
-            <span className="text-xs font-semibold text-gray-700">กรุณาระบุรหัสผ่านความปลอดภัย (PIN 4 หลัก)</span>
+            <span className="text-xs font-semibold text-gray-700">กรุณาระบุรหัสผ่านความปลอดภัย (Admin PIN)</span>
             <p className="text-[11px] text-gray-400">
-              รหัสผ่านนี้ใช้สำหรับเข้าถึงฐานข้อมูลบุคลากร การตั้งค่าระบบ และการเชื่อมต่อ Google Drive
+              กรอกรหัสแอดมินหน่วยงานเพื่อแก้ไขภาระงาน/เวร&ลา/รายงาน/Productivity หรือรหัสแอดมินระบบเพื่อตั้งค่าทั้งระบบ
             </p>
           </div>
 
@@ -1633,7 +1685,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             <div className="relative">
               <input
                 type={showPinInputMask ? 'text' : 'password'}
-                maxLength={8}
+                maxLength={10}
                 value={pinInput}
                 onChange={(e) => {
                   setPinInput(e.target.value);
@@ -1692,6 +1744,84 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
           <div className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-center text-[11px] text-amber-800">
             🔒 ระบบกำหนดให้ต้องกรอก Admin PIN ใหม่ทุกครั้งที่เปิดหรือรีเฟรชหน้าเว็บ (บัญชี Google ใช้สำหรับเชื่อมต่อ Google Sheets เท่านั้น)
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Unit Admin (Tier 2): restricted out of Menu 5 settings, staff master, DB, and PIN management
+  if (isAdminUnlocked && (!isAdmin || adminRole === 'unit')) {
+    return (
+      <div className="max-w-xl mx-auto my-8 bg-white rounded-3xl shadow-xl border border-sky-200 overflow-hidden">
+        <div className="bg-gradient-to-br from-sky-700 via-blue-800 to-slate-900 text-white p-6 text-center">
+          <div className="w-14 h-14 rounded-2xl bg-white/15 backdrop-blur border border-white/25 mx-auto flex items-center justify-center mb-3">
+            <ShieldCheck className="w-8 h-8 text-sky-200" />
+          </div>
+          <h2 className="text-lg font-bold">ปลดล็อกสิทธิ์แอดมินหน่วยงานแล้ว</h2>
+          <p className="text-sm text-sky-100 mt-1 font-semibold">
+            {adminOwnerName || 'แอดมินหน่วยงาน'}
+            {adminUnitClinic ? ` • ${adminUnitClinic}` : ''}
+          </p>
+        </div>
+
+        <div className="p-6 space-y-5">
+          <div className="rounded-2xl bg-sky-50 border border-sky-200 p-4 text-xs text-sky-950 space-y-1.5">
+            <p className="font-bold">ขอบเขตสิทธิ์การใช้งานของคุณ</p>
+            <p className="text-sky-900/90 leading-relaxed">
+              คุณสามารถตรวจสอบ แก้ไข และลบรายการหน้างานในเมนูที่ 1–4 ได้แก่ <strong>ภาระงานประจำวัน</strong>, <strong>เวร &amp; ลา</strong>, <strong>รายงานผู้ป่วยประจำวัน</strong> และ <strong>Productivity</strong> โดยระบบจะบันทึกชื่อของคุณกำกับทุกครั้งที่มีการแก้ไข
+            </p>
+          </div>
+
+          {onNavigateTab && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => onNavigateTab('workload')}
+                className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                ไปที่เมนู 1: ลงข้อมูลภาระงาน
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('leave_ot')}
+                className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                ไปที่เมนู 2: เวร &amp; ลา / OT
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('census')}
+                className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                ไปที่เมนู 3: รายงานผู้ป่วย
+              </button>
+              <button
+                type="button"
+                onClick={() => onNavigateTab('productivity')}
+                className="px-4 py-2.5 rounded-xl bg-violet-600 hover:bg-violet-700 text-white text-xs font-bold shadow-xs transition-colors cursor-pointer"
+              >
+                ไปที่เมนู 4: Productivity
+              </button>
+            </div>
+          )}
+
+          <div className="rounded-2xl bg-amber-50 border border-amber-200 p-3.5 text-[11.5px] text-amber-900 flex items-start gap-2">
+            <Lock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>
+              <strong>เมนูที่ 5 (การตั้งค่าระบบ / จัดการบุคลากร / ฐานข้อมูล / รหัสแอดมิน)</strong> สงวนสิทธิ์เฉพาะ<strong>แอดมินระบบ 4 ท่าน</strong>เท่านั้น หากต้องการเปลี่ยนเป็นบัญชีแอดมินระบบ กรุณากดล็อกสิทธิ์แล้วกรอกรหัสแอดมินระบบ
+            </span>
+          </div>
+
+          {onLockAdmin && (
+            <button
+              type="button"
+              onClick={onLockAdmin}
+              className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <Lock className="w-4 h-4" />
+              <span>ล็อกสิทธิ์ / สลับไปใช้รหัสแอดมินระบบ</span>
+            </button>
+          )}
         </div>
       </div>
     );
@@ -3984,142 +4114,373 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
             />
           </div>
 
-          <div className="bg-red-50/50 border border-red-200/70 rounded-xl p-4 space-y-3.5">
-            <div className="flex items-center justify-between">
-              <div>
-                <label className="block text-xs font-bold text-red-950 flex items-center gap-1.5">
-                  <KeyRound className="w-4 h-4 text-red-600" />
-                  <span>รหัสผ่านความปลอดภัย Admin PIN (รหัสหลัก + รหัสแอดมินเพิ่มเติม 3 รหัส พร้อมระบุเจ้าของรหัส)</span>
-                </label>
+          {/* Tier 1: System Admins (4 accounts — full system access) — Collapsible & masked by default */}
+          <div className="bg-red-50/50 border border-red-200/80 rounded-xl overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowSystemAdminSection((prev) => !prev)}
+              className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-red-100/40 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-red-950 flex items-center gap-1.5 flex-wrap">
+                  <KeyRound className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>แอดมินระบบ (4 ท่าน — เข้าถึงและตั้งค่าได้ทั้งระบบ)</span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-red-100 text-red-800">
+                    ซ่อนเพื่อความปลอดภัย
+                  </span>
+                </div>
                 <p className="text-[11px] text-red-800/80 mt-0.5">
-                  ระบบจะบันทึกชื่อเจ้าของรหัสแอดมินกำกับทุกครั้งที่มีการแก้ไขหรือลบข้อมูล
+                  กดเพื่อเปิดแก้ไขชื่อและรหัส PIN ของแอดมินระบบทั้ง 4 บัญชี (รหัสหลัก + เพิ่มเติม 3 รหัส)
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowAdminPinSetting(!showAdminPinSetting)}
-                className="text-xs text-red-700 hover:text-red-900 flex items-center gap-1 font-semibold cursor-pointer shrink-0"
-              >
-                {showAdminPinSetting ? (
-                  <>
-                    <EyeOff className="w-3.5 h-3.5" /> <span>ซ่อนรหัส</span>
-                  </>
-                ) : (
-                  <>
-                    <Eye className="w-3.5 h-3.5" /> <span>แสดงรหัส</span>
-                  </>
-                )}
-              </button>
-            </div>
+              {showSystemAdminSection ? (
+                <ChevronUp className="w-4 h-4 text-red-700 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-red-700 shrink-0" />
+              )}
+            </button>
 
-            {/* Primary Admin PIN (Default 4217 = หัวหน้าพยาบาล) */}
-            <div className="bg-white rounded-xl border border-red-200 p-3 space-y-2">
-              <div className="flex items-center justify-between">
-                <span className="text-[11px] font-bold text-red-900">
-                  รหัสแอดมินหลัก (รหัสเริ่มต้น: 4217)
-                </span>
-                <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold">
-                  Primary Admin
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                    ชื่อเจ้าของรหัสหลัก *
-                  </label>
-                  <input
-                    type="text"
-                    value={primaryAdminOwner}
-                    onChange={(e) => setPrimaryAdminOwner(e.target.value)}
-                    placeholder="หัวหน้าพยาบาล"
-                    className="w-full text-xs rounded-lg border border-red-200 py-1.5 px-2.5 font-semibold text-gray-900 bg-white"
-                  />
+            {showSystemAdminSection && (
+              <div className="px-4 pb-4 pt-2 border-t border-red-200/60 space-y-3.5">
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPinSetting(!showAdminPinSetting)}
+                    className="text-xs text-red-700 hover:text-red-900 flex items-center gap-1 font-semibold cursor-pointer shrink-0"
+                  >
+                    {showAdminPinSetting ? (
+                      <>
+                        <EyeOff className="w-3.5 h-3.5" /> <span>ซ่อนรหัส</span>
+                      </>
+                    ) : (
+                      <>
+                        <Eye className="w-3.5 h-3.5" /> <span>แสดงรหัส</span>
+                      </>
+                    )}
+                  </button>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                    รหัส PIN หลัก (ปล่อยว่างเพื่อใช้ค่าเริ่มต้น 4217)
-                  </label>
-                  <input
-                    type={showAdminPinSetting ? 'text' : 'password'}
-                    value={adminPinSetting}
-                    onChange={(e) => setAdminPinSetting(e.target.value)}
-                    maxLength={10}
-                    placeholder="ค่าเริ่มต้น: 4217"
-                    className="w-full text-xs rounded-lg border border-red-200 py-1.5 px-2.5 font-mono tracking-wider bg-white font-bold text-red-950"
-                  />
-                </div>
-              </div>
-            </div>
 
-            {/* 3 Additional Admin PIN Slots */}
-            <div className="space-y-2">
-              <div className="text-[11px] font-bold text-red-950">
-                รหัสแอดมินเพิ่มเติม 3 รหัส (ระบุชื่อ/ตำแหน่งเจ้าของรหัสเพื่อติดตามการแก้ไขข้อมูล)
-              </div>
-              <div className="grid grid-cols-1 gap-2.5">
-                {DEFAULT_ADDITIONAL_ADMIN_SLOTS.map((slot, idx) => {
-                  const entry =
-                    additionalAdminPins.find((p) => p.id === slot.id) ||
-                    additionalAdminPins[idx] || {
-                      id: slot.id,
-                      ownerName: slot.defaultOwnerName,
-                      pin: '',
-                    };
-                  const defaultCodeHint = idx === 0 ? '4218' : idx === 1 ? '4219' : '4220';
-
-                  const updateSlot = (patch: Partial<AdminPinEntry>) => {
-                    setAdditionalAdminPins((prev) => {
-                      const base =
-                        prev.length === DEFAULT_ADDITIONAL_ADMIN_SLOTS.length
-                          ? prev
-                          : buildDefaultAdditionalAdminPins();
-                      return base.map((item, i) =>
-                        item.id === slot.id || i === idx ? { ...item, ...patch } : item
-                      );
-                    });
-                  };
-
-                  return (
-                    <div
-                      key={slot.id}
-                      className="bg-white rounded-xl border border-red-200/80 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
-                    >
-                      <div className="sm:col-span-2">
-                        <span className="inline-block px-2 py-1 rounded-lg bg-rose-100 text-rose-900 font-bold text-[11px]">
-                          รหัสแอดมิน {idx + 2}
-                        </span>
-                      </div>
-                      <div className="sm:col-span-6">
-                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                          ชื่อ / ตำแหน่งเจ้าของรหัส *
-                        </label>
-                        <input
-                          type="text"
-                          value={entry.ownerName}
-                          onChange={(e) => updateSlot({ ownerName: e.target.value })}
-                          placeholder={slot.defaultOwnerName}
-                          className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-semibold text-gray-900 bg-white"
-                        />
-                      </div>
-                      <div className="sm:col-span-4">
-                        <label className="block text-[11px] font-semibold text-gray-700 mb-1">
-                          รหัส PIN (ค่าเริ่มต้น: {defaultCodeHint})
-                        </label>
-                        <input
-                          type={showAdminPinSetting ? 'text' : 'password'}
-                          value={entry.pin}
-                          onChange={(e) => updateSlot({ pin: e.target.value })}
-                          maxLength={10}
-                          placeholder={`ปล่อยว่าง = ${defaultCodeHint}`}
-                          className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-mono tracking-wider bg-white font-bold text-red-950"
-                        />
-                      </div>
+                {/* Primary Admin PIN (Default 4217 = หัวหน้าพยาบาล) */}
+                <div className="bg-white rounded-xl border border-red-200 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-bold text-red-900">
+                      รหัสแอดมินระบบหลัก (1/4)
+                    </span>
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-100 text-red-800 font-bold">
+                      Primary System Admin
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        ชื่อเจ้าของรหัสหลัก *
+                      </label>
+                      <input
+                        type="text"
+                        value={primaryAdminOwner}
+                        onChange={(e) => setPrimaryAdminOwner(e.target.value)}
+                        placeholder="หัวหน้าพยาบาล"
+                        className="w-full text-xs rounded-lg border border-red-200 py-1.5 px-2.5 font-semibold text-gray-900 bg-white"
+                      />
                     </div>
-                  );
-                })}
+                    <div>
+                      <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                        รหัส PIN หลัก (ปล่อยว่างเพื่อใช้รหัสเดิม)
+                      </label>
+                      <input
+                        type={showAdminPinSetting ? 'text' : 'password'}
+                        value={adminPinSetting}
+                        onChange={(e) => {
+                          setAdminPinSetting(e.target.value);
+                          setAdminPinSaveError('');
+                        }}
+                        maxLength={10}
+                        placeholder="ตั้งรหัส PIN ใหม่..."
+                        className="w-full text-xs rounded-lg border border-red-200 py-1.5 px-2.5 font-mono tracking-wider bg-white font-bold text-red-950"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3 Additional System Admin PIN Slots */}
+                <div className="space-y-2">
+                  <div className="text-[11px] font-bold text-red-950">
+                    รหัสแอดมินระบบเพิ่มเติม 3 รหัส (2/4 – 4/4)
+                  </div>
+                  <div className="grid grid-cols-1 gap-2.5">
+                    {DEFAULT_ADDITIONAL_ADMIN_SLOTS.map((slot, idx) => {
+                      const entry =
+                        additionalAdminPins.find((p) => p.id === slot.id) ||
+                        additionalAdminPins[idx] || {
+                          id: slot.id,
+                          ownerName: slot.defaultOwnerName,
+                          pin: '',
+                        };
+
+                      const updateSlot = (patch: Partial<AdminPinEntry>) => {
+                        setAdminPinSaveError('');
+                        setAdditionalAdminPins((prev) => {
+                          const base =
+                            prev.length === DEFAULT_ADDITIONAL_ADMIN_SLOTS.length
+                              ? prev
+                              : buildDefaultAdditionalAdminPins();
+                          return base.map((item, i) =>
+                            item.id === slot.id || i === idx ? { ...item, ...patch } : item
+                          );
+                        });
+                      };
+
+                      return (
+                        <div
+                          key={slot.id}
+                          className="bg-white rounded-xl border border-red-200/80 p-3 grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end"
+                        >
+                          <div className="sm:col-span-2">
+                            <span className="inline-block px-2 py-1 rounded-lg bg-rose-100 text-rose-900 font-bold text-[11px]">
+                              ระบบ {idx + 2}/4
+                            </span>
+                          </div>
+                          <div className="sm:col-span-6">
+                            <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                              ชื่อ / ตำแหน่งเจ้าของรหัส *
+                            </label>
+                            <input
+                              type="text"
+                              value={entry.ownerName}
+                              onChange={(e) => updateSlot({ ownerName: e.target.value })}
+                              placeholder={slot.defaultOwnerName}
+                              className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-semibold text-gray-900 bg-white"
+                            />
+                          </div>
+                          <div className="sm:col-span-4">
+                            <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                              รหัส PIN (ปล่อยว่าง = ใช้รหัสเดิม)
+                            </label>
+                            <input
+                              type={showAdminPinSetting ? 'text' : 'password'}
+                              value={entry.pin}
+                              onChange={(e) => updateSlot({ pin: e.target.value })}
+                              maxLength={10}
+                              placeholder="ตั้งรหัส PIN ใหม่..."
+                              className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-mono tracking-wider bg-white font-bold text-red-950"
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
-            </div>
+            )}
           </div>
+
+          {/* Tier 2: Unit / Operations Admins (17 default units, extensible for future departments) */}
+          <div className="bg-sky-50/55 border border-sky-200/85 rounded-xl overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowUnitAdminSection((prev) => !prev)}
+              className="w-full px-4 py-3 flex items-center justify-between gap-2 text-left hover:bg-sky-100/45 transition-colors cursor-pointer"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-sky-950 flex items-center gap-1.5 flex-wrap">
+                  <Users className="w-4 h-4 text-sky-700 shrink-0" />
+                  <span>
+                    แอดมินหน่วยงาน ({unitAdminPins.length} บัญชี — แก้ไขเฉพาะเมนู 1–4)
+                  </span>
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 text-sky-800">
+                    ตั้งรหัสแล้ว {unitAdminPins.filter((u) => (u.pin || '').trim().length > 0).length}/{unitAdminPins.length}
+                  </span>
+                </div>
+                <p className="text-[11px] text-sky-900/80 mt-0.5">
+                  ดูแล/แก้ไขภาระงาน เวร&amp;ลา รายงานผู้ป่วย และ Productivity เท่านั้น (เข้าเมนูตั้งค่านี้ไม่ได้) • เพิ่มบัญชีใหม่ได้เมื่อมีแผนกเพิ่ม
+                </p>
+              </div>
+              {showUnitAdminSection ? (
+                <ChevronUp className="w-4 h-4 text-sky-700 shrink-0" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-sky-700 shrink-0" />
+              )}
+            </button>
+
+            {showUnitAdminSection && (
+              <div className="px-4 pb-4 pt-3 border-t border-sky-200/60 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="relative flex-1 min-w-[200px]">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
+                    <input
+                      type="text"
+                      value={unitAdminSearch}
+                      onChange={(e) => setUnitAdminSearch(e.target.value)}
+                      placeholder="ค้นหาชื่อหน่วยงาน หรือชื่อผู้ดูแล..."
+                      className="w-full text-xs rounded-lg border border-sky-200 bg-white pl-8 pr-2.5 py-1.5"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowUnitAdminPins((prev) => !prev)}
+                      className="text-xs text-sky-800 hover:text-sky-950 inline-flex items-center gap-1 font-semibold px-2.5 py-1.5 rounded-lg bg-white border border-sky-200 cursor-pointer"
+                    >
+                      {showUnitAdminPins ? (
+                        <>
+                          <EyeOff className="w-3.5 h-3.5" /> <span>ซ่อนรหัส</span>
+                        </>
+                      ) : (
+                        <>
+                          <Eye className="w-3.5 h-3.5" /> <span>แสดงรหัส</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAdminPinSaveError('');
+                        setUnitAdminPins((prev) => [
+                          ...prev,
+                          {
+                            id: `unit-custom-${Date.now()}`,
+                            ownerName: `แอดมินหน่วยงาน ${prev.length + 1}`,
+                            clinic: '',
+                            pin: '',
+                            role: 'unit',
+                          },
+                        ]);
+                      }}
+                      className="text-xs font-bold text-white bg-sky-700 hover:bg-sky-800 inline-flex items-center gap-1 px-3 py-1.5 rounded-lg shadow-xs cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>เพิ่มแอดมินหน่วยงาน</span>
+                    </button>
+                  </div>
+                </div>
+
+                <datalist id="unit-admin-clinic-options">
+                  {Array.from(
+                    new Set([
+                      ...inTimeClinics,
+                      ...outTimeClinics,
+                      PREMIUM_CLINIC_GROUP,
+                      REFERRAL_CLINIC_NAME,
+                    ])
+                  )
+                    .filter((c) => c && c !== 'หัวหน้าหน่วย OPD')
+                    .map((c) => (
+                      <option key={c} value={c} />
+                    ))}
+                </datalist>
+
+                <div className="space-y-2 max-h-[420px] overflow-y-auto pr-1">
+                  {unitAdminPins
+                    .map((entry, idx) => ({ entry, idx }))
+                    .filter(({ entry }) => {
+                      const q = unitAdminSearch.trim().toLowerCase();
+                      if (!q) return true;
+                      return (
+                        (entry.ownerName || '').toLowerCase().includes(q) ||
+                        (entry.clinic || '').toLowerCase().includes(q)
+                      );
+                    })
+                    .map(({ entry, idx }) => {
+                      const isConfigured = Boolean((entry.pin || '').trim());
+                      const updateUnitSlot = (patch: Partial<AdminPinEntry>) => {
+                        setAdminPinSaveError('');
+                        setUnitAdminPins((prev) =>
+                          prev.map((item, i) =>
+                            item.id === entry.id && i === idx ? { ...item, ...patch } : item
+                          )
+                        );
+                      };
+                      const removeUnitSlot = () => {
+                        setAdminPinSaveError('');
+                        setUnitAdminPins((prev) => prev.filter((_, i) => i !== idx));
+                      };
+
+                      return (
+                        <div
+                          key={`${entry.id}-${idx}`}
+                          className={`bg-white rounded-xl border p-2.5 grid grid-cols-1 sm:grid-cols-12 gap-2 items-end ${
+                            isConfigured ? 'border-sky-300' : 'border-gray-200'
+                          }`}
+                        >
+                          <div className="sm:col-span-1 flex sm:flex-col items-center sm:items-start justify-between gap-1">
+                            <span className="inline-block px-2 py-0.5 rounded-md bg-sky-100 text-sky-900 font-bold text-[11px]">
+                              #{idx + 1}
+                            </span>
+                            <span
+                              className={`text-[10px] font-semibold ${
+                                isConfigured ? 'text-emerald-700' : 'text-gray-400'
+                              }`}
+                            >
+                              {isConfigured ? 'ใช้งานได้' : 'ยังไม่ตั้ง'}
+                            </span>
+                          </div>
+                          <div className="sm:col-span-4">
+                            <label className="block text-[10.5px] font-semibold text-gray-600 mb-0.5">
+                              ชื่อผู้ดูแล / ตำแหน่ง
+                            </label>
+                            <input
+                              type="text"
+                              value={entry.ownerName}
+                              onChange={(e) => updateUnitSlot({ ownerName: e.target.value })}
+                              placeholder="เช่น พยาบาลประจำห้องตรวจ..."
+                              className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-semibold text-gray-900 bg-white"
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <label className="block text-[10.5px] font-semibold text-gray-600 mb-0.5">
+                              หน่วยงานที่รับผิดชอบ
+                            </label>
+                            <input
+                              type="text"
+                              list="unit-admin-clinic-options"
+                              value={entry.clinic || ''}
+                              onChange={(e) => updateUnitSlot({ clinic: e.target.value })}
+                              placeholder="เลือกหรือพิมพ์ชื่อแผนก"
+                              className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 text-gray-900 bg-white"
+                            />
+                          </div>
+                          <div className="sm:col-span-3">
+                            <label className="block text-[10.5px] font-semibold text-gray-600 mb-0.5">
+                              รหัส PIN (เว้นว่าง = ปิดใช้งาน)
+                            </label>
+                            <input
+                              type={showUnitAdminPins ? 'text' : 'password'}
+                              value={entry.pin}
+                              onChange={(e) => updateUnitSlot({ pin: e.target.value })}
+                              maxLength={10}
+                              placeholder="กำหนดรหัส PIN..."
+                              className="w-full text-xs rounded-lg border border-gray-300 py-1.5 px-2.5 font-mono tracking-wider font-bold text-sky-950 bg-white"
+                            />
+                          </div>
+                          <div className="sm:col-span-1 flex justify-end">
+                            <button
+                              type="button"
+                              onClick={removeUnitSlot}
+                              disabled={unitAdminPins.length <= 1}
+                              className="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-30 cursor-pointer"
+                              title="ลบบัญชีแอดมินหน่วยงานนี้"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+
+                <div className="text-[11px] text-sky-900/80 bg-white/80 rounded-lg border border-sky-200/70 px-3 py-2">
+                  💡 ระบบเริ่มต้นสร้างไว้ครบทั้ง 17 หน่วยงานตามลำดับรายงานผล (ไม่รวมหัวหน้าหน่วย OPD) — สามารถตั้งรหัส PIN ไม่ให้ซ้ำกับบัญชีอื่น แล้วกดปุ่ม <strong>“บันทึกการตั้งค่าสูตรและสิทธิ์”</strong> ด้านล่างเพื่อซิงค์ไปยังทุกเครื่อง
+                </div>
+              </div>
+            )}
+          </div>
+
+          {adminPinSaveError && (
+            <div className="rounded-xl bg-red-50 border border-red-300 px-3.5 py-2.5 text-xs font-semibold text-red-800 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              <span>{adminPinSaveError}</span>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t">
             {confirmResetAll ? (

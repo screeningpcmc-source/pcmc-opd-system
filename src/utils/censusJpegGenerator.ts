@@ -17,6 +17,9 @@ import {
   formatOffDutyStaffSummaryText,
   normalizeWorkloadDateStr,
   normalizeWorkloadShiftStr,
+  isExcludedFromCensusReport,
+  compareClinicsByReportOrder,
+  sortClinicsByReportOrder,
 } from '../types';
 import { formatThaiFullDate, formatThaiDateTime } from './thaiDate';
 
@@ -154,6 +157,7 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
   >();
 
   filtered.forEach((raw) => {
+    if (isExcludedFromCensusReport(raw.clinic)) return;
     if (!isPremiumWorkloadRecord(raw, premiumSubClinics)) {
       regularWorkloads.push(raw);
       return;
@@ -167,6 +171,14 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     if (w.recordType === 'PREMIUM_POOL') grp.poolRows.push(w);
     else grp.subRows.push(w);
   });
+
+  if (!options.preserveOrder) {
+    regularWorkloads.sort((a, b) => {
+      const cmp = compareClinicsByReportOrder(a.clinic, b.clinic, premiumSubClinics);
+      if (cmp !== 0) return cmp;
+      return String(a.shift || '').localeCompare(String(b.shift || ''), 'th');
+    });
+  }
 
   const rows: TableRowVisual[] = [];
   let idxCounter = 0;
@@ -473,7 +485,12 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
   });
 
   const missingList = Array.isArray(options.missingInTimeClinics)
-    ? options.missingInTimeClinics.map((c) => String(c || '').trim()).filter(Boolean)
+    ? sortClinicsByReportOrder(
+        options.missingInTimeClinics
+          .map((c) => String(c || '').trim())
+          .filter((c) => Boolean(c) && !isExcludedFromCensusReport(c)),
+        options.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS
+      )
     : [];
   mctx.font = `16px ${FONT_FAMILY}`;
   const missingTextAll = missingList.map((c, idx) => `${idx + 1}. ${c}`).join('   •   ');

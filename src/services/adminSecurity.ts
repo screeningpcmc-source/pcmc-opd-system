@@ -1,12 +1,19 @@
-import { AdminPinEntry, SystemSettings } from '../types';
+import { AdminPinEntry, CANONICAL_REPORT_CLINIC_ORDER, SystemSettings } from '../types';
 
 /**
- * Admin PIN Verification Utility
- * ตรวจสอบรหัสผ่านผู้ดูแลระบบโดยไม่ฝังรหัสผ่านจริงไว้ในซอร์สโค้ด
- * ลำดับการตรวจสอบ:
- * 1. รหัสหลัก (ค่าเริ่มต้น 4217 = หัวหน้าพยาบาล หรือรหัสที่ตั้งเองในตั้งค่า / VITE_ADMIN_PIN)
- * 2. รหัสแอดมินเพิ่มเติม 3 รหัส พร้อมระบุชื่อเจ้าของรหัส
+ * Admin PIN Verification Utility (Two-Tier Access Control)
+ * ตรวจสอบรหัสผ่านผู้ดูแลระบบแบบ 2 ระดับ โดยไม่ฝังรหัสผ่านจริงไว้ในซอร์สโค้ด
+ *
+ * ระดับ 1: แอดมินระบบ (System Admin — คงไว้ 4 คน)
+ *   - เข้าถึงและตั้งค่าได้ทั้งระบบ รวมถึงเมนู 5 (การตั้งค่า / จัดการบัญชี / ฐานข้อมูล)
+ *   - ลำดับตรวจ: รหัสหลัก (หัวหน้าพยาบาล) + รหัสแอดมินระบบเพิ่มเติม 3 รหัส
+ *
+ * ระดับ 2: แอดมินหน่วยงาน (Unit Admin — เริ่มต้น 17 หน่วยงาน และเพิ่มใหม่ได้ในอนาคต)
+ *   - แก้ไข/ดูแลเฉพาะข้อมูลหน้างานในเมนู 1-4 (ภาระงาน, เวร&ลา, รายงานผู้ป่วย, Productivity)
+ *   - ไม่สามารถเข้าถึงการตั้งค่าระบบหรือจัดการบัญชีแอดมินในเมนู 5 ได้
  */
+
+export type AdminRole = 'none' | 'unit' | 'system';
 
 export const DEFAULT_PRIMARY_ADMIN_OWNER = 'หัวหน้าพยาบาล';
 
@@ -34,11 +41,32 @@ export const DEFAULT_ADDITIONAL_ADMIN_SLOTS: {
   },
 ];
 
+export const DEFAULT_UNIT_ADMIN_SLOTS: {
+  id: string;
+  clinic: string;
+  defaultOwnerName: string;
+}[] = CANONICAL_REPORT_CLINIC_ORDER.map((clinic, idx) => ({
+  id: `unit-${idx + 1}`,
+  clinic,
+  defaultOwnerName: `แอดมิน ${clinic}`,
+}));
+
 export function buildDefaultAdditionalAdminPins(): AdminPinEntry[] {
   return DEFAULT_ADDITIONAL_ADMIN_SLOTS.map((s) => ({
     id: s.id,
     ownerName: s.defaultOwnerName,
     pin: '',
+    role: 'system',
+  }));
+}
+
+export function buildDefaultUnitAdminPins(): AdminPinEntry[] {
+  return DEFAULT_UNIT_ADMIN_SLOTS.map((s) => ({
+    id: s.id,
+    ownerName: s.defaultOwnerName,
+    clinic: s.clinic,
+    pin: '',
+    role: 'unit',
   }));
 }
 
@@ -130,15 +158,22 @@ export interface AdminVerifyResult {
   valid: boolean;
   ownerName: string;
   isPrimary: boolean;
+  role: AdminRole;
+  clinic?: string;
 }
+
+export type AdminPinCheckSettings = Pick<
+  SystemSettings,
+  'adminPin' | 'primaryAdminOwner' | 'additionalAdminPins' | 'unitAdminPins'
+>;
 
 export function verifyAdminPinWithOwner(
   enteredPin: string,
-  settings?: Pick<SystemSettings, 'adminPin' | 'primaryAdminOwner' | 'additionalAdminPins'>
+  settings?: AdminPinCheckSettings
 ): AdminVerifyResult {
   const normalized = enteredPin.trim();
   if (!normalized) {
-    return { valid: false, ownerName: '', isPrimary: false };
+    return { valid: false, ownerName: '', isPrimary: false, role: 'none' };
   }
 
   const primaryOwner = (settings?.primaryAdminOwner || '').trim() || DEFAULT_PRIMARY_ADMIN_OWNER;
@@ -146,20 +181,20 @@ export function verifyAdminPinWithOwner(
   const envPin = String(import.meta.env.VITE_ADMIN_PIN || '').trim();
   const enteredDigest = sha256Hex(normalized);
 
-  // 1. Check Primary Admin PIN
+  // 1. Check Primary System Admin PIN
   if (customPin) {
     if (normalized === customPin) {
-      return { valid: true, ownerName: primaryOwner, isPrimary: true };
+      return { valid: true, ownerName: primaryOwner, isPrimary: true, role: 'system' };
     }
   } else if (envPin) {
     if (normalized === envPin) {
-      return { valid: true, ownerName: primaryOwner, isPrimary: true };
+      return { valid: true, ownerName: primaryOwner, isPrimary: true, role: 'system' };
     }
   } else if (enteredDigest === DEFAULT_PIN_SHA256) {
-    return { valid: true, ownerName: primaryOwner, isPrimary: true };
+    return { valid: true, ownerName: primaryOwner, isPrimary: true, role: 'system' };
   }
 
-  // 2. Check 3 Additional Admin PIN slots (custom configured or default slot digest)
+  // 2. Check 3 Additional System Admin PIN slots (custom configured or default slot digest)
   const configuredSlots = settings?.additionalAdminPins || [];
   for (let i = 0; i < DEFAULT_ADDITIONAL_ADMIN_SLOTS.length; i++) {
     const defSlot = DEFAULT_ADDITIONAL_ADMIN_SLOTS[i];
@@ -169,20 +204,84 @@ export function verifyAdminPinWithOwner(
 
     if (customSlotPin) {
       if (normalized === customSlotPin) {
-        return { valid: true, ownerName, isPrimary: false };
+        return { valid: true, ownerName, isPrimary: false, role: 'system' };
       }
     } else if (enteredDigest === defSlot.defaultSha256) {
-      return { valid: true, ownerName, isPrimary: false };
+      return { valid: true, ownerName, isPrimary: false, role: 'system' };
     }
   }
 
-  return { valid: false, ownerName: '', isPrimary: false };
+  // 3. Check 17+ Unit / Operations Admin PIN slots (strictly configured custom PINs; empty = disabled)
+  const unitSlots = settings?.unitAdminPins || [];
+  for (let i = 0; i < unitSlots.length; i++) {
+    const uSlot = unitSlots[i];
+    const uPin = (uSlot?.pin || '').trim();
+    if (!uPin) continue;
+    if (normalized === uPin) {
+      const clinic = (uSlot.clinic || '').trim();
+      const ownerName = (uSlot.ownerName || '').trim() || (clinic ? `แอดมิน ${clinic}` : 'แอดมินหน่วยงาน');
+      return { valid: true, ownerName, isPrimary: false, role: 'unit', clinic: clinic || undefined };
+    }
+  }
+
+  return { valid: false, ownerName: '', isPrimary: false, role: 'none' };
 }
 
 export function verifyAdminPin(
   enteredPin: string,
   customStoredPin?: string,
-  settings?: Pick<SystemSettings, 'adminPin' | 'primaryAdminOwner' | 'additionalAdminPins'>
+  settings?: AdminPinCheckSettings
 ): boolean {
   return verifyAdminPinWithOwner(enteredPin, settings ?? { adminPin: customStoredPin }).valid;
+}
+
+/**
+ * Checks whether any active PIN is duplicated across System Admins (4) and Unit Admins (17+).
+ * Returns a human-readable Thai error message on conflict, or null when all PINs are unique.
+ */
+export function findDuplicateAdminPinConflict(params: {
+  primaryPin: string;
+  primaryOwner: string;
+  additionalPins: AdminPinEntry[];
+  unitPins: AdminPinEntry[];
+}): string | null {
+  const seenPinOwner = new Map<string, string>();
+  const register = (rawPin: string, label: string): string | null => {
+    const p = String(rawPin || '').trim();
+    if (!p) return null;
+    if (seenPinOwner.has(p)) {
+      return `รหัส PIN ซ้ำกันระหว่าง "${seenPinOwner.get(p)}" และ "${label}" กรุณากำหนดรหัสไม่ให้ซ้ำกัน`;
+    }
+    seenPinOwner.set(p, label);
+    return null;
+  };
+
+  const pErr = register(params.primaryPin, params.primaryOwner || DEFAULT_PRIMARY_ADMIN_OWNER);
+  if (pErr) return pErr;
+
+  for (let i = 0; i < params.additionalPins.length; i++) {
+    const slot = params.additionalPins[i];
+    const err = register(slot.pin, slot.ownerName || `แอดมินระบบ ${i + 2}`);
+    if (err) return err;
+  }
+
+  for (let i = 0; i < params.unitPins.length; i++) {
+    const slot = params.unitPins[i];
+    const cleanPin = String(slot.pin || '').trim();
+    const label = slot.ownerName || slot.clinic || `แอดมินหน่วยงาน ${i + 1}`;
+    if (cleanPin) {
+      const sysCheck = verifyAdminPinWithOwner(cleanPin, {
+        adminPin: params.primaryPin,
+        primaryAdminOwner: params.primaryOwner,
+        additionalAdminPins: params.additionalPins,
+      });
+      if (sysCheck.valid && sysCheck.role === 'system') {
+        return `รหัส PIN ของ "${label}" ซ้ำกับรหัสแอดมินระบบ "${sysCheck.ownerName}" กรุณากำหนดรหัสอื่น`;
+      }
+    }
+    const err = register(cleanPin, label);
+    if (err) return err;
+  }
+
+  return null;
 }

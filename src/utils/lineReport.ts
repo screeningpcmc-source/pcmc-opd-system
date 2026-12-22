@@ -31,6 +31,9 @@ import {
   getIsoWeekdayFromDate,
   getThaiWeekdayNameFromDate,
   isOutTimeClinicOpenOnDate,
+  isExcludedFromCensusReport,
+  compareClinicsByReportOrder,
+  sortClinicsByReportOrder,
 } from '../types';
 import { formatThaiFullDate, getLocalTodayIso } from './thaiDate';
 import { calculateGovernmentLeaveStats } from './thaiHolidays';
@@ -38,9 +41,7 @@ import { calculateGovernmentLeaveStats } from './thaiHolidays';
 export const EXCLUDED_MISSING_REPORT_UNITS = ['หัวหน้าหน่วย OPD'] as const;
 
 export function isExcludedFromMissingReport(clinicName?: string | null): boolean {
-  const norm = String(clinicName || '').replace(/\s+/g, ' ').trim();
-  if (!norm) return true;
-  return EXCLUDED_MISSING_REPORT_UNITS.some((ex) => ex === norm);
+  return isExcludedFromCensusReport(clinicName);
 }
 
 export function getExpectedInTimeClinicsForCompleteness(
@@ -73,7 +74,7 @@ export function getExpectedInTimeClinicsForCompleteness(
   base.forEach(pushUnit);
   pushUnit(PREMIUM_CLINIC_GROUP);
   pushUnit(REFERRAL_CLINIC_NAME);
-  return result;
+  return sortClinicsByReportOrder(result, premiumSubClinics);
 }
 
 export function getMissingInTimeClinicsForDate(params: {
@@ -167,7 +168,7 @@ export function getCanonicalOutTimeClinicsList(
       result.push(canonical);
     }
   });
-  return result;
+  return sortClinicsByReportOrder(result, premiumSubClinics);
 }
 
 export function getMissingOutTimeClinicsForDate(params: {
@@ -410,6 +411,7 @@ export function buildDailyCensusLineMessage({
   >();
 
   filtered.forEach((raw) => {
+    if (isExcludedFromCensusReport(raw.clinic)) return;
     if (!isPremiumWorkloadRecord(raw, premiumSubClinics)) {
       regularWorkloads.push(raw);
       return;
@@ -427,6 +429,12 @@ export function buildDailyCensusLineMessage({
     const grp = groupMap.get(key)!;
     if (w.recordType === 'PREMIUM_POOL') grp.poolRows.push(w);
     else grp.subRows.push(w);
+  });
+
+  regularWorkloads.sort((a, b) => {
+    const cmp = compareClinicsByReportOrder(a.clinic, b.clinic, premiumSubClinics);
+    if (cmp !== 0) return cmp;
+    return String(a.shift || '').localeCompare(String(b.shift || ''), 'th');
   });
 
   const premiumGroups = Array.from(groupMap.values()).map((grp) => {
@@ -592,7 +600,7 @@ export function buildDailyCensusLineMessage({
     regularBreakdown = `\n──────────────────\n📋 รายละเอียดแยกห้องตรวจ:\n${lines.join('\n')}`;
   }
 
-  if (filtered.length === 0) {
+  if (regularWorkloads.length === 0 && premiumGroups.length === 0) {
     return `📊 รายงานสถิติผู้ป่วยนอก OPD PCMC
 🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
 📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})

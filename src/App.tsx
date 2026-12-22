@@ -208,7 +208,7 @@ import {
   logout, 
   getAccessToken 
 } from './services/firebaseAuth';
-import { verifyAdminPinWithOwner } from './services/adminSecurity';
+import { AdminRole, verifyAdminPinWithOwner } from './services/adminSecurity';
 import { DEFAULT_GAS_URL, DEFAULT_SPREADSHEET_ID } from './data/mockStaff';
 import { Navbar } from './components/Navbar';
 import { DailyWorkloadTab } from './components/DailyWorkloadTab';
@@ -813,55 +813,70 @@ export default function App() {
     }
   };
 
-  // Admin PIN Unlock State (NEVER persisted across page reloads or shared links)
+  // Admin PIN Unlock State (Two-Tier: 'system' = 4 System Admins, 'unit' = 17+ Unit Ops Admins)
+  // NEVER persisted across page reloads or shared links
   const [isAdminUnlocked, setIsAdminUnlocked] = useState<boolean>(false);
+  const [adminRole, setAdminRole] = useState<AdminRole>('none');
   const [adminOwnerName, setAdminOwnerName] = useState<string>('');
+  const [adminUnitClinic, setAdminUnitClinic] = useState<string>('');
   const unlockedAdminPinRef = useRef<string>('');
   const isAdminUnlockedRef = useRef<boolean>(false);
+  const adminRoleRef = useRef<AdminRole>('none');
 
   const handleUnlockAdmin = (pin: string) => {
     const match = verifyAdminPinWithOwner(pin, db.settings);
-    if (match.valid) {
-      unlockedAdminPinRef.current = pin.trim();
+    if (match.valid && (match.role === 'system' || match.role === 'unit')) {
+      unlockedAdminPinRef.current = match.role === 'system' ? pin.trim() : '';
       isAdminUnlockedRef.current = true;
+      adminRoleRef.current = match.role;
       setIsAdminUnlocked(true);
+      setAdminRole(match.role);
       setAdminOwnerName(match.ownerName);
-      showToast(`ปลดล็อกสิทธิ์ผู้ดูแลระบบ (${match.ownerName}) สำเร็จ!`, 'success');
-      if (isSupabasePrimaryActive(dbRef.current.settings)) {
-        void propagateStoragePointersToLegacySheetAndServer(dbRef.current.settings);
-      } else if (hasPendingAdminDirtyFlags()) {
-        void enqueueSheetOperation(async () => {
-          const latestDb = dbRef.current;
-          if (isSupabasePrimaryActive(latestDb.settings)) return;
-          const targetGasUrl = (latestDb.settings.gasUrl || '').trim();
-          if (targetGasUrl && unlockedAdminPinRef.current) {
-            adminWriteInFlightRef.current = true;
-            try {
-              const res = await syncAdminViaAppsScript(
-                targetGasUrl,
-                unlockedAdminPinRef.current,
-                latestDb
-              );
-              if (res.accessible && res.adminSynced) {
-                dbRef.current = res.mergedDb;
-                setDb(res.mergedDb);
-                lastSyncEpochRef.current = Date.now();
-                setLastSyncedAt(formatSyncTime());
-                const srvRes = await pushServerSync({
-                  clientId: tabInstanceIdRef.current,
-                  baseVersion: serverVersionRef.current,
-                  mergeFromRemote: true,
-                  db: res.mergedDb,
-                });
-                if (srvRes && srvRes.ok && !srvRes.staleRejected && srvRes.version > serverVersionRef.current) {
-                  serverVersionRef.current = srvRes.version;
+      setAdminUnitClinic(match.clinic || '');
+
+      if (match.role === 'system') {
+        showToast(`ปลดล็อกสิทธิ์แอดมินระบบ (${match.ownerName}) สำเร็จ — เข้าถึงได้ทั้งระบบ`, 'success');
+        if (isSupabasePrimaryActive(dbRef.current.settings)) {
+          void propagateStoragePointersToLegacySheetAndServer(dbRef.current.settings);
+        } else if (hasPendingAdminDirtyFlags()) {
+          void enqueueSheetOperation(async () => {
+            const latestDb = dbRef.current;
+            if (isSupabasePrimaryActive(latestDb.settings)) return;
+            const targetGasUrl = (latestDb.settings.gasUrl || '').trim();
+            if (targetGasUrl && unlockedAdminPinRef.current && adminRoleRef.current === 'system') {
+              adminWriteInFlightRef.current = true;
+              try {
+                const res = await syncAdminViaAppsScript(
+                  targetGasUrl,
+                  unlockedAdminPinRef.current,
+                  latestDb
+                );
+                if (res.accessible && res.adminSynced) {
+                  dbRef.current = res.mergedDb;
+                  setDb(res.mergedDb);
+                  lastSyncEpochRef.current = Date.now();
+                  setLastSyncedAt(formatSyncTime());
+                  const srvRes = await pushServerSync({
+                    clientId: tabInstanceIdRef.current,
+                    baseVersion: serverVersionRef.current,
+                    mergeFromRemote: true,
+                    db: res.mergedDb,
+                  });
+                  if (srvRes && srvRes.ok && !srvRes.staleRejected && srvRes.version > serverVersionRef.current) {
+                    serverVersionRef.current = srvRes.version;
+                  }
                 }
+              } finally {
+                adminWriteInFlightRef.current = false;
               }
-            } finally {
-              adminWriteInFlightRef.current = false;
             }
-          }
-        });
+          });
+        }
+      } else {
+        showToast(
+          `ปลดล็อกสิทธิ์แอดมินหน่วยงาน (${match.ownerName}${match.clinic ? ` • ${match.clinic}` : ''}) สำเร็จ — แก้ไขได้เฉพาะเมนู 1–4`,
+          'success'
+        );
       }
       return true;
     }
@@ -871,14 +886,21 @@ export default function App() {
   const handleLockAdmin = () => {
     unlockedAdminPinRef.current = '';
     isAdminUnlockedRef.current = false;
+    adminRoleRef.current = 'none';
     setIsAdminUnlocked(false);
+    setAdminRole('none');
     setAdminOwnerName('');
+    setAdminUnitClinic('');
     sessionStorage.removeItem('pcmc_admin_pin_unlocked');
     showToast('ออกจากระบบ Admin (ล็อกสิทธิ์) เรียบร้อยแล้ว', 'info');
   };
 
-  // Admin access strictly requires entering the Admin PIN in the current session (never bypassed by Google Sign-In)
-  const isAdmin = isAdminUnlocked;
+  // Two-tier access:
+  // - isSystemAdmin (isAdmin): 4 System Admins only — full access including Menu 5 settings/staff/DB
+  // - isOpsAdmin: 4 System Admins + 17+ Unit Admins — edit/delete operations in Menus 1-4 only
+  const isSystemAdmin = isAdminUnlocked && adminRole === 'system';
+  const isOpsAdmin = isAdminUnlocked && (adminRole === 'system' || adminRole === 'unit');
+  const isAdmin = isSystemAdmin;
 
   // Dynamic clinic lists managed by Admin (with fallback defaults)
   const inTimeClinics = db.settings.inTimeClinics && db.settings.inTimeClinics.length > 0
@@ -4397,10 +4419,10 @@ export default function App() {
     });
   };
 
-  // Handler: Update Daily Workload (Admin, mandatory reason + timestamp)
+  // Handler: Update Daily Workload (Ops Admin: Unit or System, mandatory reason + timestamp)
   const handleUpdateWorkload = async (updated: DailyWorkload, reason: string) => {
-    if (!isAdmin) {
-      showToast('การแก้ไขข้อมูลสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+    if (!isOpsAdmin) {
+      showToast('การแก้ไขข้อมูลสงวนสิทธิ์เฉพาะแอดมินหน่วยงานหรือแอดมินระบบเท่านั้น', 'error');
       return;
     }
     const cleanReason = reason.trim();
@@ -4882,10 +4904,10 @@ export default function App() {
     });
   };
 
-  // Handler: Delete Daily Workload (Admin, mandatory reason + timestamp)
+  // Handler: Delete Daily Workload (Ops Admin: Unit or System, mandatory reason + timestamp)
   const handleDeleteWorkload = async (id: string, reason: string) => {
-    if (!isAdmin) {
-      showToast('การลบข้อมูลสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+    if (!isOpsAdmin) {
+      showToast('การลบข้อมูลสงวนสิทธิ์เฉพาะแอดมินหน่วยงานหรือแอดมินระบบเท่านั้น', 'error');
       return;
     }
     const cleanReason = reason.trim();
@@ -5203,10 +5225,10 @@ export default function App() {
     }
   };
 
-  // Handler: Update Leave (Admin, mandatory reason + timestamp)
+  // Handler: Update Leave (Ops Admin: Unit or System, mandatory reason + timestamp)
   const handleUpdateLeave = async (updated: LeaveRecord, reason: string) => {
-    if (!isAdmin) {
-      showToast('การแก้ไขวันลาสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+    if (!isOpsAdmin) {
+      showToast('การแก้ไขวันลาสงวนสิทธิ์เฉพาะแอดมินหน่วยงานหรือแอดมินระบบเท่านั้น', 'error');
       return;
     }
     const cleanReason = reason.trim();
@@ -5371,10 +5393,10 @@ export default function App() {
     );
   };
 
-  // Handler: Delete Leave (Admin, mandatory reason + timestamp)
+  // Handler: Delete Leave (Ops Admin: Unit or System, mandatory reason + timestamp)
   const handleDeleteLeave = async (id: string, reason: string) => {
-    if (!isAdmin) {
-      showToast('การลบวันลาสงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+    if (!isOpsAdmin) {
+      showToast('การลบวันลาสงวนสิทธิ์เฉพาะแอดมินหน่วยงานหรือแอดมินระบบเท่านั้น', 'error');
       return;
     }
     const cleanReason = reason.trim();
@@ -5787,10 +5809,10 @@ export default function App() {
     });
   };
 
-  // Handler: Update OT (Admin, mandatory reason + timestamp)
+  // Handler: Update OT (Ops Admin: Unit or System, mandatory reason + timestamp)
   const handleUpdateOT = async (updated: OTAttendance, reason: string) => {
-    if (!isAdmin) {
-      showToast('การแก้ไขเวร OT สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+    if (!isOpsAdmin) {
+      showToast('การแก้ไขเวร OT สงวนสิทธิ์เฉพาะแอดมินหน่วยงานหรือแอดมินระบบเท่านั้น', 'error');
       return;
     }
     const cleanReason = reason.trim();
@@ -5982,10 +6004,10 @@ export default function App() {
     }
   };
 
-  // Handler: Delete OT (Admin, mandatory reason + timestamp)
+  // Handler: Delete OT (Ops Admin: Unit or System, mandatory reason + timestamp)
   const handleDeleteOT = async (id: string, reason: string) => {
-    if (!isAdmin) {
-      showToast('การลบเวร OT สงวนสิทธิ์เฉพาะผู้ดูแลระบบ (Admin PIN) เท่านั้น', 'error');
+    if (!isOpsAdmin) {
+      showToast('การลบเวร OT สงวนสิทธิ์เฉพาะแอดมินหน่วยงานหรือแอดมินระบบเท่านั้น', 'error');
       return;
     }
     const cleanReason = reason.trim();
@@ -7965,7 +7987,8 @@ export default function App() {
     <div className="ios-liquid-canvas min-h-screen bg-slate-100/70 text-slate-800 flex flex-col font-sans print:bg-white">
       {/* Top Bar: Mobile/Tablet (iOS/iPadOS 27 Glass Bar) | PC (macOS 27 Golden Gate Menu Bar) */}
       <Navbar
-        isAdmin={isAdmin}
+        isAdmin={isOpsAdmin}
+        adminRole={adminRole}
         adminOwnerName={adminOwnerName}
         activeTabLabel={activeTabTitle}
         isSyncingSheet={isSyncingSheet}
@@ -8139,7 +8162,7 @@ export default function App() {
                 onAdjustWorkloadPatients={handleAdjustWorkloadPatients}
                 onDeleteWorkload={handleDeleteWorkload}
                 defaultReporter=""
-                isAdmin={isAdmin}
+                isAdmin={isOpsAdmin}
                 onPromptAdminUnlock={() => setActiveTab('admin')}
               />
             )}
@@ -8157,7 +8180,7 @@ export default function App() {
                 leaveTypes={leaveTypes}
                 customHolidays={db.settings.customHolidays || []}
                 settings={db.settings}
-                isAdmin={isAdmin}
+                isAdmin={isOpsAdmin}
                 onSaveLeave={handleSaveLeave}
                 onSaveBatchOT={handleSaveBatchOT}
                 onUpdateLeave={handleUpdateLeave}
@@ -8176,7 +8199,7 @@ export default function App() {
                 staffList={db.staff}
                 premiumSubClinics={premiumSubClinics}
                 settings={db.settings}
-                isAdmin={isAdmin}
+                isAdmin={isOpsAdmin}
                 onUpdateWorkload={handleUpdateWorkload}
                 onAdjustWorkloadPatients={handleAdjustWorkloadPatients}
                 onDeleteWorkload={handleDeleteWorkload}
@@ -8196,7 +8219,7 @@ export default function App() {
                 outTimeClinics={outTimeClinics}
                 premiumSubClinics={premiumSubClinics}
                 leaveTypes={leaveTypes}
-                isAdmin={isAdmin}
+                isAdmin={isOpsAdmin}
                 onPromptAdminUnlock={() => setActiveTab('admin')}
                 onUpdateOT={handleUpdateOT}
                 onDeleteOT={handleDeleteOT}
@@ -8216,9 +8239,12 @@ export default function App() {
                 outTimeClinics={outTimeClinics}
                 premiumSubClinics={premiumSubClinics}
                 leaveTypes={leaveTypes}
-                isAdmin={isAdmin}
+                isAdmin={isSystemAdmin}
                 isAdminUnlocked={isAdminUnlocked}
+                adminRole={adminRole}
+                adminUnitClinic={adminUnitClinic}
                 adminOwnerName={adminOwnerName}
+                onNavigateTab={(tab) => setActiveTab(tab)}
                 user={user}
                 onLogin={handleLogin}
                 onLogout={handleLogout}

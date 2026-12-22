@@ -9,6 +9,7 @@ import {
 
 interface NavbarProps {
   isAdmin: boolean;
+  adminRole?: 'none' | 'unit' | 'system';
   adminOwnerName?: string;
   activeTabLabel?: string;
   isSyncingSheet?: boolean;
@@ -22,6 +23,7 @@ interface NavbarProps {
 
 export const Navbar: React.FC<NavbarProps> = ({
   isAdmin,
+  adminRole = 'system',
   adminOwnerName,
   activeTabLabel,
   isSyncingSheet = false,
@@ -85,10 +87,24 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
 
             {isAdmin && (
-              <div className="inline-flex items-center gap-1 bg-emerald-500/15 border border-emerald-500/30 rounded-full pl-2.5 pr-1 py-1">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                <span className="hidden sm:inline text-[11px] font-bold text-emerald-900 max-w-[110px] truncate">
-                  {adminOwnerName || 'Admin'}
+              <div
+                className={`inline-flex items-center gap-1 rounded-full pl-2.5 pr-1 py-1 border ${
+                  adminRole === 'unit'
+                    ? 'bg-sky-500/15 border-sky-500/30'
+                    : 'bg-emerald-500/15 border-emerald-500/30'
+                }`}
+              >
+                <ShieldCheck
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    adminRole === 'unit' ? 'text-sky-700' : 'text-emerald-700'
+                  }`}
+                />
+                <span
+                  className={`hidden sm:inline text-[11px] font-bold max-w-[130px] truncate ${
+                    adminRole === 'unit' ? 'text-sky-900' : 'text-emerald-900'
+                  }`}
+                >
+                  {adminOwnerName || (adminRole === 'unit' ? 'แอดมินหน่วยงาน' : 'แอดมินระบบ')}
                 </span>
                 {onLockAdmin && (
                   <button
@@ -171,10 +187,25 @@ export const Navbar: React.FC<NavbarProps> = ({
             )}
 
             {isAdmin && (
-              <div className="inline-flex items-center gap-1.5 bg-emerald-500/15 border border-emerald-600/25 rounded-full pl-2.5 pr-1 py-0.5">
-                <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-                <span className="text-[11.5px] font-semibold text-emerald-950 whitespace-nowrap">
-                  โหมด Admin{adminOwnerName ? `: ${adminOwnerName}` : ''}
+              <div
+                className={`inline-flex items-center gap-1.5 rounded-full pl-2.5 pr-1 py-0.5 border ${
+                  adminRole === 'unit'
+                    ? 'bg-sky-500/15 border-sky-600/25'
+                    : 'bg-emerald-500/15 border-emerald-600/25'
+                }`}
+              >
+                <ShieldCheck
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    adminRole === 'unit' ? 'text-sky-700' : 'text-emerald-700'
+                  }`}
+                />
+                <span
+                  className={`text-[11.5px] font-semibold whitespace-nowrap ${
+                    adminRole === 'unit' ? 'text-sky-950' : 'text-emerald-950'
+                  }`}
+                >
+                  {adminRole === 'unit' ? 'แอดมินหน่วยงาน' : 'แอดมินระบบ'}
+                  {adminOwnerName ? `: ${adminOwnerName}` : ''}
                 </span>
                 {onLockAdmin && (
                   <button

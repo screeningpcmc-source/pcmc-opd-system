@@ -595,7 +595,9 @@ export interface AuditLogEntry {
 export interface AdminPinEntry {
   id: string;
   ownerName: string;
-  pin: string; // empty = uses built-in hashed slot code
+  pin: string; // empty = uses built-in hashed slot code (system) or unconfigured (unit)
+  clinic?: string; // assigned clinic/department name (for unit admins)
+  role?: 'system' | 'unit';
 }
 
 export interface CustomHoliday {
@@ -614,6 +616,7 @@ export interface SystemSettings {
   adminPin?: string;
   primaryAdminOwner?: string;
   additionalAdminPins?: AdminPinEntry[];
+  unitAdminPins?: AdminPinEntry[]; // 17+ department/unit ops admins (can edit Menus 1-4 only)
   spreadsheetId?: string;
   spreadsheetUrl?: string;
   gasUrl?: string;
@@ -1244,6 +1247,93 @@ export const OUT_TIME_CLINICS = [
   'หน่วยคัดกรอง',
   'ศูนย์ปัญญาภิรมย์'
 ] as const;
+
+export const EXCLUDED_REPORT_UNITS = ['หัวหน้าหน่วย OPD'] as const;
+
+/**
+ * Exact canonical display & reporting order (17 units, excluding "หัวหน้าหน่วย OPD").
+ * Any extra/future clinics sort cleanly after these in Thai alphabetical order.
+ */
+export const CANONICAL_REPORT_CLINIC_ORDER = [
+  'กุมารเวชกรรม',
+  'สูติ-นรีเวชกรรม',
+  'ศัลยกรรมกระดูก',
+  'เวชศาสตร์ฟื้นฟู',
+  'ศัลยกรรม',
+  'จักษุวิทยา',
+  'ศูนย์เลสิก',
+  'โสต ศอ นาสิก',
+  'อายุรกรรม',
+  'ตรวจโรคทั่วไป',
+  'คลินิกหัวใจ',
+  'AAIRC',
+  'ODS',
+  'ประกันสังคม',
+  'หน่วยคัดกรอง',
+  'ศูนย์รับ - ส่งต่อผู้ป่วย',
+  'ศูนย์ปัญญาภิรมย์',
+] as const;
+
+export function isExcludedFromCensusReport(clinicName?: string | null): boolean {
+  const norm = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!norm) return true;
+  return EXCLUDED_REPORT_UNITS.some((ex) => ex === norm);
+}
+
+export function getCanonicalReportClinicOrderIndex(
+  clinicName?: string | null,
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): number {
+  const raw = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!raw) return 9999;
+
+  if (
+    raw === PREMIUM_CLINIC_GROUP ||
+    raw === LEGACY_PREMIUM_CLINIC_GROUP ||
+    isPremiumPoolClinicName(raw) ||
+    /-Premium$/i.test(raw) ||
+    premiumSubClinics.includes(raw)
+  ) {
+    return CANONICAL_REPORT_CLINIC_ORDER.indexOf('ศูนย์ปัญญาภิรมย์');
+  }
+
+  const normalizedKey = raw.replace(/\s*-\s*/g, ' - ');
+  if (/^echo$/i.test(raw)) {
+    return CANONICAL_REPORT_CLINIC_ORDER.indexOf('คลินิกหัวใจ');
+  }
+
+  const exactIdx = (CANONICAL_REPORT_CLINIC_ORDER as readonly string[]).indexOf(raw);
+  if (exactIdx !== -1) return exactIdx;
+
+  const dashIdx = (CANONICAL_REPORT_CLINIC_ORDER as readonly string[]).indexOf(normalizedKey);
+  if (dashIdx !== -1) return dashIdx;
+
+  const lower = raw.toLowerCase();
+  const ciIdx = (CANONICAL_REPORT_CLINIC_ORDER as readonly string[]).findIndex(
+    (c) => c.toLowerCase() === lower
+  );
+  if (ciIdx !== -1) return ciIdx;
+
+  return 999;
+}
+
+export function compareClinicsByReportOrder(
+  clinicA?: string | null,
+  clinicB?: string | null,
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): number {
+  const ia = getCanonicalReportClinicOrderIndex(clinicA, premiumSubClinics);
+  const ib = getCanonicalReportClinicOrderIndex(clinicB, premiumSubClinics);
+  if (ia !== ib) return ia - ib;
+  return String(clinicA || '').localeCompare(String(clinicB || ''), 'th');
+}
+
+export function sortClinicsByReportOrder<T extends string>(
+  clinics: readonly T[],
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): T[] {
+  return [...clinics].sort((a, b) => compareClinicsByReportOrder(a, b, premiumSubClinics));
+}
 
 export const ALL_POSITIONS: StaffPosition[] = [
   'HN',
