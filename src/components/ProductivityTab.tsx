@@ -97,8 +97,10 @@ import {
   Copy,
   Check,
   Search,
-  X
+  X,
+  Pencil
 } from 'lucide-react';
+import { EditCrossCoverageModal } from './EditCrossCoverageModal';
 
 interface ProductivityTabProps {
   workloads: DailyWorkload[];
@@ -109,6 +111,12 @@ interface ProductivityTabProps {
   inTimeClinics?: string[];
   outTimeClinics?: string[];
   premiumSubClinics?: string[];
+  leaveTypes?: string[];
+  isAdmin?: boolean;
+  onPromptAdminUnlock?: () => void;
+  onUpdateOT?: (updated: OTAttendance, reason: string) => Promise<void> | void;
+  onDeleteOT?: (id: string, reason: string) => Promise<void> | void;
+  onSaveLeave?: (leave: LeaveRecord) => Promise<boolean> | boolean | void;
   onRecalculateWorkloadsForDates?: (dates?: string[]) => Promise<void>;
   isRecalculatingWorkloads?: boolean;
 }
@@ -122,11 +130,18 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
   inTimeClinics = [...IN_TIME_CLINICS],
   outTimeClinics = [...OUT_TIME_CLINICS],
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
+  leaveTypes,
+  isAdmin = false,
+  onPromptAdminUnlock,
+  onUpdateOT,
+  onDeleteOT,
+  onSaveLeave,
   onRecalculateWorkloadsForDates,
   isRecalculatingWorkloads = false,
 }) => {
   // Current month string YYYY-MM
   const currentMonthStr = getLocalCurrentMonthIso();
+  const [editingCrossOt, setEditingCrossOt] = useState<OTAttendance | null>(null);
 
   const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthStr);
   const [selectedShift, setSelectedShift] = useState<string>('ในเวลา 08:00-16:00');
@@ -999,8 +1014,19 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       mode: 'IN_TIME' | 'OUT_TIME';
       baselineCount: number;
       baselineSummary: string;
-      absentList: { name: string; label: string; kind: 'leave' | 'training' | 'outgoing' | 'off_duty'; amount: number }[];
-      incomingList: { name: string; label: string; amount: number }[];
+      absentList: {
+        name: string;
+        label: string;
+        kind: 'leave' | 'training' | 'outgoing' | 'off_duty';
+        amount: number;
+        otRecord?: OTAttendance;
+      }[];
+      incomingList: {
+        name: string;
+        label: string;
+        amount: number;
+        otRecord?: OTAttendance;
+      }[];
       expectedCount: number;
       expectedSummary: string;
       recordedNursing: number;
@@ -1136,6 +1162,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                     amt === 0.5 ? ` 0.5 ${parsedWork.periodLabel || 'ครึ่งวัน'}` : ''
                   })`,
                   amount: amt,
+                  otRecord: o,
                 },
               ];
             })
@@ -1591,7 +1618,13 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       // Collect human-readable Absent & Incoming tags matching expected calculation
       const absentMap = new Map<
         string,
-        { name: string; label: string; kind: 'leave' | 'training' | 'outgoing' | 'off_duty'; amount: number }
+        {
+          name: string;
+          label: string;
+          kind: 'leave' | 'training' | 'outgoing' | 'off_duty';
+          amount: number;
+          otRecord?: OTAttendance;
+        }
       >();
 
       uniqueLeaves.forEach((l) => {
@@ -1641,7 +1674,10 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         });
       });
 
-      const incomingMap = new Map<string, { name: string; label: string; amount: number }>();
+      const incomingMap = new Map<
+        string,
+        { name: string; label: string; amount: number; otRecord?: OTAttendance }
+      >();
       otRecords.forEach((o) => {
         const oDate = normalizeWorkloadDateStr(o.date);
         if (oDate !== g.date) return;
@@ -1669,6 +1705,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
               label: `${name} (ไปช่วย ${parsedWork.clinic}${pSuffix})`,
               kind: 'outgoing',
               amount: amt,
+              otRecord: o,
             });
           }
         }
@@ -1687,6 +1724,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                 ? `${name} (เฉพาะกิจนอก OPD / ขึ้นแทน${src ? ` จาก ${src}` : ''}${pSuffix})`
                 : `${name} (${isSub ? 'ขึ้นแทน' : 'มาช่วย'}${src ? ` จาก ${src}` : ''}${pSuffix})`,
               amount: amt,
+              otRecord: o,
             });
           }
         }
@@ -3593,31 +3631,46 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                           <span className="text-gray-300">-</span>
                         ) : (
                           <div className="space-y-1">
-                            {v.absentList.map((ab, idx) => (
-                              <div
-                                key={idx}
-                                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium mr-1 ${
-                                  ab.kind === 'training'
-                                    ? 'bg-cyan-50 text-cyan-900 border border-cyan-200'
-                                    : ab.kind === 'outgoing'
-                                    ? 'bg-purple-50 text-purple-900 border border-purple-200'
-                                    : ab.kind === 'off_duty'
-                                    ? 'bg-violet-100/90 text-violet-950 border border-violet-300'
-                                    : 'bg-amber-100/80 text-amber-950 border border-amber-200'
-                                }`}
-                              >
-                                {ab.kind === 'training' ? (
-                                  <GraduationCap className="w-3 h-3 shrink-0" />
-                                ) : ab.kind === 'outgoing' ? (
+                            {v.absentList.map((ab, idx) => {
+                              const canEditOt = ab.kind === 'outgoing' && Boolean(ab.otRecord) && Boolean(onUpdateOT || onDeleteOT || onSaveLeave);
+                              const badgeClass =
+                                ab.kind === 'training'
+                                  ? 'bg-cyan-50 text-cyan-900 border border-cyan-200'
+                                  : ab.kind === 'outgoing'
+                                  ? 'bg-purple-50 text-purple-900 border border-purple-200'
+                                  : ab.kind === 'off_duty'
+                                  ? 'bg-violet-100/90 text-violet-950 border border-violet-300'
+                                  : 'bg-amber-100/80 text-amber-950 border border-amber-200';
+                              return canEditOt ? (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() => setEditingCrossOt(ab.otRecord!)}
+                                  title="คลิกเพื่อแก้ไข / เปลี่ยนเป็นไปอบรม-ประชุม / เปลี่ยนเป็นวันลา / ลบ"
+                                  className={`group inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium mr-1 text-left cursor-pointer hover:ring-2 hover:ring-purple-300 transition-all ${badgeClass}`}
+                                >
                                   <ArrowRightLeft className="w-3 h-3 shrink-0" />
-                                ) : ab.kind === 'off_duty' ? (
-                                  <PauseCircle className="w-3 h-3 shrink-0" />
-                                ) : (
-                                  <CalendarOff className="w-3 h-3 shrink-0" />
-                                )}
-                                <span>{ab.label}</span>
-                              </div>
-                            ))}
+                                  <span>{ab.label}</span>
+                                  <Pencil className="w-3 h-3 shrink-0 text-purple-600/70 group-hover:text-purple-900 ml-0.5" />
+                                </button>
+                              ) : (
+                                <div
+                                  key={idx}
+                                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium mr-1 ${badgeClass}`}
+                                >
+                                  {ab.kind === 'training' ? (
+                                    <GraduationCap className="w-3 h-3 shrink-0" />
+                                  ) : ab.kind === 'outgoing' ? (
+                                    <ArrowRightLeft className="w-3 h-3 shrink-0" />
+                                  ) : ab.kind === 'off_duty' ? (
+                                    <PauseCircle className="w-3 h-3 shrink-0" />
+                                  ) : (
+                                    <CalendarOff className="w-3 h-3 shrink-0" />
+                                  )}
+                                  <span>{ab.label}</span>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </td>
@@ -3626,15 +3679,30 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                           <span className="text-gray-300">-</span>
                         ) : (
                           <div className="space-y-1">
-                            {v.incomingList.map((inc, idx) => (
-                              <div
-                                key={idx}
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-900 border border-emerald-200 mr-1"
-                              >
-                                <Users className="w-3 h-3 shrink-0" />
-                                <span>{inc.label}</span>
-                              </div>
-                            ))}
+                            {v.incomingList.map((inc, idx) => {
+                              const canEditOt = Boolean(inc.otRecord) && Boolean(onUpdateOT || onDeleteOT || onSaveLeave);
+                              return canEditOt ? (
+                                <button
+                                  key={idx}
+                                  type="button"
+                                  onClick={() => setEditingCrossOt(inc.otRecord!)}
+                                  title="คลิกเพื่อแก้ไข / เปลี่ยนเป็นไปอบรม-ประชุม / เปลี่ยนเป็นวันลา / ลบ"
+                                  className="group inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-900 border border-emerald-200 mr-1 text-left cursor-pointer hover:ring-2 hover:ring-emerald-300 transition-all"
+                                >
+                                  <Users className="w-3 h-3 shrink-0" />
+                                  <span>{inc.label}</span>
+                                  <Pencil className="w-3 h-3 shrink-0 text-emerald-700/70 group-hover:text-emerald-950 ml-0.5" />
+                                </button>
+                              ) : (
+                                <div
+                                  key={idx}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium bg-emerald-50 text-emerald-900 border border-emerald-200 mr-1"
+                                >
+                                  <Users className="w-3 h-3 shrink-0" />
+                                  <span>{inc.label}</span>
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </td>
@@ -4664,6 +4732,21 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           </div>
         </div>
       </div>
+
+      {/* Edit / Convert Cross-Coverage (ไปช่วย / รับคนมาช่วย → ไปอบรม/ประชุม / วันลา / ลบ) Modal */}
+      <EditCrossCoverageModal
+        otRecord={editingCrossOt}
+        staffList={staffList}
+        existingLeaves={uniqueLeaves}
+        allClinics={allClinicsList}
+        leaveTypes={leaveTypes}
+        isAdmin={isAdmin}
+        onPromptAdminUnlock={onPromptAdminUnlock}
+        onClose={() => setEditingCrossOt(null)}
+        onUpdateOT={onUpdateOT}
+        onDeleteOT={onDeleteOT}
+        onSaveLeave={onSaveLeave}
+      />
     </div>
   );
 };

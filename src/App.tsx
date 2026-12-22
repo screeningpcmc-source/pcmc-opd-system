@@ -8182,6 +8182,12 @@ export default function App() {
                 inTimeClinics={inTimeClinics}
                 outTimeClinics={outTimeClinics}
                 premiumSubClinics={premiumSubClinics}
+                leaveTypes={leaveTypes}
+                isAdmin={isAdmin}
+                onPromptAdminUnlock={() => setActiveTab('admin')}
+                onUpdateOT={handleUpdateOT}
+                onDeleteOT={handleDeleteOT}
+                onSaveLeave={handleSaveLeave}
                 onRecalculateWorkloadsForDates={handleRecalculateWorkloadsForDates}
                 isRecalculatingWorkloads={isRecalculatingWorkloads}
               />
