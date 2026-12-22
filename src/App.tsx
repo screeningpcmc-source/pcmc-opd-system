@@ -215,6 +215,7 @@ import { DailyWorkloadTab } from './components/DailyWorkloadTab';
 import { LeaveAndOTTab } from './components/LeaveAndOTTab';
 import { DailyCensusTab } from './components/DailyCensusTab';
 import { ProductivityTab } from './components/ProductivityTab';
+import { ExecutiveDashboardTab } from './components/ExecutiveDashboardTab';
 import { AdminPanelTab } from './components/AdminPanelTab';
 import { CqiReportModal } from './components/CqiReportModal';
 import { SupabaseMigrationModal } from './components/SupabaseMigrationModal';
@@ -223,6 +224,7 @@ import {
   CalendarClock, 
   FileText, 
   Calculator, 
+  LayoutDashboard,
   UsersRound, 
   CheckCircle2, 
   AlertCircle,
@@ -233,7 +235,7 @@ import {
 export default function App() {
   // App Database State (pre-loaded from local storage or hospital defaults)
   const [db, setDb] = useState(() => loadLocalDatabase());
-  const [activeTab, setActiveTab] = useState<'workload' | 'leave_ot' | 'census' | 'productivity' | 'admin'>('workload');
+  const [activeTab, setActiveTab] = useState<'workload' | 'leave_ot' | 'census' | 'productivity' | 'executive' | 'admin'>('workload');
   const [showCqiModal, setShowCqiModal] = useState<boolean>(false);
 
   // Auth & Sync state
@@ -7933,7 +7935,9 @@ export default function App() {
       ? '3. รายงานผู้ป่วยประจำวัน'
       : activeTab === 'productivity'
       ? '4. สรุป Productivity & FTC'
-      : '5. จัดการบุคลากร & ตั้งค่า';
+      : activeTab === 'executive'
+      ? '5. แดชบอร์ดผู้บริหาร'
+      : '6. จัดการบุคลากร & ตั้งค่า';
 
   const macOsDockApps = [
     {
@@ -7971,6 +7975,15 @@ export default function App() {
       iconGradient: 'from-amber-500 to-orange-600',
       activeRing: 'ring-amber-400/70 shadow-amber-600/25',
       segmentedActive: 'bg-white/95 text-amber-800 shadow-xs ring-1 ring-amber-500/25',
+    },
+    {
+      id: 'executive' as const,
+      label: 'แดชบอร์ดผู้บริหาร',
+      shortLabel: 'ผู้บริหาร',
+      icon: LayoutDashboard,
+      iconGradient: 'from-indigo-500 to-violet-600',
+      activeRing: 'ring-indigo-400/70 shadow-indigo-600/25',
+      segmentedActive: 'bg-white/95 text-indigo-800 shadow-xs ring-1 ring-indigo-500/25',
     },
     {
       id: 'admin' as const,
@@ -8059,7 +8072,7 @@ export default function App() {
           <div
             role="tablist"
             aria-label="คำสั่งหลักแท็บเล็ตและมือถือ"
-            className="ios-glass-bar rounded-[18px] p-1.5 flex flex-nowrap md:grid md:grid-cols-5 items-center gap-1 overflow-x-auto no-scrollbar"
+            className="ios-glass-bar rounded-[18px] p-1.5 flex flex-nowrap md:grid md:grid-cols-6 items-center gap-1 overflow-x-auto no-scrollbar"
           >
             {macOsDockApps.map((tab, idx) => {
               const TabIcon = tab.icon;
@@ -8229,7 +8242,22 @@ export default function App() {
               />
             )}
 
-            {/* Tab 5: Admin Panel & Staff Master */}
+            {/* Tab 5: Executive Dashboard (Read-only) */}
+            {activeTab === 'executive' && (
+              <ExecutiveDashboardTab
+                workloads={db.workloads}
+                staffList={db.staff}
+                leaves={db.leaves}
+                otRecords={db.ot}
+                settings={db.settings}
+                inTimeClinics={inTimeClinics}
+                outTimeClinics={outTimeClinics}
+                premiumSubClinics={premiumSubClinics}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+              />
+            )}
+
+            {/* Tab 6: Admin Panel & Staff Master */}
             {activeTab === 'admin' && (
               <AdminPanelTab
                 staffList={db.staff}
@@ -8292,7 +8320,7 @@ export default function App() {
         aria-label="เมนูหลักมือถือและแท็บเล็ต"
         className="no-print ui-mobile-tablet fixed bottom-2.5 left-3 right-3 sm:left-6 sm:right-6 z-40"
       >
-        <div className="ios-glass-dock rounded-[26px] p-1.5 grid grid-cols-5 items-center gap-1 max-w-2xl mx-auto">
+        <div className="ios-glass-dock rounded-[26px] p-1.5 grid grid-cols-6 items-center gap-0.5 sm:gap-1 max-w-2xl mx-auto">
           {(
             [
               {
@@ -8324,6 +8352,13 @@ export default function App() {
                   'bg-gradient-to-b from-amber-500/22 to-amber-600/15 text-amber-800 ring-1 ring-amber-500/35 shadow-xs',
               },
               {
+                id: 'executive',
+                label: 'ผู้บริหาร',
+                icon: LayoutDashboard,
+                activeClass:
+                  'bg-gradient-to-b from-indigo-500/20 to-violet-600/15 text-indigo-800 ring-1 ring-indigo-500/35 shadow-xs',
+              },
+              {
                 id: 'admin',
                 label: 'ตั้งค่า',
                 icon: UsersRound,
@@ -8342,14 +8377,14 @@ export default function App() {
                   setActiveTab(item.id);
                   window.scrollTo({ top: 0, behavior: 'smooth' });
                 }}
-                className={`min-h-[48px] py-1.5 px-1 rounded-[20px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all ${
+                className={`min-h-[48px] py-1.5 px-0.5 sm:px-1 rounded-[20px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-all ${
                   isActive
                     ? `${item.activeClass} backdrop-blur-md`
                     : 'text-slate-600 hover:text-slate-900 hover:bg-white/40'
                 }`}
               >
-                <IconComp className={`w-[19px] h-[19px] shrink-0 ${isActive ? 'stroke-[2.3]' : 'stroke-[1.9]'}`} />
-                <span className="text-[10.5px] sm:text-[11px] font-bold tracking-tight whitespace-nowrap truncate max-w-full">
+                <IconComp className={`w-[18px] h-[18px] sm:w-[19px] sm:h-[19px] shrink-0 ${isActive ? 'stroke-[2.3]' : 'stroke-[1.9]'}`} />
+                <span className="text-[10px] sm:text-[11px] font-bold tracking-tight whitespace-nowrap truncate max-w-full">
                   {item.label}
                 </span>
               </button>

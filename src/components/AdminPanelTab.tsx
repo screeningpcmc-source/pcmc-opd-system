@@ -147,7 +147,7 @@ interface AdminPanelTabProps {
   adminRole?: AdminRole;
   adminUnitClinic?: string;
   adminOwnerName?: string;
-  onNavigateTab?: (tab: 'workload' | 'leave_ot' | 'census' | 'productivity' | 'admin') => void;
+  onNavigateTab?: (tab: 'workload' | 'leave_ot' | 'census' | 'productivity' | 'executive' | 'admin') => void;
   user: User | null;
   onLogin: () => void;
   onLogout: () => void;
