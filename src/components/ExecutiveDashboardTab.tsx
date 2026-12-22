@@ -39,7 +39,15 @@ import {
 } from '../utils/thaiDate';
 import { isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
 import { getExpectedInTimeClinicsForCompleteness } from '../utils/lineReport';
-import { exportElementAsJpeg } from '../utils/exportImage';
+import {
+  ExecJpegHeaderMeta,
+  exportExecDailyTrendLineJpeg,
+  exportExecMonthlyTrendLineJpeg,
+  exportExecClinicCompareLineJpeg,
+  exportExecWorkforceLeaveOtLineJpeg,
+  exportExecCompletenessLineJpeg,
+  exportExecSummaryTableLineJpeg,
+} from '../utils/executiveLineJpegExports';
 import {
   Printer,
   ImageDown,
@@ -349,7 +357,10 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
   const [sortDesc, setSortDesc] = useState<boolean>(true);
   const [hoveredDailyIdx, setHoveredDailyIdx] = useState<number | null>(null);
   const [hoveredMonthIdx, setHoveredMonthIdx] = useState<number | null>(null);
-  const [isExportingJpeg, setIsExportingJpeg] = useState<boolean>(false);
+  const [exportingKey, setExportingKey] = useState<
+    null | 'ALL' | 'daily' | 'monthly' | 'clinic' | 'workforce' | 'completeness' | 'table'
+  >(null);
+  const [exportProgressLabel, setExportProgressLabel] = useState<string>('');
   const dashboardRef = useRef<HTMLDivElement | null>(null);
 
   const uniqueLeaves = useMemo(() => deduplicateLeaves(leaves), [leaves]);
@@ -843,19 +854,153 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleExportJpeg = async () => {
-    if (!dashboardRef.current) return;
-    setIsExportingJpeg(true);
-    try {
-      await exportElementAsJpeg(
-        dashboardRef.current,
-        `OPD_Executive_Dashboard_${selectedMonth}.jpeg`,
-        { targetWidth: 1280, pixelRatio: 2, lineMode: true, quality: 0.93 }
+  const buildJpegMeta = (): ExecJpegHeaderMeta => {
+    const scopeParts: string[] = [];
+    if (excludeLasik) scopeParts.push('ตัดศูนย์เลสิก');
+    if (excludeReferral) scopeParts.push('ตัดศูนย์รับ-ส่งต่อ');
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    return {
+      monthIso: selectedMonth,
+      monthFullLabel: formatThaiMonthFull(selectedMonth),
+      shiftLabel: shiftScope === 'ALL' ? 'รวมทุกกะเวลา' : shiftScope,
+      scopeNotes: scopeParts.length > 0 ? scopeParts.join(' • ') : undefined,
+      generatedAtLabel: `${formatThaiShortDate(getLocalTodayIso())} เวลา ${hh}:${mm} น.`,
+    };
+  };
+
+  const runSectionJpegExport = async (
+    key: 'daily' | 'monthly' | 'clinic' | 'workforce' | 'completeness' | 'table',
+    metaOverride?: ExecJpegHeaderMeta
+  ) => {
+    const meta = metaOverride || buildJpegMeta();
+    if (key === 'daily') {
+      await exportExecDailyTrendLineJpeg({
+        meta,
+        dailyPoints: dailyTrendPoints,
+        totalPt: currentStats.totalPt,
+        avgPtPerDay: currentStats.avgPtPerDay,
+        totalAdmit: currentStats.admit,
+        avgProductivity: currentStats.productivity,
+      });
+      return;
+    }
+    if (key === 'monthly') {
+      await exportExecMonthlyTrendLineJpeg({
+        meta,
+        monthlyPoints: monthlyTrendPoints,
+      });
+      return;
+    }
+    if (key === 'clinic') {
+      await exportExecClinicCompareLineJpeg({
+        meta,
+        rows: chartSortedClinics,
+        mode: clinicChartMode,
+      });
+      return;
+    }
+    if (key === 'workforce') {
+      await exportExecWorkforceLeaveOtLineJpeg({
+        meta,
+        totalStaffForce: workforceMix.totalAll,
+        skillMixRn: currentStats.skillMix,
+        activeStaffCount,
+        workforceItems: workforceMix.items,
+        leaveTotalDays: leaveSummary.totalDays,
+        leaveTotalRecords: leaveSummary.totalRecords,
+        leaveTopTypes: leaveSummary.topTypes,
+        otTotalCost: otSummary.totalCost,
+        otTotalHours: otSummary.totalHours,
+        otShiftsCount: otSummary.shiftsCount,
+        otInternalCount: otSummary.internalCount,
+        otExternalCount: otSummary.externalCount,
+      });
+      return;
+    }
+    if (key === 'completeness') {
+      await exportExecCompletenessLineJpeg({
+        meta,
+        expectedCount: completenessAudit.expectedCount,
+        elapsedWorkdays: completenessAudit.elapsedWorkdays,
+        overallPct: completenessAudit.overallPct,
+        overloadedClinics: statusDistribution.high,
+        incompleteClinics: completenessAudit.incomplete,
+      });
+      return;
+    }
+    const filterNotes: string[] = [];
+    if (tableSearch.trim()) filterNotes.push(`คำค้น: "${tableSearch.trim()}"`);
+    if (tableStatusFilter !== 'ALL') {
+      filterNotes.push(
+        tableStatusFilter === 'high'
+          ? 'เฉพาะภาระงานสูง (>115%)'
+          : tableStatusFilter === 'optimal'
+          ? 'เฉพาะเหมาะสม (85%–115%)'
+          : 'เฉพาะต่ำกว่าเกณฑ์ (<85%)'
       );
+    }
+    await exportExecSummaryTableLineJpeg({
+      meta,
+      rows: tableSortedClinics,
+      totalStats: {
+        totalPt: currentStats.totalPt,
+        avgPtPerDay: currentStats.avgPtPerDay,
+        admit: currentStats.admit,
+        input: currentStats.input,
+        productivity: currentStats.productivity,
+        skillMix: currentStats.skillMix,
+        otHours: otSummary.totalHours,
+        leaveDays: leaveSummary.totalDays,
+        clinicCount: clinicRows.length,
+      },
+      filterNote: filterNotes.length > 0 ? `ตัวกรอง: ${filterNotes.join(' • ')}` : undefined,
+      formulaNote: `สูตรคำนวณมาตรฐานเดียวกับหน้า Productivity (NHPPD ${settings.nhppd || 0.4} / หน่วยคัดกรอง ${settings.screeningNhppd ?? 0.1} / Std ${settings.stdHr || 7} ชม. / ${settings.annualHr || 2080} ชม.ต่อปี)`,
+    });
+  };
+
+  const handleExportSingleJpeg = async (
+    key: 'daily' | 'monthly' | 'clinic' | 'workforce' | 'completeness' | 'table'
+  ) => {
+    if (exportingKey) return;
+    setExportingKey(key);
+    setExportProgressLabel('');
+    try {
+      await runSectionJpegExport(key);
     } catch (err) {
-      console.error('Executive JPEG export failed:', err);
+      console.error(`Executive JPEG export (${key}) failed:`, err);
     } finally {
-      setIsExportingJpeg(false);
+      setExportingKey(null);
+      setExportProgressLabel('');
+    }
+  };
+
+  const handleExportAllJpegs = async () => {
+    if (exportingKey || monthWorkloads.length === 0) return;
+    const keys: Array<'daily' | 'monthly' | 'clinic' | 'workforce' | 'completeness' | 'table'> = [
+      'daily',
+      'monthly',
+      'clinic',
+      'workforce',
+      'completeness',
+      'table',
+    ];
+    const meta = buildJpegMeta();
+    setExportingKey('ALL');
+    try {
+      for (let i = 0; i < keys.length; i++) {
+        setExportProgressLabel(`${i + 1}/${keys.length}`);
+        await runSectionJpegExport(keys[i], meta);
+        if (i < keys.length - 1) {
+          await new Promise((resolve) => setTimeout(resolve, 350));
+        }
+      }
+    } catch (err) {
+      console.error('Executive batch JPEG export failed:', err);
+    } finally {
+      setExportingKey(null);
+      setExportProgressLabel('');
     }
   };
 
@@ -920,12 +1065,17 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
             </button>
             <button
               type="button"
-              onClick={handleExportJpeg}
-              disabled={isExportingJpeg}
-              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-semibold text-slate-800 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              onClick={handleExportAllJpegs}
+              disabled={exportingKey !== null || monthWorkloads.length === 0}
+              className="px-3.5 py-2 rounded-lg border border-teal-600/35 bg-teal-50 hover:bg-teal-100 disabled:opacity-45 text-xs font-semibold text-teal-900 inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0"
+              title="บันทึกรูปภาพแยก 6 หัวข้อสำหรับส่งทาง LINE"
             >
               <ImageDown className="w-3.5 h-3.5" />
-              <span>{isExportingJpeg ? 'กำลังสร้างรูป...' : 'บันทึก .JPEG'}</span>
+              <span>
+                {exportingKey === 'ALL'
+                  ? `กำลังบันทึก ${exportProgressLabel}...`
+                  : 'บันทึกครบ 6 รูป (LINE)'}
+              </span>
             </button>
             <button
               type="button"
@@ -1171,9 +1321,21 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
                     แสดงยอดผู้ป่วยรายวันในเดือน {formatThaiMonthShort(selectedMonth)} (แตะหรือชี้ที่แท่งเพื่อดูรายละเอียด)
                   </p>
                 </div>
-                <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-                  สูงสุด {dailyChartMax.toLocaleString()} ราย
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap hidden sm:inline">
+                    สูงสุด {dailyChartMax.toLocaleString()} ราย
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleExportSingleJpeg('daily')}
+                    disabled={exportingKey !== null}
+                    className="no-print px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="บันทึกรูปแนวโน้มผู้ป่วยนอกรายวันสำหรับส่ง LINE"
+                  >
+                    <ImageDown className="w-3.5 h-3.5" />
+                    <span>{exportingKey === 'daily' ? 'กำลังสร้าง...' : '.JPEG'}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="relative h-[220px] w-full flex flex-col justify-end">
@@ -1269,7 +1431,19 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
                     เปรียบเทียบจำนวนผู้ป่วยนอกรวม (แท่ง) และ Productivity เฉลี่ย (เส้น)
                   </p>
                 </div>
-                <span className="text-xs text-slate-500 whitespace-nowrap shrink-0">เกณฑ์ 85%–115%</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span className="text-xs text-slate-500 whitespace-nowrap hidden sm:inline">เกณฑ์ 85%–115%</span>
+                  <button
+                    type="button"
+                    onClick={() => handleExportSingleJpeg('monthly')}
+                    disabled={exportingKey !== null}
+                    className="no-print px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                    title="บันทึกรูปแนวโน้มย้อนหลัง 6 เดือนสำหรับส่ง LINE"
+                  >
+                    <ImageDown className="w-3.5 h-3.5" />
+                    <span>{exportingKey === 'monthly' ? 'กำลังสร้าง...' : '.JPEG'}</span>
+                  </button>
+                </div>
               </div>
 
               <div className="relative h-[220px] w-full">
@@ -1428,27 +1602,39 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
                 </p>
               </div>
 
-              <div className="no-print inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start sm:self-auto">
-                {(
-                  [
-                    { id: 'patients', label: 'เรียงตามผู้ป่วย' },
-                    { id: 'productivity', label: 'เรียงตาม Productivity' },
-                    { id: 'canonical', label: 'ลำดับ 17 หน่วย' },
-                  ] as const
-                ).map((mode) => (
-                  <button
-                    key={mode.id}
-                    type="button"
-                    onClick={() => setClinicChartMode(mode.id)}
-                    className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                      clinicChartMode === mode.id
-                        ? 'bg-white text-slate-900 shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {mode.label}
-                  </button>
-                ))}
+              <div className="no-print flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                <div className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+                  {(
+                    [
+                      { id: 'patients', label: 'เรียงตามผู้ป่วย' },
+                      { id: 'productivity', label: 'เรียงตาม Productivity' },
+                      { id: 'canonical', label: 'ลำดับ 17 หน่วย' },
+                    ] as const
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      onClick={() => setClinicChartMode(mode.id)}
+                      className={`px-3 py-1.5 rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                        clinicChartMode === mode.id
+                          ? 'bg-white text-slate-900 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleExportSingleJpeg('clinic')}
+                  disabled={exportingKey !== null}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title="บันทึกรูปเปรียบเทียบรายหน่วยงานสำหรับส่ง LINE"
+                >
+                  <ImageDown className="w-3.5 h-3.5" />
+                  <span>{exportingKey === 'clinic' ? 'กำลังสร้าง...' : '.JPEG'}</span>
+                </button>
               </div>
             </div>
 
@@ -1535,14 +1721,26 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
           <section className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
             {/* Workforce Mix & Leave Summary */}
             <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-5 flex flex-col">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                  <Layers className="w-4 h-4 text-slate-500" />
-                  <span>สัดส่วนกำลังคน &amp; สรุปวันลา / OT</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  การกระจายชั่วโมงปฏิบัติงานแยกตามวิชาชีพและประเภทการลาหลักของเดือนนี้
-                </p>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <Layers className="w-4 h-4 text-slate-500" />
+                    <span>สัดส่วนกำลังคน &amp; สรุปวันลา / OT</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    การกระจายชั่วโมงปฏิบัติงานแยกตามวิชาชีพและประเภทการลาหลักของเดือนนี้
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleExportSingleJpeg('workforce')}
+                  disabled={exportingKey !== null}
+                  className="no-print px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title="บันทึกรูปสัดส่วนกำลังคน & สรุปวันลา / OT สำหรับส่ง LINE"
+                >
+                  <ImageDown className="w-3.5 h-3.5" />
+                  <span>{exportingKey === 'workforce' ? 'กำลังสร้าง...' : '.JPEG'}</span>
+                </button>
               </div>
 
               {/* Stacked Workforce Bar */}
@@ -1622,14 +1820,26 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
 
             {/* Reporting Completeness & Overloaded Watchlist */}
             <div className="bg-white border border-slate-200 rounded-2xl p-5 space-y-5 flex flex-col">
-              <div>
-                <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-slate-500" />
-                  <span>ความครบถ้วนการรายงาน &amp; หน่วยงานที่ต้องติดตาม</span>
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  ตรวจสอบการส่งรายงานในเวลาราชการ ({completenessAudit.elapsedWorkdays} วันทำการที่ผ่านไปแล้ว)
-                </p>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-slate-500" />
+                    <span>ความครบถ้วนการรายงาน &amp; หน่วยงานที่ต้องติดตาม</span>
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    ตรวจสอบการส่งรายงานในเวลาราชการ ({completenessAudit.elapsedWorkdays} วันทำการที่ผ่านไปแล้ว)
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleExportSingleJpeg('completeness')}
+                  disabled={exportingKey !== null}
+                  className="no-print px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title="บันทึกรูปความครบถ้วนการรายงาน & หน่วยงานที่ต้องติดตามสำหรับส่ง LINE"
+                >
+                  <ImageDown className="w-3.5 h-3.5" />
+                  <span>{exportingKey === 'completeness' ? 'กำลังสร้าง...' : '.JPEG'}</span>
+                </button>
               </div>
 
               {/* Overall completeness meter */}
@@ -1757,6 +1967,16 @@ export const ExecutiveDashboardTab: React.FC<ExecutiveDashboardTabProps> = ({
                     </button>
                   ))}
                 </div>
+                <button
+                  type="button"
+                  onClick={() => handleExportSingleJpeg('table')}
+                  disabled={exportingKey !== null}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-45 text-[11px] font-semibold text-slate-700 inline-flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  title="บันทึกรูปตารางสรุปรายหน่วยงานสำหรับผู้บริหารสำหรับส่ง LINE"
+                >
+                  <ImageDown className="w-3.5 h-3.5" />
+                  <span>{exportingKey === 'table' ? 'กำลังสร้าง...' : '.JPEG'}</span>
+                </button>
               </div>
             </div>
 
