@@ -219,6 +219,7 @@ import { ExecutiveDashboardTab } from './components/ExecutiveDashboardTab';
 import { AdminPanelTab } from './components/AdminPanelTab';
 import { CqiReportModal } from './components/CqiReportModal';
 import { SupabaseMigrationModal } from './components/SupabaseMigrationModal';
+import { FloatingSectionJump } from './components/FloatingSectionJump';
 import { 
   ClipboardPen, 
   CalendarClock, 
@@ -8464,6 +8465,9 @@ export default function App() {
           </div>
         </div>
       </footer>
+
+      {/* Floating Right-Edge Quick-Jump Shortcut (Samsung Edge Panel style) */}
+      <FloatingSectionJump activeTab={activeTab} activeTabLabel={activeTabTitle} />
     </div>
   );
 }

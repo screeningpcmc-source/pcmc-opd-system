@@ -1893,7 +1893,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 0: Database Engine & Supabase (PostgreSQL) — Collapsed by default when configured */}
-      <div id="admin-sec-db" className="scroll-mt-4 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
+      <div id="admin-sec-db" data-jump-label="ฐานข้อมูลหลัก" className="scroll-mt-4 bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-start gap-3">
             <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
@@ -2217,7 +2217,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 1: Google Sheets & Share Link (Zero Google Sign-In) */}
-      <div id="admin-sec-sheets" className="scroll-mt-4 bg-gradient-to-r from-emerald-900 via-teal-900 to-cyan-900 text-white rounded-2xl p-5 shadow-md space-y-4">
+      <div id="admin-sec-sheets" data-jump-label="Google Sheets & Backup" className="scroll-mt-4 bg-gradient-to-r from-emerald-900 via-teal-900 to-cyan-900 text-white rounded-2xl p-5 shadow-md space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <h3 className="text-sm font-bold flex items-center gap-2 text-emerald-200">
@@ -2655,7 +2655,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 2: Staff Management Section (No Staff ID) */}
-      <div id="admin-sec-staff" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
+      <div id="admin-sec-staff" data-jump-label="บุคลากร OPD" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b pb-3">
           <div className="flex items-center gap-2">
             <Users className="w-5 h-5 text-red-600" />
@@ -3018,7 +3018,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 3: Clinic / Department Management (Admin Add / Remove Clinics) */}
-      <div id="admin-sec-clinics" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
+      <div id="admin-sec-clinics" data-jump-label="ห้องตรวจ & วันหยุด" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b pb-3">
           <div className="flex items-center gap-2">
             <Building2 className="w-5 h-5 text-teal-700" />
@@ -3570,7 +3570,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 4: Settings & Formula Constants Section */}
-      <div id="admin-sec-settings" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
+      <div id="admin-sec-settings" data-jump-label="สูตร NHPPD & OT" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-gray-200/90 p-5 space-y-4">
         <div className="flex items-center justify-between border-b pb-3">
           <div className="flex items-center gap-2">
             <Settings2 className="w-5 h-5 text-gray-700" />
@@ -4527,7 +4527,7 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       </div>
 
       {/* SECTION 5: LINE Group Daily Patient Report Automation (Multi-Schedule + Multi-Group + .JPEG) */}
-      <div id="admin-sec-line" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-emerald-200/90 p-5 space-y-4">
+      <div id="admin-sec-line" data-jump-label="LINE บอทอัตโนมัติ" className="scroll-mt-4 bg-white rounded-2xl shadow-xs border border-emerald-200/90 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-100 pb-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-xs">
