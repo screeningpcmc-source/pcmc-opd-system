@@ -2,6 +2,7 @@ export interface HnDutyDateEntry {
   date: string;
   hnCount: number;
   onLeave: boolean;
+  leaveAmount: number;
 }
 
 export interface HnDutyResolution {
@@ -83,8 +84,10 @@ function isHeadNurseRoleOrUnit(positionRaw: unknown, clinicRaw: unknown): boolea
 
 /**
  * Evaluates Head Nurse (หัวหน้าหน่วย / HN) presence across each in-time report date.
- * Rule: on each reported date, if HN has an overlapping leave record -> 0.0;
- * if HN has no leave on that date -> 1.0 always.
+ * Rule:
+ * - No leave on that date -> 1.0
+ * - Half-day leave (0.5) on that date -> 0.5
+ * - Full-day leave (1.0 or combined >= 1.0) on that date -> 0.0
  */
 export function resolveBoobyHeadNurseDuty(params: {
   targetDates: string[];
@@ -109,9 +112,11 @@ export function resolveBoobyHeadNurseDuty(params: {
       if (!sRaw) return null;
       const start = sRaw <= eRaw ? sRaw : eRaw;
       const end = sRaw <= eRaw ? eRaw : sRaw;
+      const parsedDays = Number(l?.days);
       return {
         start,
         end,
+        days: Number.isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 1,
         compactName: normalizeHnStaffCompactName(l?.staffName || l?.staffId),
         position: l?.position,
         clinic: l?.clinic,
@@ -144,37 +149,42 @@ export function resolveBoobyHeadNurseDuty(params: {
       }
     }
 
-    let hnOnLeave = false;
+    let hnLeaveTotal = 0;
     for (const lv of normalizedLeaves) {
       if (lv.start > dateYmd || lv.end < dateYmd) continue;
 
+      let matchesHn = false;
       if (lv.compactName && activeHnNames.has(lv.compactName)) {
-        hnOnLeave = true;
-        break;
-      }
-
-      if (isHeadNurseRoleOrUnit(lv.position, lv.clinic)) {
+        matchesHn = true;
+      } else if (isHeadNurseRoleOrUnit(lv.position, lv.clinic)) {
         const knownStaffRows = lv.compactName ? staffEntriesByName.get(lv.compactName) : undefined;
         if (knownStaffRows && knownStaffRows.length > 0) {
-          const anyActiveKnown = knownStaffRows.some((st) => isStaffActiveOnDateForHnCheck(st, dateYmd));
-          if (!anyActiveKnown) continue;
+          matchesHn = knownStaffRows.some((st) => isStaffActiveOnDateForHnCheck(st, dateYmd));
+        } else {
+          matchesHn = true;
         }
-        hnOnLeave = true;
-        break;
       }
+
+      if (!matchesHn) continue;
+
+      const dayLeaveAmt = lv.start === lv.end && lv.days > 0 && lv.days < 1 ? lv.days : 1;
+      hnLeaveTotal += dayLeaveAmt;
+      if (hnLeaveTotal >= 1) break;
     }
 
-    const hnCount = hnOnLeave ? 0 : 1;
+    const leaveAmount = Math.min(1, Math.max(0, Number(hnLeaveTotal.toFixed(1))));
+    const hnCount = Math.max(0, Number((1 - leaveAmount).toFixed(1)));
+    const hnOnLeave = hnCount === 0;
     totalHn += hnCount;
-    if (hnOnLeave) onLeaveDays += 1;
-    else onDutyDays += 1;
-    perDate.push({ date: dateYmd, hnCount, onLeave: hnOnLeave });
+    onDutyDays += hnCount;
+    onLeaveDays += leaveAmount;
+    perDate.push({ date: dateYmd, hnCount, onLeave: hnOnLeave, leaveAmount });
   }
 
   return {
-    totalHn,
-    onDutyDays,
-    onLeaveDays,
+    totalHn: Number(totalHn.toFixed(1)),
+    onDutyDays: Number(onDutyDays.toFixed(1)),
+    onLeaveDays: Number(onLeaveDays.toFixed(1)),
     evaluatedDays: uniqueDates.length,
     perDate,
   };

@@ -5598,9 +5598,11 @@ function resolveBoobyHeadNurseDutyGas_(targetDates, staffRows, leaveRows, lOff) 
     if (!sRaw) return;
     var s = sRaw <= eRaw ? sRaw : eRaw;
     var e = sRaw <= eRaw ? eRaw : sRaw;
+    var parsedDays = Number(lr[lOff + 6]);
     normLeaves.push({
       start: s,
       end: e,
+      days: isFinite(parsedDays) && parsedDays > 0 ? parsedDays : 1,
       compactName: stripThaiHonorificsGas_(lr[lOff + 2]).replace(/\s+/g, ''),
       position: String(lr[lOff + 3] || '').trim(),
       clinic: String(lr[lOff + 4] || '').trim()
@@ -5624,37 +5626,38 @@ function resolveBoobyHeadNurseDutyGas_(targetDates, staffRows, leaveRows, lOff) 
       }
     });
 
-    var hnOnLeave = false;
+    var hnLeaveTotal = 0;
     for (var li = 0; li < normLeaves.length; li++) {
       var lv = normLeaves[li];
       if (lv.start > dateYmd || lv.end < dateYmd) continue;
+      var matchesHn = false;
       if (lv.compactName && activeHnNames[lv.compactName]) {
-        hnOnLeave = true;
-        break;
-      }
-      if (isHnRoleOrUnitGas_(lv.position, lv.clinic)) {
+        matchesHn = true;
+      } else if (isHnRoleOrUnitGas_(lv.position, lv.clinic)) {
         var knownRows = lv.compactName ? staffByCompact[lv.compactName] : null;
         if (knownRows && knownRows.length > 0) {
-          var anyActiveKnown = knownRows.some(function(st) { return isStaffActiveOnDateGas_(st, dateYmd); });
-          if (!anyActiveKnown) continue;
+          matchesHn = knownRows.some(function(st) { return isStaffActiveOnDateGas_(st, dateYmd); });
+        } else {
+          matchesHn = true;
         }
-        hnOnLeave = true;
-        break;
       }
+      if (!matchesHn) continue;
+      var dayLeaveAmt = (lv.start === lv.end && lv.days > 0 && lv.days < 1) ? lv.days : 1;
+      hnLeaveTotal += dayLeaveAmt;
+      if (hnLeaveTotal >= 1) break;
     }
 
-    if (hnOnLeave) {
-      onLeaveDays += 1;
-    } else {
-      totalHn += 1;
-      onDutyDays += 1;
-    }
+    var leaveAmt = Math.min(1, Math.max(0, Number(hnLeaveTotal.toFixed(1))));
+    var hnCnt = Math.max(0, Number((1 - leaveAmt).toFixed(1)));
+    totalHn += hnCnt;
+    onDutyDays += hnCnt;
+    onLeaveDays += leaveAmt;
   });
 
   return {
-    totalHn: totalHn,
-    onDutyDays: onDutyDays,
-    onLeaveDays: onLeaveDays,
+    totalHn: Number(totalHn.toFixed(1)),
+    onDutyDays: Number(onDutyDays.toFixed(1)),
+    onLeaveDays: Number(onLeaveDays.toFixed(1)),
     evaluatedDays: uniqueDates.length
   };
 }

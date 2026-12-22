@@ -58,6 +58,7 @@ import {
 } from '../utils/lineReport';
 import { exportElementAsJpeg } from '../utils/exportImage';
 import { exportEyeOutTimeReportLineJpeg } from '../utils/lineJpegExports';
+import { resolveBoobyHeadNurseDuty } from '../utils/hnLeaveCheck';
 import {
   OPHTHALMOLOGY_CLINIC_NAME,
   EyeNaMappingMode,
@@ -772,6 +773,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         notes: string[];
         hasInTimeShift: boolean;
         hasActiveService: boolean;
+        hnEvaluated: boolean;
       }
     >();
 
@@ -791,6 +793,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
           notes: [],
           hasInTimeShift: false,
           hasActiveService: false,
+          hnEvaluated: false,
         });
       }
       const row = byDate.get(dateStr)!;
@@ -983,7 +986,29 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       });
     });
 
-    return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+    const sortedRows = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+
+    // Official OPD overview rule: for in-time days in ภาพรวมทั้ง OPD, count HN = 1 whenever Head Nurse is not on leave.
+    if (selectedClinic === 'ALL' && includesInTime) {
+      const inTimeDates = sortedRows.filter((r) => r.hasInTimeShift).map((r) => r.date);
+      if (inTimeDates.length > 0) {
+        const hnResolution = resolveBoobyHeadNurseDuty({
+          targetDates: inTimeDates,
+          staffList,
+          leavesList: uniqueLeaves,
+        });
+        const hnByDate = new Map(hnResolution.perDate.map((e) => [e.date, e]));
+        sortedRows.forEach((row) => {
+          if (!row.hasInTimeShift) return;
+          const entry = hnByDate.get(row.date);
+          if (!entry) return;
+          row.hn = entry.hnCount;
+          row.hnEvaluated = true;
+        });
+      }
+    }
+
+    return sortedRows;
   }, [
     filteredWorkloads,
     uniqueLeaves,
@@ -2043,6 +2068,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
 
     const minTableRows = dailyReportRows.length > 0 ? Math.max(dailyReportRows.length + 2, 16) : 14;
     const blankRowCount = Math.max(0, minTableRows - dailyReportRows.length);
+    const effectiveSumHN = dailyReportRows.reduce((sum, r) => sum + (r.hn || 0), 0);
 
     return {
       monthLabel,
@@ -2058,8 +2084,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       fmtSum,
       fmtPct,
       blankRowCount,
+      effectiveSumHN,
     };
-  }, [selectedMonth, selectedClinic, selectedShift, excludeLasik, excludeReferral, stats, dailyReportRows.length]);
+  }, [selectedMonth, selectedClinic, selectedShift, excludeLasik, excludeReferral, stats, dailyReportRows]);
 
   // Monthly aggregation for Referral Center (ศูนย์รับ - ส่งต่อผู้ป่วย)
   const referralMonthlySummary = useMemo(() => {
@@ -4385,7 +4412,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                   </td>
                   <td className="border border-black py-1 px-2 font-bold">รวมคน</td>
                   <td className="border border-black py-1 px-1 font-semibold">
-                    {officialReportMeta.fmtSum(stats.sumHN)}
+                    {officialReportMeta.fmtSum(officialReportMeta.effectiveSumHN)}
                   </td>
                   <td className="border border-black py-1 px-1 font-semibold">
                     {officialReportMeta.fmtSum(stats.sumRN)}
@@ -4410,7 +4437,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                     รวม ชม. การทำงาน (คนx8ชม.)
                   </td>
                   <td className="border border-black py-1 px-1 font-semibold">
-                    {officialReportMeta.fmtSum(stats.sumHN * 8)}
+                    {officialReportMeta.fmtSum(officialReportMeta.effectiveSumHN * 8)}
                   </td>
                   <td className="border border-black py-1 px-1 font-semibold">
                     {officialReportMeta.fmtSum(stats.sumRN * 8)}
@@ -4461,7 +4488,9 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                         {row.notes.join(', ')}
                       </td>
                       <td className="border border-black py-0.5 px-1">
-                        {officialReportMeta.fmtStaff(row.hn)}
+                        {row.hnEvaluated
+                          ? officialReportMeta.fmtSum(row.hn)
+                          : officialReportMeta.fmtStaff(row.hn)}
                       </td>
                       <td className="border border-black py-0.5 px-1 bg-[#ccfbf1]">
                         {officialReportMeta.fmtStaff(row.rn)}
@@ -4501,7 +4530,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                   <td className="border border-black py-1 px-1">รวม</td>
                   <td className="border border-black py-1 px-2"></td>
                   <td className="border border-black py-1 px-1">
-                    {officialReportMeta.fmtSum(stats.sumHN)}
+                    {officialReportMeta.fmtSum(officialReportMeta.effectiveSumHN)}
                   </td>
                   <td className="border border-black py-1 px-1">
                     {officialReportMeta.fmtSum(stats.sumRN)}
