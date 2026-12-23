@@ -23,6 +23,8 @@ import {
   isDailyWagePosition,
   formatPositionLabel,
   isOffDutyWorkload,
+  isOutTimeClosedWorkload,
+  formatClosedClinicLabel,
   getWorkloadOffDutyReason,
   getWorkloadOffDutyStaff,
   formatOffDutyStaffSummaryText,
@@ -33,7 +35,7 @@ import {
   compareClinicsByReportOrder,
 } from '../types';
 import { formatThaiFullDate, formatThaiShortDate, formatThaiDateTime, THAI_MONTHS, THAI_SHORT_MONTHS, getLocalTodayIso } from '../utils/thaiDate';
-import { isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
+import { isWeekendOrThaiHoliday, getDefaultWorkloadShiftForDateTime } from '../utils/thaiHolidays';
 import {
   buildDailyCensusLineMessage,
   getMissingInTimeClinicsForDate,
@@ -107,10 +109,7 @@ interface DailyCensusTabProps {
 const getDefaultShiftForCensusDate = (
   isoDate: string,
   customHolidays: CustomHoliday[] = []
-): WorkShift =>
-  isWeekendOrThaiHoliday(isoDate, customHolidays)
-    ? 'นอกเวลาวันหยุด 08:00-12:00'
-    : 'ในเวลา 08:00-16:00';
+): WorkShift => getDefaultWorkloadShiftForDateTime(isoDate, customHolidays);
 
 interface PremiumCensusGroup {
   key: string;
@@ -147,11 +146,21 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
 }) => {
   const showManageColumn = isAdmin || Boolean(onAdjustWorkloadPatients);
   const todayStr = getLocalTodayIso();
+  const userManualShiftRef = useRef<boolean>(false);
 
   const [date, setDate] = useState<string>(todayStr);
   const [shiftFilter, setShiftFilter] = useState<string>(() =>
     getDefaultShiftForCensusDate(todayStr, settings?.customHolidays || [])
   );
+
+  // Sync default shift when customHolidays finish loading asynchronously (unless user changed shift manually)
+  useEffect(() => {
+    if (userManualShiftRef.current) return;
+    const expected = getDefaultShiftForCensusDate(date, settings?.customHolidays || []);
+    if (expected !== shiftFilter) {
+      setShiftFilter(expected);
+    }
+  }, [settings?.customHolidays, date]);
   const [lineSendFormat, setLineSendFormat] = useState<LineSendFormat>(() =>
     resolveLineSendFormat(settings?.lineSendFormat, settings?.lineSendAsImage)
   );
@@ -1008,6 +1017,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
               value={date}
               onChange={(newDate) => {
                 setDate(newDate);
+                userManualShiftRef.current = false;
                 setShiftFilter(getDefaultShiftForCensusDate(newDate, settings?.customHolidays || []));
               }}
               className="w-40"
@@ -1020,7 +1030,10 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
             <label className="text-xs font-bold text-gray-700">กะเวลา:</label>
             <select
               value={shiftFilter}
-              onChange={(e) => setShiftFilter(e.target.value)}
+              onChange={(e) => {
+                userManualShiftRef.current = true;
+                setShiftFilter(e.target.value);
+              }}
               className="text-xs rounded-lg border-gray-300 py-1.5 px-2.5 border bg-white"
             >
               <option value="ALL">-- ทุกกะเวลา (รวมทั้งวัน) --</option>
@@ -1195,12 +1208,24 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                   </div>
                 )}
 
-                {outTimeMissingInfo.offDutyClinics.length > 0 && (
-                  <p className="text-[11px] text-violet-800 font-medium pt-0.5">
-                    แผนกที่บันทึก Off เวร ({outTimeMissingInfo.offDutyClinics.length}):{' '}
-                    {outTimeMissingInfo.offDutyClinics.join(', ')}
+                {outTimeMissingInfo.closedTodayClinics.length > 0 && (
+                  <p className="text-[11px] text-rose-800 font-semibold pt-0.5">
+                    ปิดให้บริการวันนี้ ({outTimeMissingInfo.closedTodayClinics.length} แผนก • ไม่นำมาคิดเป็นยอดค้าง):{' '}
+                    {outTimeMissingInfo.closedTodayClinics.map(formatClosedClinicLabel).join(', ')}
                   </p>
                 )}
+
+                {(() => {
+                  const otherOffDuty = outTimeMissingInfo.offDutyClinics.filter(
+                    (c) => !outTimeMissingInfo.closedTodayClinics.includes(c)
+                  );
+                  if (otherOffDuty.length === 0) return null;
+                  return (
+                    <p className="text-[11px] text-violet-800 font-medium pt-0.5">
+                      แผนกที่บันทึก Off เวร ({otherOffDuty.length}): {otherOffDuty.join(', ')}
+                    </p>
+                  );
+                })()}
 
                 {outTimeMissingInfo.closedByScheduleClinics.length > 0 && (
                   <p className="text-[11px] text-gray-600 pt-0.5">
@@ -1311,6 +1336,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                   <>
                     {displayedRegularWorkloads.map((w, index) => {
                       const itemIsOffDuty = isOffDutyWorkload(w);
+                      const itemIsClosed = isOutTimeClosedWorkload(w);
                       const itemOffReason = getWorkloadOffDutyReason(w);
                       const itemOffStaff = getWorkloadOffDutyStaff(w);
                       const hasRefDetails = !itemIsOffDuty && isReferralWorkload(w) && Boolean(w.referralData);
@@ -1321,7 +1347,9 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                         <React.Fragment key={w.id}>
                           <tr
                             className={`interactive-row ${
-                              itemIsOffDuty
+                              itemIsClosed
+                                ? 'bg-rose-50/60 hover:bg-rose-50 border-t border-rose-200'
+                                : itemIsOffDuty
                                 ? 'bg-violet-50/75 hover:bg-violet-100/50 border-t border-violet-200'
                                 : refData
                                 ? 'bg-indigo-50/75 hover:bg-indigo-100/60 border-t-2 border-indigo-200'
@@ -1330,7 +1358,9 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                           >
                             <td
                               className={`py-2 px-1 text-center print:px-0.5 print:py-1 ${
-                                itemIsOffDuty
+                                itemIsClosed
+                                  ? 'font-bold text-rose-900'
+                                  : itemIsOffDuty
                                   ? 'font-bold text-violet-900'
                                   : refData
                                   ? 'font-bold text-indigo-900'
@@ -1341,14 +1371,23 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                             </td>
                             <td
                               className={`py-2 px-2 break-words print:px-1 print:py-1 ${
-                                itemIsOffDuty
+                                itemIsClosed
+                                  ? 'font-extrabold text-rose-950'
+                                  : itemIsOffDuty
                                   ? 'font-extrabold text-violet-950'
                                   : refData
                                   ? 'font-extrabold text-indigo-950'
                                   : 'font-bold text-gray-900'
                               }`}
                             >
-                              {itemIsOffDuty ? (
+                              {itemIsClosed ? (
+                                <div className="inline-flex items-center gap-1 flex-wrap">
+                                  <span>{w.clinic}</span>
+                                  <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-rose-100 text-rose-900 border border-rose-200 print:text-[7.5px] print:px-1">
+                                    ปิดให้บริการ
+                                  </span>
+                                </div>
+                              ) : itemIsOffDuty ? (
                                 <div className="inline-flex items-center gap-1 flex-wrap">
                                   <span>{w.clinic}</span>
                                   <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-violet-200/85 text-violet-950 print:text-[7.5px] print:px-1">
@@ -1405,7 +1444,12 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                               }`}
                               title={w.note}
                             >
-                              {itemIsOffDuty ? (
+                              {itemIsClosed ? (
+                                <div className="whitespace-normal break-words text-rose-900 font-bold">
+                                  {formatClosedClinicLabel(w.clinic)}
+                                  {w.note ? ` • ${w.note}` : ''}
+                                </div>
+                              ) : itemIsOffDuty ? (
                                 <div className="whitespace-normal break-words">
                                   <span className="font-bold">Off เวร{itemOffReason ? `: ${itemOffReason}` : ''}</span>
                                   {w.note ? ` • ${w.note}` : ''}

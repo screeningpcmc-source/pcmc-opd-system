@@ -12,6 +12,8 @@ import {
   getReferralTotalCount,
   getReferralAdmitCount,
   isOffDutyWorkload,
+  isOutTimeClosedWorkload,
+  formatClosedClinicLabel,
   getWorkloadOffDutyReason,
   getWorkloadOffDutyStaff,
   formatOffDutyStaffSummaryText,
@@ -202,8 +204,11 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     const effAdmit = isRef && refData ? getReferralAdmitCount(refData) : w.admit || 0;
     const naVal = w.na !== undefined ? w.na : w.pca || 0;
     const offDuty = isOffDutyWorkload(w);
+    const closedService = isOutTimeClosedWorkload(w);
     const offStaff = getWorkloadOffDutyStaff(w);
-    const offNote = offDuty
+    const offNote = closedService
+      ? `${formatClosedClinicLabel(w.clinic)}${w.note ? ` • ${w.note}` : ''}`
+      : offDuty
       ? `Off เวร${getWorkloadOffDutyReason(w) ? `: ${getWorkloadOffDutyReason(w)}` : ''}${w.note ? ` • ${w.note}` : ''}`
       : offStaff.length > 0
       ? `Off รายวัน: ${formatOffDutyStaffSummaryText(offStaff)}${w.note ? ` | ${w.note}` : ''}`
@@ -225,6 +230,8 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
       clinicText: w.clinic,
       badgeText: isRef
         ? `รวม ${REFERRAL_ITEM_DEFINITIONS.length} รายการ`
+        : closedService
+        ? 'ปิดให้บริการ'
         : offDuty
         ? 'Off เวร'
         : offStaff.length > 0

@@ -17,6 +17,8 @@ import {
   getReferralTotalCount,
   LineAutoReportDayMode,
   isOffDutyWorkload,
+  isOutTimeClosedWorkload,
+  formatClosedClinicLabel,
   getWorkloadOffDutyReason,
   getWorkloadOffDutyStaff,
   formatOffDutyStaffSummaryText,
@@ -184,6 +186,7 @@ export function getMissingOutTimeClinicsForDate(params: {
   reportedClinics: string[];
   missingClinics: string[];
   offDutyClinics: string[];
+  closedTodayClinics: string[];
   closedByScheduleClinics: string[];
   weekday: IsoWeekday | null;
   weekdayLabel: string;
@@ -207,6 +210,7 @@ export function getMissingOutTimeClinicsForDate(params: {
 
   const reportedSet = new Set<string>();
   const offDutySet = new Set<string>();
+  const closedTodaySet = new Set<string>();
 
   params.workloads.forEach((w) => {
     if (normalizeWorkloadDateStr(w.date) !== normDate) return;
@@ -217,6 +221,9 @@ export function getMissingOutTimeClinicsForDate(params: {
     if (!unit) return;
     if (isOffDutyWorkload(w)) {
       offDutySet.add(unit);
+      if (isOutTimeClosedWorkload(w)) {
+        closedTodaySet.add(unit);
+      }
     } else {
       reportedSet.add(unit);
     }
@@ -229,6 +236,7 @@ export function getMissingOutTimeClinicsForDate(params: {
     (c) => !reportedSet.has(c) && !offDutySet.has(c)
   );
   const offDutyClinics = expectedClinics.filter((c) => offDutySet.has(c));
+  const closedTodayClinics = expectedClinics.filter((c) => closedTodaySet.has(c));
 
   return {
     allOutTimeClinics,
@@ -236,6 +244,7 @@ export function getMissingOutTimeClinicsForDate(params: {
     reportedClinics,
     missingClinics,
     offDutyClinics,
+    closedTodayClinics,
     closedByScheduleClinics,
     weekday,
     weekdayLabel,
@@ -252,6 +261,12 @@ export function buildOutTimeMissingClinicsAlert(params: {
 }): string {
   const info = getMissingOutTimeClinicsForDate(params);
   const formattedThaiDate = formatThaiFullDate(params.date);
+  const closedTodayNote =
+    info.closedTodayClinics.length > 0
+      ? `\n(งดออกตรวจวันนี้ ${info.closedTodayClinics.length} แผนก: ${info.closedTodayClinics
+          .map(formatClosedClinicLabel)
+          .join(', ')})`
+      : '';
   const closedNote =
     info.closedByScheduleClinics.length > 0
       ? `\n(ปิดตามตารางประจำสัปดาห์ ${info.closedByScheduleClinics.length} แผนก: ${info.closedByScheduleClinics.join(', ')})`
@@ -260,13 +275,13 @@ export function buildOutTimeMissingClinicsAlert(params: {
     return `ℹ️ ไม่มีแผนกที่เปิดตรวจนอกเวลาตามตารางประจำสัปดาห์ (${info.weekdayLabel || formattedThaiDate})${closedNote}`;
   }
   if (info.missingClinics.length === 0) {
-    return `✅ รายงานภาระงานนอกเวลา (${params.shift}) ประจำวันที่ ${formattedThaiDate} ส่งครบทั้ง ${info.expectedClinics.length} แผนกที่เปิดบริการแล้ว!${closedNote}`;
+    return `✅ รายงานภาระงานนอกเวลา (${params.shift}) ประจำวันที่ ${formattedThaiDate} ส่งครบทั้ง ${info.expectedClinics.length} แผนกที่เปิดบริการแล้ว!${closedTodayNote}${closedNote}`;
   }
   const listLines = info.missingClinics.map((c, idx) => `${idx + 1}. ${c}`);
   return `⏳ แจ้งเตือนแผนกที่ยังไม่ได้รายงานภาระงานนอกเวลา (${params.shift})
 📅 ประจำวันที่: ${formattedThaiDate}${info.weekdayLabel ? ` (${info.weekdayLabel})` : ''} • รายงานแล้ว ${info.reportedClinics.length}/${info.expectedClinics.length} แผนกที่เปิดบริการ
 แผนกที่ยังไม่รายงาน (${info.missingClinics.length} แผนก):
-${listLines.join('\n')}${closedNote}`;
+${listLines.join('\n')}${closedTodayNote}${closedNote}`;
 }
 
 export interface MonthlyLineQuotaScheduleBreakdown {
@@ -582,6 +597,9 @@ export function buildDailyCensusLineMessage({
     const lines = regularWorkloads.map((w) => {
       const rowShiftSuffix = includeRowShiftTag ? ` (${w.shift})` : '';
       if (isOffDutyWorkload(w)) {
+        if (isOutTimeClosedWorkload(w)) {
+          return `• ${formatClosedClinicLabel(w.clinic)}${rowShiftSuffix}`;
+        }
         const offReason = getWorkloadOffDutyReason(w);
         return `• ${w.clinic}${rowShiftSuffix}: ⏸️ Off เวร${offReason ? ` (${offReason})` : ''}`;
       }

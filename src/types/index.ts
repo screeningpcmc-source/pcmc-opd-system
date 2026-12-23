@@ -452,6 +452,24 @@ export function getWorkloadOffDutyReason(
   return parsed.offDutyReason || '';
 }
 
+export const OUT_TIME_CLOSED_REASON = 'ปิดให้บริการ';
+
+export function isOutTimeClosedWorkload(
+  w?: Pick<DailyWorkload, 'isOffDuty' | 'offDutyReason' | 'note'> | null
+): boolean {
+  if (!isOffDutyWorkload(w)) return false;
+  return getWorkloadOffDutyReason(w).includes(OUT_TIME_CLOSED_REASON);
+}
+
+export function formatClosedClinicLabel(clinicName: string): string {
+  const clean = String(clinicName || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return 'ปิดให้บริการ';
+  if (clean.startsWith('คลินิก') || clean.startsWith('ศูนย์') || clean.startsWith('หน่วย')) {
+    return `${clean} ปิดให้บริการ`;
+  }
+  return `คลินิก${clean} ปิดให้บริการ`;
+}
+
 export function getWorkloadOffDutyStaff(
   w?: Pick<DailyWorkload, 'offDutyStaff' | 'note'> | null
 ): OffDutyStaffEntry[] {
