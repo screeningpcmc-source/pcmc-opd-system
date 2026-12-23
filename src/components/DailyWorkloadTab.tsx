@@ -81,7 +81,11 @@ import {
   THAI_SHORT_MONTHS,
   getLocalTodayIso,
 } from '../utils/thaiDate';
-import { getDefaultWorkloadShiftForDateTime, isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
+import {
+  getDefaultWorkloadShiftForDateTime,
+  getHolidaysForYear,
+  isWeekendOrThaiHoliday,
+} from '../utils/thaiHolidays';
 import { ThaiDateInput } from './ThaiDateInput';
 import { 
   ClipboardPen, 
@@ -273,13 +277,19 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       hours: number;
     }[];
   } | null>(null);
-  const [pendingOutTimePrompt, setPendingOutTimePrompt] = useState<{
+  type OutTimeOpenPromptItem = {
     date: string;
     outTimeShift: WorkShift;
     clinic: string;
     reporter: string;
-  } | null>(null);
+    isUpcomingHoliday: boolean;
+    dayPrefix: string;
+    holidayName?: string;
+  };
+  const [pendingOutTimeQueue, setPendingOutTimeQueue] = useState<OutTimeOpenPromptItem[]>([]);
+  const [pendingOutTimeTotal, setPendingOutTimeTotal] = useState<number>(0);
   const [isSavingOutTimeClosed, setIsSavingOutTimeClosed] = useState<boolean>(false);
+  const pendingOutTimePrompt = pendingOutTimeQueue[0] || null;
 
   // Embedded After-Hours OT Staff Entry State (Required for นอกเวลาเย็น & นอกเวลาวันหยุด)
   const [otHours, setOtHours] = useState<number>(() =>
@@ -591,6 +601,42 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     }
   }, [customHolidays, date]);
 
+  const addIsoDaysLocal = (isoDate: string, days: number): string => {
+    const parts = normalizeWorkloadDateStr(isoDate).split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return isoDate;
+    const d = new Date(parts[0], parts[1] - 1, parts[2] + days);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+
+  const getThaiWeekdayDateLabel = (isoDate: string): string => {
+    const parts = normalizeWorkloadDateStr(isoDate).split('-').map(Number);
+    if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
+      return formatThaiShortDate(isoDate);
+    }
+    const d = new Date(parts[0], parts[1] - 1, parts[2]);
+    const weekdays = [
+      'วันอาทิตย์',
+      'วันจันทร์',
+      'วันอังคาร',
+      'วันพุธ',
+      'วันพฤหัสบดี',
+      'วันศุกร์',
+      'วันเสาร์',
+    ];
+    return `${weekdays[d.getDay()]}ที่ ${formatThaiShortDate(isoDate)}`;
+  };
+
+  const getHolidayNameForDate = (isoDate: string): string | undefined => {
+    const norm = normalizeWorkloadDateStr(isoDate);
+    const year = Number(norm.split('-')[0]);
+    if (!Number.isFinite(year)) return undefined;
+    const holidayMap = getHolidaysForYear(year, customHolidays);
+    return holidayMap.get(norm)?.name;
+  };
+
   const maybePromptOutTimeOpenAfterInTimeSave = (
     savedDate: string,
     savedShift: string,
@@ -604,30 +650,80 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       (c) => (c || '').trim() === cleanClinic
     );
     if (!hasOutTimeClinic) return;
-    if (!isOutTimeClinicOpenOnDate(cleanClinic, savedDate, settings?.outTimeWeeklySchedule)) {
-      return;
+
+    const normSavedDate = normalizeWorkloadDateStr(savedDate);
+    const hasExistingRecord = (targetDate: string, targetShift: WorkShift): boolean => {
+      const normDate = normalizeWorkloadDateStr(targetDate);
+      return workloads.some(
+        (w) =>
+          normalizeWorkloadDateStr(w.date) === normDate &&
+          normalizeWorkloadShiftStr(w.shift) === targetShift &&
+          (w.clinic || '').trim() === cleanClinic
+      );
+    };
+
+    const nextQueue: OutTimeOpenPromptItem[] = [];
+
+    // 1. Same-day out-time shift (e.g., Friday evening 16:00-20:00)
+    if (isOutTimeClinicOpenOnDate(cleanClinic, normSavedDate, settings?.outTimeWeeklySchedule)) {
+      const sameDayShift: WorkShift = isWeekendOrThaiHoliday(normSavedDate, customHolidays)
+        ? 'นอกเวลาวันหยุด 08:00-12:00'
+        : 'นอกเวลาเย็น 16:00-20:00';
+      if (!hasExistingRecord(normSavedDate, sameDayShift)) {
+        nextQueue.push({
+          date: normSavedDate,
+          outTimeShift: sameDayShift,
+          clinic: cleanClinic,
+          reporter: savedReporter || '',
+          isUpcomingHoliday: false,
+          dayPrefix: 'วันนี้',
+          holidayName: getHolidayNameForDate(normSavedDate),
+        });
+      }
     }
-    const targetOutTimeShift: WorkShift = isWeekendOrThaiHoliday(savedDate, customHolidays)
-      ? 'นอกเวลาวันหยุด 08:00-12:00'
-      : 'นอกเวลาเย็น 16:00-20:00';
-    const normDate = normalizeWorkloadDateStr(savedDate);
-    const alreadyExists = workloads.some(
-      (w) =>
-        normalizeWorkloadDateStr(w.date) === normDate &&
-        normalizeWorkloadShiftStr(w.shift) === targetOutTimeShift &&
-        (w.clinic || '').trim() === cleanClinic
-    );
-    if (alreadyExists) return;
-    setPendingOutTimePrompt({
-      date: savedDate,
-      outTimeShift: targetOutTimeShift,
-      clinic: cleanClinic,
-      reporter: savedReporter || '',
+
+    // 2. Consecutive upcoming weekends / Thai public holidays (ask the workday before)
+    for (let offset = 1; offset <= 10; offset += 1) {
+      const upcomingDate = addIsoDaysLocal(normSavedDate, offset);
+      if (!isWeekendOrThaiHoliday(upcomingDate, customHolidays)) {
+        break;
+      }
+      if (!isOutTimeClinicOpenOnDate(cleanClinic, upcomingDate, settings?.outTimeWeeklySchedule)) {
+        continue;
+      }
+      const holidayShift: WorkShift = 'นอกเวลาวันหยุด 08:00-12:00';
+      if (hasExistingRecord(upcomingDate, holidayShift)) {
+        continue;
+      }
+      nextQueue.push({
+        date: upcomingDate,
+        outTimeShift: holidayShift,
+        clinic: cleanClinic,
+        reporter: savedReporter || '',
+        isUpcomingHoliday: true,
+        dayPrefix: getThaiWeekdayDateLabel(upcomingDate),
+        holidayName: getHolidayNameForDate(upcomingDate),
+      });
+    }
+
+    if (nextQueue.length === 0) return;
+    setPendingOutTimeTotal(nextQueue.length);
+    setPendingOutTimeQueue(nextQueue);
+  };
+
+  const advanceOutTimePromptQueue = () => {
+    setPendingOutTimeQueue((prev) => {
+      const next = prev.slice(1);
+      if (next.length === 0) {
+        setPendingOutTimeTotal(0);
+      }
+      return next;
     });
   };
 
   const handleConfirmOutTimeClosed = async () => {
-    if (!pendingOutTimePrompt || isSavingOutTimeClosed) return;
+    const currentPrompt = pendingOutTimeQueue[0];
+    if (!currentPrompt || isSavingOutTimeClosed) return;
     setIsSavingOutTimeClosed(true);
     try {
       const closedNote = formatWorkloadNoteForSheet('', undefined, {
@@ -635,10 +731,10 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         offDutyReason: OUT_TIME_CLOSED_REASON,
       });
       const closedEntry: DailyWorkload = {
-        id: `WL-CLOSED-${Date.now()}`,
-        date: pendingOutTimePrompt.date,
-        shift: pendingOutTimePrompt.outTimeShift,
-        clinic: pendingOutTimePrompt.clinic,
+        id: `WL-CLOSED-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        date: currentPrompt.date,
+        shift: currentPrompt.outTimeShift,
+        clinic: currentPrompt.clinic,
         totalPt: 0,
         adultPt: 0,
         childPt: 0,
@@ -653,16 +749,16 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         note: closedNote,
         isOffDuty: true,
         offDutyReason: OUT_TIME_CLOSED_REASON,
-        reporter: pendingOutTimePrompt.reporter,
-        clinicGroup: pendingOutTimePrompt.clinic === PREMIUM_CLINIC_GROUP ? PREMIUM_CLINIC_GROUP : '',
+        reporter: currentPrompt.reporter,
+        clinicGroup: currentPrompt.clinic === PREMIUM_CLINIC_GROUP ? PREMIUM_CLINIC_GROUP : '',
         poolId: '',
-        recordType: pendingOutTimePrompt.clinic === PREMIUM_CLINIC_GROUP ? 'PREMIUM_POOL' : 'STANDARD',
+        recordType: currentPrompt.clinic === PREMIUM_CLINIC_GROUP ? 'PREMIUM_POOL' : 'STANDARD',
         timestamp: new Date().toISOString(),
       };
       await Promise.resolve(onSaveWorkload(closedEntry, null, null, null));
     } finally {
       setIsSavingOutTimeClosed(false);
-      setPendingOutTimePrompt(null);
+      advanceOutTimePromptQueue();
     }
   };
 
@@ -5493,33 +5589,48 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
           aria-labelledby="out-time-open-prompt-title"
         >
           <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
-            <div className="px-5 py-4 bg-slate-900 text-white flex items-center gap-2.5">
-              <Clock className="w-5 h-5 text-teal-300 shrink-0" />
-              <div>
-                <h3 id="out-time-open-prompt-title" className="text-sm font-bold">
-                  ยืนยันคลินิกนอกเวลาราชการวันนี้
-                </h3>
-                <p className="text-[11px] text-slate-300">
-                  {pendingOutTimePrompt.clinic} • {formatThaiShortDate(pendingOutTimePrompt.date)} ({pendingOutTimePrompt.outTimeShift})
-                </p>
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-2.5">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Clock className="w-5 h-5 text-teal-300 shrink-0" />
+                <div className="min-w-0">
+                  <h3 id="out-time-open-prompt-title" className="text-sm font-bold truncate">
+                    {pendingOutTimePrompt.isUpcomingHoliday
+                      ? 'ยืนยันคลินิกนอกเวลาวันหยุดล่วงหน้า'
+                      : 'ยืนยันคลินิกนอกเวลาราชการวันนี้'}
+                  </h3>
+                  <p className="text-[11px] text-slate-300 truncate">
+                    {pendingOutTimePrompt.clinic} • {formatThaiShortDate(pendingOutTimePrompt.date)} ({pendingOutTimePrompt.outTimeShift})
+                  </p>
+                </div>
               </div>
+              {pendingOutTimeTotal > 1 && (
+                <span className="shrink-0 px-2 py-0.5 rounded-full bg-teal-500/20 border border-teal-400/40 text-[11px] font-bold text-teal-200 tabular-nums">
+                  {pendingOutTimeTotal - pendingOutTimeQueue.length + 1} / {pendingOutTimeTotal}
+                </span>
+              )}
             </div>
 
             <div className="p-5 space-y-4">
               <div className="space-y-1.5 text-center">
                 <p className="text-base font-bold text-slate-900 leading-snug">
-                  วันนี้
+                  {pendingOutTimePrompt.dayPrefix}
+                  {pendingOutTimePrompt.isUpcomingHoliday ? ' ' : ''}
                   {pendingOutTimePrompt.clinic.startsWith('คลินิก') ||
                   pendingOutTimePrompt.clinic.startsWith('ศูนย์') ||
                   pendingOutTimePrompt.clinic.startsWith('หน่วย')
-                    ? ' '
+                    ? pendingOutTimePrompt.isUpcomingHoliday
+                      ? ''
+                      : ' '
                     : 'คลินิก'}
                   {pendingOutTimePrompt.clinic}
                   <br />
-                  เปิดตรวจนอกเวลาราชการหรือไม่?
+                  {pendingOutTimePrompt.isUpcomingHoliday
+                    ? 'เปิดให้บริการนอกเวลาวันหยุดหรือไม่?'
+                    : 'เปิดตรวจนอกเวลาราชการหรือไม่?'}
                 </p>
                 <p className="text-xs font-medium text-teal-700">
                   กะ{pendingOutTimePrompt.outTimeShift} • {formatThaiShortDate(pendingOutTimePrompt.date)}
+                  {pendingOutTimePrompt.holidayName ? ` (${pendingOutTimePrompt.holidayName})` : ''}
                 </p>
               </div>
               <p className="text-xs text-slate-500 text-center leading-relaxed">
@@ -5528,14 +5639,14 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 <strong className="text-rose-700">
                   &ldquo;{formatClosedClinicLabel(pendingOutTimePrompt.clinic)}&rdquo;
                 </strong>{' '}
-                และไม่แจ้งเตือนว่ายังไม่ได้ลงยอดผู้ป่วย
+                ในวันดังกล่าวและไม่แจ้งเตือนว่ายังไม่ได้ลงยอดผู้ป่วย
               </p>
 
               <div className="grid grid-cols-2 gap-3 pt-1">
                 <button
                   type="button"
                   disabled={isSavingOutTimeClosed}
-                  onClick={() => setPendingOutTimePrompt(null)}
+                  onClick={advanceOutTimePromptQueue}
                   className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold cursor-pointer transition-colors"
                 >
                   ใช่
