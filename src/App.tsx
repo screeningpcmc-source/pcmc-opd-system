@@ -67,6 +67,7 @@ import {
   LineReportDayRule,
   ExternalOtStaffPreset,
   normalizeExternalOtStaffPresets,
+  getDefaultOtHoursForShift,
 } from './types';
 import type { AdjustPatientPatch } from './components/AdjustPatientModal';
 import { 
@@ -3170,6 +3171,9 @@ export default function App() {
           (cc.isExternal ? (cc.affiliation || 'ภายนอก OPD') : (staff ? staff.homeClinic : entry.clinic));
         const resolvedShift =
           cc.shift || (cc.isExternal ? 'OT ในเวลาราชการ 08:00-16:00' : entry.shift);
+        const fullShiftHrs = getDefaultOtHoursForShift(resolvedShift, dbRef.current.settings?.stdHr);
+        const computedHours =
+          amount === 0.5 ? Math.round(fullShiftHrs * 0.5 * 100) / 100 : fullShiftHrs;
         const candidateOt: OTAttendance = {
           id: `OT-CROSS-${Date.now()}-${idx}`,
           date: entry.date,
@@ -3178,6 +3182,7 @@ export default function App() {
           position: cc.position || (staff ? staff.position : 'RN'),
           homeClinic: resolvedHome,
           workClinic: workClinicVal,
+          hours: computedHours,
           ...(cc.isExternal
             ? { isExternal: true, affiliation: cc.affiliation || resolvedHome }
             : {}),
@@ -3651,6 +3656,9 @@ export default function App() {
           (cc.isExternal ? (cc.affiliation || 'ภายนอก OPD') : (staff ? staff.homeClinic : PREMIUM_CLINIC_GROUP));
         const resolvedShift =
           cc.shift || (cc.isExternal ? 'OT ในเวลาราชการ 08:00-16:00' : primaryEntry.shift);
+        const fullShiftHrs = getDefaultOtHoursForShift(resolvedShift, dbRef.current.settings?.stdHr);
+        const computedHours =
+          amount === 0.5 ? Math.round(fullShiftHrs * 0.5 * 100) / 100 : fullShiftHrs;
         const candidateOt: OTAttendance = {
           id: `OT-CROSS-${Date.now()}-${idx}`,
           date: primaryEntry.date,
@@ -3659,6 +3667,7 @@ export default function App() {
           position: cc.position || (staff ? staff.position : 'RN'),
           homeClinic: resolvedHome,
           workClinic: workClinicVal,
+          hours: computedHours,
           ...(cc.isExternal
             ? { isExternal: true, affiliation: cc.affiliation || resolvedHome }
             : {}),

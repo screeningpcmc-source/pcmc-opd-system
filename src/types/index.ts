@@ -153,6 +153,85 @@ export interface StaffMember {
   endDate?: string; // วันที่ลาออก/เกษียณ (YYYY-MM-DD)
 }
 
+export type StaffTransferType = 'INTERNAL_OPD' | 'EXTERNAL_UNIT';
+
+export interface StaffTransferRecord {
+  id: string;
+  staffId: string;
+  employeeCode?: string;
+  staffName: string;
+  position: StaffPosition;
+  transferType: StaffTransferType;
+  fromClinic: string;
+  toClinic: string;
+  effectiveDate: string; // YYYY-MM-DD
+  fiscalYear: number; // ปีงบประมาณ พ.ศ. (เช่น 2570 สำหรับ ต.ค. 2569 - ก.ย. 2570)
+  note?: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
+export function getThaiFiscalYearFromIso(isoDate?: string): number {
+  const clean = String(isoDate || '').trim();
+  const match = clean.match(/^(\d{4})-(\d{2})-/);
+  if (match) {
+    const gYear = Number(match[1]);
+    const month = Number(match[2]);
+    if (Number.isFinite(gYear) && Number.isFinite(month)) {
+      return month >= 10 ? gYear + 544 : gYear + 543;
+    }
+  }
+  const now = new Date();
+  return now.getMonth() + 1 >= 10 ? now.getFullYear() + 544 : now.getFullYear() + 543;
+}
+
+export function normalizeStaffTransfers(raw: unknown): StaffTransferRecord[] {
+  let list: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      list = JSON.parse(trimmed);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  const out: StaffTransferRecord[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const id = String(obj.id || '').trim();
+    const staffId = String(obj.staffId || '').trim();
+    const staffName = String(obj.staffName || '').trim();
+    const fromClinic = String(obj.fromClinic || '').trim();
+    const toClinic = String(obj.toClinic || '').trim();
+    const effectiveDate = String(obj.effectiveDate || '').trim();
+    const transferType: StaffTransferType =
+      obj.transferType === 'EXTERNAL_UNIT' ? 'EXTERNAL_UNIT' : 'INTERNAL_OPD';
+    if (!id || !staffName || !toClinic || !effectiveDate || seen.has(id)) continue;
+    seen.add(id);
+    const fyRaw = Number(obj.fiscalYear);
+    out.push({
+      id,
+      staffId,
+      ...(obj.employeeCode ? { employeeCode: String(obj.employeeCode).trim() } : {}),
+      staffName,
+      position: normalizeStaffPosition(String(obj.position || 'RN')),
+      transferType,
+      fromClinic,
+      toClinic,
+      effectiveDate,
+      fiscalYear: Number.isFinite(fyRaw) && fyRaw > 2400 ? fyRaw : getThaiFiscalYearFromIso(effectiveDate),
+      ...(obj.note ? { note: String(obj.note).trim() } : {}),
+      createdAt: String(obj.createdAt || new Date().toISOString()),
+      ...(obj.createdBy ? { createdBy: String(obj.createdBy).trim() } : {}),
+    });
+  }
+  return out.sort((a, b) => (b.effectiveDate || '').localeCompare(a.effectiveDate || '') || b.createdAt.localeCompare(a.createdAt));
+}
+
 export function isLegacyGeneratedStaffId(id?: string): boolean {
   const s = (id || '').trim();
   return !s || /^STF-/i.test(s);
@@ -677,6 +756,8 @@ export interface SystemSettings {
   supabaseLastSyncedAt?: string;
   // Remembered Frequent External / Guest OT Staff (Synced across machines)
   externalOtStaffPresets?: ExternalOtStaffPreset[];
+  // Staff Transfer History (Internal OPD clinic move & External IPD/ER move for Unit Cost / FY)
+  staffTransfers?: StaffTransferRecord[];
 }
 
 export type IsoWeekday = 1 | 2 | 3 | 4 | 5 | 6 | 7; // 1 = จันทร์ ... 7 = อาทิตย์
@@ -1592,12 +1673,23 @@ export function formatOtWorkClinicForSheet(
   const parsed = parseOtWorkClinic(rawWorkClinic);
   const baseClinic = formatOtWorkClinicValue(parsed.clinic, parsed.amount, parsed.periodLabel);
   if (!baseClinic) return '';
-  const defaultHrs = getDefaultOtHoursForShift(shift);
+  const fullDefaultHrs = getDefaultOtHoursForShift(shift);
+  const defaultHrs =
+    parsed.amount === 0.5 ? Math.round(fullDefaultHrs * 0.5 * 100) / 100 : fullDefaultHrs;
   const effectiveHrs =
     hours !== undefined && Number.isFinite(Number(hours)) && Number(hours) > 0
       ? Number(hours)
       : parsed.hours;
-  if (effectiveHrs !== undefined && Math.abs(effectiveHrs - defaultHrs) > 0.001) {
+  const isLegacyFullInTimeOnHalf =
+    parsed.amount === 0.5 &&
+    (shift === 'ในเวลา 08:00-16:00' || shift === 'OT ในเวลาราชการ 08:00-16:00') &&
+    effectiveHrs !== undefined &&
+    Math.abs(effectiveHrs - fullDefaultHrs) < 0.001;
+  if (
+    effectiveHrs !== undefined &&
+    !isLegacyFullInTimeOnHalf &&
+    Math.abs(effectiveHrs - defaultHrs) > 0.001
+  ) {
     return `${baseClinic} (${effectiveHrs} ชม.)`;
   }
   return baseClinic;
@@ -1607,11 +1699,36 @@ export function getEffectiveOtHours(
   ot: Pick<OTAttendance, 'hours' | 'shift' | 'workClinic'>,
   stdHr: number = 7
 ): number {
-  const explicit = Number(ot.hours);
-  if (Number.isFinite(explicit) && explicit > 0) return explicit;
   const parsed = parseOtWorkClinic(ot.workClinic);
-  if (parsed.hours !== undefined && parsed.hours > 0) return parsed.hours;
-  return getDefaultOtHoursForShift(ot.shift, stdHr);
+  const fullDefault = getDefaultOtHoursForShift(ot.shift, stdHr);
+  const expectedDefault =
+    parsed.amount === 0.5 ? Math.round(fullDefault * 0.5 * 100) / 100 : fullDefault;
+  const isInTimeShift =
+    ot.shift === 'ในเวลา 08:00-16:00' || ot.shift === 'OT ในเวลาราชการ 08:00-16:00';
+
+  const explicit = Number(ot.hours);
+  if (Number.isFinite(explicit) && explicit > 0) {
+    // Legacy fix: previously 0.5-force in-time help records defaulted to full stdHr (7h)
+    if (
+      parsed.amount === 0.5 &&
+      isInTimeShift &&
+      Math.abs(explicit - fullDefault) < 0.001
+    ) {
+      return expectedDefault;
+    }
+    return explicit;
+  }
+  if (parsed.hours !== undefined && parsed.hours > 0) {
+    if (
+      parsed.amount === 0.5 &&
+      isInTimeShift &&
+      Math.abs(parsed.hours - fullDefault) < 0.001
+    ) {
+      return expectedDefault;
+    }
+    return parsed.hours;
+  }
+  return expectedDefault;
 }
 
 export interface WorkloadLeavePayload {

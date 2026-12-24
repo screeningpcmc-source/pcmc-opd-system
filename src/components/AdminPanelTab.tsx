@@ -51,7 +51,11 @@ import {
   WEEKDAY_OPTIONS,
   normalizeOutTimeWeeklySchedule,
   getOutTimeClinicOperatingDays,
-  formatOutTimeOperatingDaysShort
+  formatOutTimeOperatingDaysShort,
+  StaffTransferType,
+  StaffTransferRecord,
+  getThaiFiscalYearFromIso,
+  normalizeStaffTransfers
 } from '../types';
 import {
   markReferralClinicRemovedByAdmin,
@@ -131,7 +135,9 @@ import {
   AlertTriangle,
   Wifi,
   Calculator,
-  Database
+  Database,
+  ArrowRightLeft,
+  LogOut
 } from 'lucide-react';
 
 interface AdminPanelTabProps {
@@ -297,6 +303,162 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       ...staff,
       employeeCode: resolvedCode || undefined,
     });
+  };
+
+  // Staff Department Transfer state (Internal OPD vs External IPD/ER)
+  const EXTERNAL_TRANSFER_PRESETS = [
+    'ER (ห้องฉุกเฉิน)',
+    'IPD อายุรกรรม',
+    'IPD ศัลยกรรม',
+    'IPD กุมารเวชกรรม',
+    'IPD สูติ-นรีเวชกรรม',
+    'ICU',
+    'OR (ห้องผ่าตัด)',
+    'LR (ห้องคลอด)',
+  ];
+  const [transferringStaff, setTransferringStaff] = useState<StaffMember | null>(null);
+  const [transferType, setTransferType] = useState<StaffTransferType>('INTERNAL_OPD');
+  const [transferToClinic, setTransferToClinic] = useState<string>('');
+  const [transferExternalUnit, setTransferExternalUnit] = useState<string>('');
+  const [transferEffectiveDate, setTransferEffectiveDate] = useState<string>(todayStr);
+  const [transferNote, setTransferNote] = useState<string>('');
+  const [transferModalError, setTransferModalError] = useState<string>('');
+  const [isSavingTransfer, setIsSavingTransfer] = useState<boolean>(false);
+  const [showTransferHistory, setShowTransferHistory] = useState<boolean>(true);
+  const [transferHistoryFyFilter, setTransferHistoryFyFilter] = useState<string>('ALL');
+  const [transferHistoryTypeFilter, setTransferHistoryTypeFilter] = useState<'ALL' | StaffTransferType>('ALL');
+  const [confirmDeleteTransferId, setConfirmDeleteTransferId] = useState<string | null>(null);
+
+  const staffTransfers = useMemo(
+    () => normalizeStaffTransfers(settings.staffTransfers),
+    [settings.staffTransfers]
+  );
+
+  const latestTransferByStaffKey = useMemo(() => {
+    const map = new Map<string, StaffTransferRecord>();
+    staffTransfers.forEach((tr) => {
+      if (tr.staffId && !map.has(tr.staffId)) map.set(tr.staffId, tr);
+      const nameKey = `name:${(tr.staffName || '').trim()}`;
+      if (tr.staffName && !map.has(nameKey)) map.set(nameKey, tr);
+    });
+    return map;
+  }, [staffTransfers]);
+
+  const transferFiscalYears = useMemo(() => {
+    const years = new Set<number>();
+    staffTransfers.forEach((tr) => years.add(tr.fiscalYear));
+    return Array.from(years).sort((a, b) => b - a);
+  }, [staffTransfers]);
+
+  const filteredStaffTransfers = useMemo(() => {
+    return staffTransfers.filter((tr) => {
+      if (transferHistoryFyFilter !== 'ALL' && String(tr.fiscalYear) !== transferHistoryFyFilter) {
+        return false;
+      }
+      if (transferHistoryTypeFilter !== 'ALL' && tr.transferType !== transferHistoryTypeFilter) {
+        return false;
+      }
+      return true;
+    });
+  }, [staffTransfers, transferHistoryFyFilter, transferHistoryTypeFilter]);
+
+  const openTransferStaffModal = (staff: StaffMember) => {
+    setTransferringStaff(staff);
+    setTransferType('INTERNAL_OPD');
+    const firstOtherClinic =
+      allClinicsForFilter.find((c) => c !== staff.homeClinic) || '';
+    setTransferToClinic(firstOtherClinic);
+    setTransferExternalUnit('');
+    setTransferEffectiveDate(todayStr);
+    setTransferNote('');
+    setTransferModalError('');
+    setIsSavingTransfer(false);
+  };
+
+  const handleConfirmTransferStaff = async () => {
+    if (!transferringStaff || !onUpdateStaff || isSavingTransfer) return;
+    setTransferModalError('');
+
+    if (!transferEffectiveDate) {
+      setTransferModalError('กรุณาระบุวันที่มีผลการย้ายหน่วยงาน');
+      return;
+    }
+
+    const fromClinic = transferringStaff.homeClinic;
+    let destination = '';
+    if (transferType === 'INTERNAL_OPD') {
+      destination = transferToClinic.trim();
+      if (!destination) {
+        setTransferModalError('กรุณาเลือกแผนกตรวจ OPD ปลายทาง');
+        return;
+      }
+      if (destination === fromClinic) {
+        setTransferModalError('แผนกปลายทางต้องไม่ซ้ำกับแผนกเดิม');
+        return;
+      }
+    } else {
+      destination = transferExternalUnit.trim();
+      if (!destination) {
+        setTransferModalError('กรุณาเลือกหรือระบุหน่วยงานปลายทาง (เช่น IPD หรือ ER)');
+        return;
+      }
+    }
+
+    const fiscalYear = getThaiFiscalYearFromIso(transferEffectiveDate);
+    const empCode = getStaffEmployeeCode(transferringStaff);
+    const newRecord: StaffTransferRecord = {
+      id: `TR-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      staffId: transferringStaff.staffId,
+      ...(empCode ? { employeeCode: empCode } : {}),
+      staffName: transferringStaff.name,
+      position: transferringStaff.position,
+      transferType,
+      fromClinic,
+      toClinic: destination,
+      effectiveDate: transferEffectiveDate,
+      fiscalYear,
+      ...(transferNote.trim() ? { note: transferNote.trim() } : {}),
+      createdAt: new Date().toISOString(),
+      ...(adminOwnerName ? { createdBy: adminOwnerName } : {}),
+    };
+
+    const updatedMember: StaffMember =
+      transferType === 'INTERNAL_OPD'
+        ? {
+            ...transferringStaff,
+            homeClinic: destination,
+            status: 'Active',
+          }
+        : {
+            ...transferringStaff,
+            status: 'Resigned',
+            endDate: transferEffectiveDate,
+          };
+
+    setIsSavingTransfer(true);
+    try {
+      await Promise.resolve(onUpdateStaff(updatedMember, transferringStaff.staffId));
+      await Promise.resolve(
+        onSaveSettings({
+          ...settings,
+          staffTransfers: [newRecord, ...staffTransfers],
+        })
+      );
+      setShowTransferHistory(true);
+      setTransferringStaff(null);
+      setTransferModalError('');
+    } finally {
+      setIsSavingTransfer(false);
+    }
+  };
+
+  const handleDeleteTransferRecord = (transferId: string) => {
+    const nextList = staffTransfers.filter((tr) => tr.id !== transferId);
+    onSaveSettings({
+      ...settings,
+      staffTransfers: nextList,
+    });
+    setConfirmDeleteTransferId(null);
   };
 
   // Clinic, Leave Type & Custom Holiday Management state
@@ -2881,7 +3043,38 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                         {formatPositionLabel(staff.position)}
                       </span>
                     </td>
-                    <td className="py-2 px-3 text-gray-700">{staff.homeClinic}</td>
+                    <td className="py-2 px-3 text-gray-700">
+                      <div className="space-y-0.5">
+                        <div>{staff.homeClinic}</div>
+                        {(() => {
+                          const latestTr =
+                            latestTransferByStaffKey.get(staff.staffId) ||
+                            latestTransferByStaffKey.get(`name:${(staff.name || '').trim()}`);
+                          if (!latestTr) return null;
+                          return latestTr.transferType === 'INTERNAL_OPD' ? (
+                            <div
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200"
+                              title={`ย้ายข้ามแผนกใน OPD มีผล ${formatThaiShortDate(latestTr.effectiveDate)} (ปีงบประมาณ ${latestTr.fiscalYear})${latestTr.note ? ` • ${latestTr.note}` : ''}`}
+                            >
+                              <ArrowRightLeft className="w-2.5 h-2.5 shrink-0" />
+                              <span>
+                                ย้ายจาก {latestTr.fromClinic} • {formatThaiShortDate(latestTr.effectiveDate)} (ปีงบ {latestTr.fiscalYear})
+                              </span>
+                            </div>
+                          ) : (
+                            <div
+                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9px] font-semibold bg-amber-50 text-amber-800 border border-amber-200"
+                              title={`ย้ายออกนอก OPD ไป ${latestTr.toClinic} มีผล ${formatThaiShortDate(latestTr.effectiveDate)} (ปีงบประมาณ ${latestTr.fiscalYear})${latestTr.note ? ` • ${latestTr.note}` : ''}`}
+                            >
+                              <LogOut className="w-2.5 h-2.5 shrink-0" />
+                              <span>
+                                ย้ายไป {latestTr.toClinic} • {formatThaiShortDate(latestTr.effectiveDate)} (ปีงบ {latestTr.fiscalYear})
+                              </span>
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    </td>
                     <td className="py-2 px-2 text-[11px] text-gray-600 whitespace-nowrap">
                       <div className="space-y-0.5">
                         <div>
@@ -2966,6 +3159,18 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                         {onUpdateStaff && (
                           <button
                             type="button"
+                            onClick={() => openTransferStaffModal(staff)}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-indigo-700 hover:text-white bg-indigo-50 hover:bg-indigo-600 border border-indigo-200 hover:border-indigo-600 rounded-md transition-colors cursor-pointer"
+                            title={`ย้ายหน่วยงาน ${staff.name} (ใน OPD / ไป IPD หรือ ER)`}
+                          >
+                            <ArrowRightLeft className="w-3 h-3" />
+                            <span>ย้ายหน่วยงาน</span>
+                          </button>
+                        )}
+
+                        {onUpdateStaff && (
+                          <button
+                            type="button"
                             onClick={() => openEditStaffModal(staff)}
                             className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-blue-700 hover:text-white bg-blue-50 hover:bg-blue-600 border border-blue-200 hover:border-blue-600 rounded-md transition-colors cursor-pointer"
                             title={`แก้ไขข้อมูล / วันเริ่มงาน ${staff.name}`}
@@ -3014,6 +3219,162 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               )}
             </tbody>
           </table>
+        </div>
+
+        {/* Staff Transfer History Panel (Unit Cost & Fiscal Year Tracking) */}
+        <div className="pt-3 border-t border-gray-200 space-y-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowTransferHistory((prev) => !prev)}
+              className="flex items-center gap-2 text-left cursor-pointer group"
+            >
+              <ArrowRightLeft className="w-4 h-4 text-indigo-700 shrink-0" />
+              <span className="text-xs font-bold text-gray-900 group-hover:text-indigo-700 transition-colors">
+                ประวัติการย้ายหน่วยงาน (สำหรับ Unit Cost &amp; ปีงบประมาณ)
+              </span>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                {staffTransfers.length} รายการ
+              </span>
+              {showTransferHistory ? (
+                <ChevronUp className="w-4 h-4 text-gray-400" />
+              ) : (
+                <ChevronDown className="w-4 h-4 text-gray-400" />
+              )}
+            </button>
+
+            {showTransferHistory && staffTransfers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={transferHistoryFyFilter}
+                  onChange={(e) => setTransferHistoryFyFilter(e.target.value)}
+                  className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-300 bg-white font-semibold"
+                >
+                  <option value="ALL">ทุกปีงบประมาณ</option>
+                  {transferFiscalYears.map((fy) => (
+                    <option key={fy} value={String(fy)}>
+                      ปีงบประมาณ {fy}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={transferHistoryTypeFilter}
+                  onChange={(e) => setTransferHistoryTypeFilter(e.target.value as 'ALL' | StaffTransferType)}
+                  className="px-2.5 py-1 text-[11px] rounded-lg border border-gray-300 bg-white font-semibold"
+                >
+                  <option value="ALL">ทุกประเภทการย้าย</option>
+                  <option value="INTERNAL_OPD">ย้ายข้ามแผนกใน OPD</option>
+                  <option value="EXTERNAL_UNIT">ย้ายออกนอก OPD (IPD / ER)</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          {showTransferHistory && (
+            staffTransfers.length === 0 ? (
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                ยังไม่มีประวัติการย้ายหน่วยงาน — กดปุ่ม <strong>&ldquo;ย้ายหน่วยงาน&rdquo;</strong> ท้ายรายชื่อเจ้าหน้าที่เพื่อบันทึกการย้ายข้ามแผนกใน OPD (มีผลต่อ Unit Cost ปีงบประมาณเดียวกัน) หรือการย้ายออกนอก OPD ไป IPD / ER
+              </div>
+            ) : (
+              <div className="overflow-x-auto rounded-xl border border-indigo-100">
+                <table className="w-full text-[11px] text-left border-collapse">
+                  <thead className="bg-indigo-50/70 text-indigo-950 font-bold border-b border-indigo-100">
+                    <tr>
+                      <th className="py-2 px-3 whitespace-nowrap">วันที่มีผล</th>
+                      <th className="py-2 px-2 text-center whitespace-nowrap">ปีงบประมาณ</th>
+                      <th className="py-2 px-3">เจ้าหน้าที่</th>
+                      <th className="py-2 px-2 whitespace-nowrap">ประเภท</th>
+                      <th className="py-2 px-3">แผนกเดิม → ปลายทาง</th>
+                      <th className="py-2 px-3">หมายเหตุ / ผู้บันทึก</th>
+                      <th className="py-2 px-2 text-center">จัดการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 bg-white">
+                    {filteredStaffTransfers.length === 0 ? (
+                      <tr>
+                        <td colSpan={7} className="py-4 text-center text-gray-500">
+                          ไม่พบประวัติการย้ายตามเงื่อนไขที่เลือก
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredStaffTransfers.map((tr) => (
+                        <tr key={tr.id} className="hover:bg-slate-50/80">
+                          <td className="py-2 px-3 font-semibold text-gray-800 whitespace-nowrap">
+                            {formatThaiShortDate(tr.effectiveDate)}
+                          </td>
+                          <td className="py-2 px-2 text-center whitespace-nowrap">
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-bold text-slate-800">
+                              {tr.fiscalYear}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className="font-bold text-gray-900">{tr.staffName}</div>
+                            <div className="text-[10px] text-gray-500">
+                              {formatPositionLabel(tr.position)}
+                              {tr.employeeCode ? ` • ${tr.employeeCode}` : ''}
+                            </div>
+                          </td>
+                          <td className="py-2 px-2 whitespace-nowrap">
+                            {tr.transferType === 'INTERNAL_OPD' ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">
+                                <ArrowRightLeft className="w-2.5 h-2.5" />
+                                <span>ข้ามแผนก OPD (Unit Cost)</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                <LogOut className="w-2.5 h-2.5" />
+                                <span>ย้ายออกนอก OPD</span>
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            <span className="text-gray-600">{tr.fromClinic}</span>
+                            <span className="mx-1.5 text-gray-400 font-bold">→</span>
+                            <span className="font-bold text-gray-900">{tr.toClinic}</span>
+                          </td>
+                          <td className="py-2 px-3 text-gray-600">
+                            <div>{tr.note || '-'}</div>
+                            {tr.createdBy && (
+                              <div className="text-[9px] text-gray-400">บันทึกโดย: {tr.createdBy}</div>
+                            )}
+                          </td>
+                          <td className="py-2 px-2 text-center whitespace-nowrap">
+                            {confirmDeleteTransferId === tr.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTransferRecord(tr.id)}
+                                  className="px-2 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  ยืนยัน
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteTransferId(null)}
+                                  className="px-1.5 py-0.5 text-[10px] text-gray-600 cursor-pointer"
+                                >
+                                  ยกเลิก
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteTransferId(tr.id)}
+                                className="p-1 text-gray-400 hover:text-red-600 cursor-pointer"
+                                title="ลบประวัติการย้ายนี้"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )
+          )}
         </div>
       </div>
 
@@ -5592,6 +5953,9 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                       <option key={c} value={c}>{c}</option>
                     ))}
                   </select>
+                  <p className="text-[10px] text-indigo-700 font-medium mt-1">
+                    หากเป็นการย้ายหน่วยงาน แนะนำใช้ปุ่ม <strong>&ldquo;ย้ายหน่วยงาน&rdquo;</strong> ในตารางเพื่อบันทึกประวัติ Unit Cost และปีงบประมาณ
+                  </p>
                 </div>
               </div>
 
@@ -5689,6 +6053,253 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
                 <Save className="w-4 h-4" />
                 <span>บันทึกข้อมูลบุคลากร</span>
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Transfer Staff Modal (Two Groups: Internal OPD vs External IPD/ER) */}
+      {transferringStaff && onUpdateStaff && (
+        <div
+          data-modal-dialog="true"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/55 backdrop-blur-xs"
+        >
+          <div className="bg-white rounded-2xl max-w-xl w-full shadow-2xl border border-indigo-200 overflow-hidden">
+            <div className="px-5 py-4 bg-indigo-900 text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <ArrowRightLeft className="w-5 h-5 text-indigo-300 shrink-0" />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold truncate">
+                    บันทึกการย้ายหน่วยงานเจ้าหน้าที่
+                  </h3>
+                  <p className="text-[11px] text-indigo-200 truncate">
+                    {transferringStaff.name} ({formatPositionLabel(transferringStaff.position)}) • สังกัดปัจจุบัน: {transferringStaff.homeClinic}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isSavingTransfer}
+                onClick={() => {
+                  setTransferringStaff(null);
+                  setTransferModalError('');
+                }}
+                className="text-indigo-200 hover:text-white p-1 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              {transferModalError && (
+                <div className="p-2.5 rounded-xl bg-red-50 border border-red-200 text-red-700 font-medium flex items-center gap-1.5">
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                  <span>{transferModalError}</span>
+                </div>
+              )}
+
+              {/* Two Transfer Group Selector */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransferType('INTERNAL_OPD');
+                    setTransferModalError('');
+                  }}
+                  className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                    transferType === 'INTERNAL_OPD'
+                      ? 'border-indigo-600 bg-indigo-50/80 shadow-xs'
+                      : 'border-gray-200 bg-white hover:border-indigo-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-bold text-indigo-950">
+                    <ArrowRightLeft className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <span>1. ย้ายข้ามแผนกใน OPD</span>
+                  </div>
+                  <p className="text-[10px] text-gray-600 mt-1 leading-relaxed">
+                    เช่น {transferringStaff.homeClinic} → {PREMIUM_CLINIC_GROUP} (มีผลโดยตรงกับ Unit Cost ปีงบประมาณเดียวกัน)
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTransferType('EXTERNAL_UNIT');
+                    setTransferModalError('');
+                  }}
+                  className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer ${
+                    transferType === 'EXTERNAL_UNIT'
+                      ? 'border-amber-500 bg-amber-50/80 shadow-xs'
+                      : 'border-gray-200 bg-white hover:border-amber-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-1.5 font-bold text-amber-950">
+                    <LogOut className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>2. ย้ายออกนอก OPD (IPD / ER)</span>
+                  </div>
+                  <p className="text-[10px] text-gray-600 mt-1 leading-relaxed">
+                    ย้ายจากหน่วย OPD ไปอยู่ IPD หน่วยอื่น ๆ หรือ ER (เปลี่ยนสถานะเป็นย้ายออกและบันทึกวันสิ้นสุดใน OPD)
+                  </p>
+                </button>
+              </div>
+
+              {/* Destination Input */}
+              {transferType === 'INTERNAL_OPD' ? (
+                <div className="space-y-1.5">
+                  <label className="block font-bold text-gray-800">
+                    แผนกตรวจ OPD ปลายทาง <span className="text-red-500">*</span>
+                  </label>
+                  <select
+                    value={transferToClinic}
+                    onChange={(e) => {
+                      setTransferToClinic(e.target.value);
+                      setTransferModalError('');
+                    }}
+                    className="w-full px-3 py-2 border border-indigo-300 rounded-xl bg-white text-xs font-semibold text-gray-900"
+                  >
+                    <option value="">— เลือกแผนกปลายทาง —</option>
+                    {allClinicsForFilter
+                      .filter((c) => c !== transferringStaff.homeClinic)
+                      .map((c) => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <label className="block font-bold text-gray-800">
+                    หน่วยงานปลายทาง (IPD อื่น ๆ / ER) <span className="text-red-500">*</span>
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    {EXTERNAL_TRANSFER_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setTransferExternalUnit(preset);
+                          setTransferModalError('');
+                        }}
+                        className={`px-2 py-1 rounded-lg text-[10px] font-semibold border cursor-pointer transition-colors ${
+                          transferExternalUnit === preset
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-white text-gray-700 border-gray-300 hover:border-amber-400'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    placeholder="หรือพิมพ์ชื่อหน่วยงานปลายทาง เช่น IPD พิเศษ 9, ศูนย์หัวใจ ฯลฯ"
+                    value={transferExternalUnit}
+                    onChange={(e) => {
+                      setTransferExternalUnit(e.target.value);
+                      setTransferModalError('');
+                    }}
+                    className="w-full px-3 py-2 border border-amber-300 rounded-xl bg-white text-xs font-semibold text-gray-900"
+                  />
+                </div>
+              )}
+
+              {/* Effective Date + Fiscal Year Indicator */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-bold text-gray-800 mb-1">
+                    วันที่มีผลการย้าย (พ.ศ.) <span className="text-red-500">*</span>
+                  </label>
+                  <ThaiDateInput
+                    value={transferEffectiveDate}
+                    onChange={(val) => setTransferEffectiveDate(val)}
+                  />
+                </div>
+                <div className="flex flex-col justify-end">
+                  <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px]">
+                    <span className="text-slate-500 block">ปีงบประมาณที่มีผล</span>
+                    <span className="font-extrabold text-slate-900">
+                      ปีงบประมาณ พ.ศ. {getThaiFiscalYearFromIso(transferEffectiveDate)}
+                    </span>
+                    <span className="text-[10px] text-slate-500 block">
+                      (ต.ค. {getThaiFiscalYearFromIso(transferEffectiveDate) - 1} – ก.ย.{' '}
+                      {getThaiFiscalYearFromIso(transferEffectiveDate)})
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Optional Reason / Note */}
+              <div>
+                <label className="block font-bold text-gray-800 mb-1">
+                  หมายเหตุ / เลขที่คำสั่งย้าย (ถ้ามี)
+                </label>
+                <input
+                  type="text"
+                  placeholder="เช่น คำสั่งหมุนเวียนอัตรากำลัง / แจ้งย้ายจากหัวหน้างาน"
+                  value={transferNote}
+                  onChange={(e) => setTransferNote(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-xl bg-white text-xs"
+                />
+              </div>
+
+              {/* Unit Cost Impact Notice */}
+              {transferType === 'INTERNAL_OPD' ? (
+                <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-[11px] text-indigo-950 leading-relaxed flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>ผลกระทบต่อ Unit Cost:</strong> การย้ายจาก{' '}
+                    <strong>{transferringStaff.homeClinic}</strong> ไป{' '}
+                    <strong>{transferToClinic || 'แผนกปลายทาง'}</strong> มีผลโดยตรงกับการบันทึกและสรุป{' '}
+                    <strong>Unit Cost ในปีงบประมาณ {getThaiFiscalYearFromIso(transferEffectiveDate)}</strong>{' '}
+                    ระบบจะคงสถานะ <strong>Active</strong> อัปเดตสังกัดหลักใหม่ และเก็บประวัติสังกัดเดิมไว้เพื่ออ้างอิงย้อนหลัง
+                  </span>
+                </div>
+              ) : (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 leading-relaxed flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>ผลกระทบต่อทะเบียน OPD และ Unit Cost:</strong> ระบบจะเปลี่ยนสถานะเป็น{' '}
+                    <strong>Resigned (ลาออก/ย้าย)</strong> โดยระบุวันสิ้นสุดใน OPD เป็นวันที่{' '}
+                    <strong>{formatThaiShortDate(transferEffectiveDate)}</strong> และบันทึกปลายทาง{' '}
+                    <strong>{transferExternalUnit || 'หน่วยงานภายนอก'}</strong> ไว้ในประวัติปีงบประมาณ{' '}
+                    <strong>{getThaiFiscalYearFromIso(transferEffectiveDate)}</strong>
+                  </span>
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2.5 border-t pt-3">
+                <button
+                  type="button"
+                  disabled={isSavingTransfer}
+                  onClick={() => {
+                    setTransferringStaff(null);
+                    setTransferModalError('');
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-gray-600 hover:bg-gray-100 rounded-xl cursor-pointer"
+                >
+                  ยกเลิก
+                </button>
+                <button
+                  type="button"
+                  disabled={isSavingTransfer}
+                  onClick={handleConfirmTransferStaff}
+                  className={`px-5 py-2 text-xs font-bold text-white rounded-xl shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${
+                    transferType === 'INTERNAL_OPD'
+                      ? 'bg-indigo-700 hover:bg-indigo-800'
+                      : 'bg-amber-600 hover:bg-amber-700'
+                  }`}
+                >
+                  <Save className="w-4 h-4" />
+                  <span>
+                    {isSavingTransfer
+                      ? 'กำลังบันทึก...'
+                      : transferType === 'INTERNAL_OPD'
+                      ? 'ยืนยันย้ายข้ามแผนก OPD'
+                      : 'ยืนยันย้ายออกนอก OPD'}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

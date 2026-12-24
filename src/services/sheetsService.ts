@@ -61,6 +61,7 @@ import {
   normalizeClinicNhppdMap,
   ExternalOtStaffPreset,
   normalizeExternalOtStaffPresets,
+  normalizeStaffTransfers,
   normalizeOutTimeWeeklySchedule,
 } from '../types';
 import {
@@ -389,6 +390,7 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['OT_Hourly_Rates', JSON.stringify(settings.otHourlyRates || {})],
     ['OT_Controller_Name', (settings.otControllerName || DEFAULT_OT_CONTROLLER_NAME).trim()],
     ['External_OT_Staff_Presets', JSON.stringify(normalizeExternalOtStaffPresets(settings.externalOtStaffPresets))],
+    ['Staff_Transfers', JSON.stringify(normalizeStaffTransfers(settings.staffTransfers))],
     ['Line_Auto_Enabled', settings.lineAutoEnabled ? 'true' : 'false'],
     ['Line_Auto_Time', normalizeLineTimeString(settings.lineAutoTime, DEFAULT_LINE_AUTO_TIME)],
     ['Line_Auto_Report_Day', settings.lineAutoReportDayMode || 'TODAY'],
@@ -2689,6 +2691,13 @@ export const syncAllWithGoogleSheet = async (
             ? settingsMap['External_OT_Staff_Presets']
             : db.settings.externalOtStaffPresets
         ),
+    staffTransfers: settingsDirty
+      ? normalizeStaffTransfers(db.settings.staffTransfers)
+      : normalizeStaffTransfers(
+          settingsMap['Staff_Transfers'] !== undefined
+            ? settingsMap['Staff_Transfers']
+            : db.settings.staffTransfers
+        ),
     lineAutoEnabled: settingsDirty
       ? Boolean(db.settings.lineAutoEnabled)
       : settingsMap['Line_Auto_Enabled'] !== undefined
@@ -4378,6 +4387,13 @@ function mergeRemoteDataRows(
           settingsMap['External_OT_Staff_Presets'] !== undefined
             ? settingsMap['External_OT_Staff_Presets']
             : db.settings.externalOtStaffPresets
+        ),
+    staffTransfers: settingsDirty
+      ? normalizeStaffTransfers(db.settings.staffTransfers)
+      : normalizeStaffTransfers(
+          settingsMap['Staff_Transfers'] !== undefined
+            ? settingsMap['Staff_Transfers']
+            : db.settings.staffTransfers
         ),
     lineAutoEnabled: settingsDirty
       ? Boolean(db.settings.lineAutoEnabled)

@@ -451,7 +451,17 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
                       <label className="block text-[11px] font-bold text-gray-700 mb-1">จำนวนแรง</label>
                       <select
                         value={amount}
-                        onChange={(e) => setAmount(Number(e.target.value) === 0.5 ? 0.5 : 1)}
+                        onChange={(e) => {
+                          const nextAmt: 1 | 0.5 = Number(e.target.value) === 0.5 ? 0.5 : 1;
+                          setAmount(nextAmt);
+                          const fullDefault =
+                            shift === 'ในเวลา 08:00-16:00' || shift === 'OT ในเวลาราชการ 08:00-16:00'
+                              ? 7
+                              : 4;
+                          const nextDefault =
+                            nextAmt === 0.5 ? Math.round(fullDefault * 0.5 * 100) / 100 : fullDefault;
+                          setHours(String(nextDefault));
+                        }}
                         className="w-full text-xs rounded-lg border border-gray-300 bg-white py-2 px-2 font-bold"
                       >
                         <option value={1}>1 แรง (เต็มกะ)</option>
@@ -460,7 +470,13 @@ export const EditCrossCoverageModal: React.FC<EditCrossCoverageModalProps> = ({
                     </div>
                     {amount === 0.5 ? (
                       <div>
-                        <label className="block text-[11px] font-bold text-gray-700 mb-1">ช่วงเวลา</label>
+                        <label className="block text-[11px] font-bold text-gray-700 mb-1">
+                          ช่วงเวลา (
+                          {shift === 'ในเวลา 08:00-16:00' || shift === 'OT ในเวลาราชการ 08:00-16:00'
+                            ? '3.5'
+                            : '2'}{' '}
+                          ชม.)
+                        </label>
                         <select
                           value={periodLabel}
                           onChange={(e) => setPeriodLabel(e.target.value as HalfDayPeriod)}

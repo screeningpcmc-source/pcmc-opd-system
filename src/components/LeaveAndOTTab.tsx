@@ -46,6 +46,7 @@ import {
   isLeaveReasonRequired,
   hasValidLeaveReason,
   DEFAULT_PREMIUM_SUB_CLINICS,
+  normalizeStaffTransfers,
   REFERRAL_CLINIC_NAME,
   isExternalOpdOtRecord,
   ExternalOtStaffPreset,
@@ -83,6 +84,7 @@ import {
   ReceiptText,
   Bookmark,
   Check,
+  ArrowRightLeft,
 } from 'lucide-react';
 import {
   formatThaiLeaveRange,
@@ -4541,11 +4543,18 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                                       className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
                                         isInTimeOT
                                           ? 'bg-cyan-50 text-cyan-800 border-cyan-200'
+                                          : o.shift === 'ในเวลา 08:00-16:00'
+                                          ? 'bg-sky-50 text-sky-800 border-sky-200'
                                           : 'bg-purple-50 text-purple-800 border-purple-200'
                                       }`}
                                     >
                                       {o.shift}
                                     </span>
+                                    {o.shift === 'ในเวลา 08:00-16:00' && (
+                                      <span className="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                                        ช่วยงานในเวลา (ไม่คิด OT)
+                                      </span>
+                                    )}
                                     <span className="font-bold text-teal-800 text-[11px]">
                                       → {parsedWork.clinic}
                                       {parsedWork.amount === 0.5 && parsedWork.periodLabel
@@ -5014,6 +5023,50 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
               </button>
             </div>
           </div>
+
+          {(() => {
+            const fyTransfers = normalizeStaffTransfers(settings?.staffTransfers).filter(
+              (tr) => tr.fiscalYear === selectedFiscalYear
+            );
+            if (fyTransfers.length === 0) return null;
+            const internalList = fyTransfers.filter((t) => t.transferType === 'INTERNAL_OPD');
+            const externalList = fyTransfers.filter((t) => t.transferType === 'EXTERNAL_UNIT');
+            return (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3 space-y-1.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2 font-bold text-indigo-950">
+                  <ArrowRightLeft className="w-4 h-4 text-indigo-700 shrink-0" />
+                  <span>
+                    รายการย้ายหน่วยงานในปีงบประมาณ {selectedFiscalYear} ({fyTransfers.length} รายการ)
+                  </span>
+                  {internalList.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-600 text-white">
+                      ข้ามแผนก OPD (มีผล Unit Cost): {internalList.length}
+                    </span>
+                  )}
+                  {externalList.length > 0 && (
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-600 text-white">
+                      ย้ายออกนอก OPD (IPD/ER): {externalList.length}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-wrap gap-1.5">
+                  {fyTransfers.map((tr) => (
+                    <span
+                      key={tr.id}
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold border ${
+                        tr.transferType === 'INTERNAL_OPD'
+                          ? 'bg-white text-indigo-900 border-indigo-200'
+                          : 'bg-amber-50 text-amber-900 border-amber-200'
+                      }`}
+                    >
+                      <strong>{tr.staffName}</strong>: {tr.fromClinic} → {tr.toClinic} (
+                      {formatThaiShortDate(tr.effectiveDate)})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Sub-view Switcher inside Summary */}
           <div className="no-print flex flex-wrap items-center justify-between gap-2 bg-slate-50 border border-slate-200/80 rounded-xl p-2">
@@ -6834,6 +6887,9 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                           const nextAmt = v === '1' ? 1 : 0.5;
                           const nextPeriod: HalfDayPeriod =
                             v === '0.5-AM' ? 'ครึ่งวันเช้า' : v === '0.5-PM' ? 'ครึ่งวันบ่าย' : '';
+                          const fullHrs = getDefaultOtHoursForShift(editingOT.shift, settings?.stdHr);
+                          const autoHrs =
+                            nextAmt === 0.5 ? Math.round(fullHrs * 0.5 * 100) / 100 : fullHrs;
                           setEditingOT({
                             ...editingOT,
                             workClinic: formatOtWorkClinicValue(
@@ -6841,6 +6897,7 @@ export const LeaveAndOTTab: React.FC<LeaveAndOTTabProps> = ({
                               nextAmt,
                               nextPeriod
                             ),
+                            hours: autoHrs,
                           });
                         }}
                         className="w-full px-2.5 py-1.5 border border-gray-300 rounded-lg text-xs bg-white"
