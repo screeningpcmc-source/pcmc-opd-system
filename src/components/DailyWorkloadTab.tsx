@@ -290,6 +290,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
   const [pendingOutTimeQueue, setPendingOutTimeQueue] = useState<OutTimeOpenPromptItem[]>([]);
   const [pendingOutTimeTotal, setPendingOutTimeTotal] = useState<number>(0);
   const [isSavingOutTimeClosed, setIsSavingOutTimeClosed] = useState<boolean>(false);
+  const [isOutTimeClosedChecked, setIsOutTimeClosedChecked] = useState<boolean>(false);
   const pendingOutTimePrompt = pendingOutTimeQueue[0] || null;
 
   // Embedded After-Hours OT Staff Entry State (Required for นอกเวลาเย็น & นอกเวลาวันหยุด)
@@ -765,6 +766,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
   const handleDateChange = (newDate: string) => {
     setDate(newDate);
+    setIsOutTimeClosedChecked(false);
     userManualShiftRef.current = false;
     const expectedDefault = getDefaultWorkloadShiftForDateTime(newDate, customHolidays);
     if (expectedDefault !== shift) {
@@ -774,6 +776,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
   // Handle manual shift change
   const handleShiftChange = (newShift: WorkShift) => {
+    setIsOutTimeClosedChecked(false);
     userManualShiftRef.current = true;
     applyShiftChange(newShift);
   };
@@ -1713,6 +1716,52 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       return;
     }
 
+    // Back-entry / direct closed out-time status checkbox (skips patient counts & OT validation)
+    if (isOutTime && isOutTimeClosedChecked) {
+      submittingRef.current = true;
+      setIsSubmitting(true);
+      try {
+        const closedNote = formatWorkloadNoteForSheet(note.trim(), undefined, {
+          isOffDuty: true,
+          offDutyReason: OUT_TIME_CLOSED_REASON,
+        });
+        const closedEntry: DailyWorkload = {
+          id: `WL-CLOSED-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          date,
+          shift,
+          clinic,
+          totalPt: 0,
+          adultPt: 0,
+          childPt: 0,
+          admit: 0,
+          hn: 0,
+          rn: 0,
+          pn: 0,
+          na: 0,
+          pca: 0,
+          clerk: 0,
+          serviceWorker: 0,
+          note: closedNote,
+          isOffDuty: true,
+          offDutyReason: OUT_TIME_CLOSED_REASON,
+          reporter: reporter.trim(),
+          clinicGroup: clinic === PREMIUM_CLINIC_GROUP ? PREMIUM_CLINIC_GROUP : '',
+          poolId: '',
+          recordType: clinic === PREMIUM_CLINIC_GROUP ? 'PREMIUM_POOL' : 'STANDARD',
+          timestamp: new Date().toISOString(),
+        };
+        await Promise.resolve(onSaveWorkload(closedEntry, null, null, null));
+        setIsOutTimeClosedChecked(false);
+        setNote('');
+        setFormError('');
+        setOtValidationError('');
+      } finally {
+        submittingRef.current = false;
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
     if (hasStaffOffDuty && selectedOffDutyStaffItems.length === 0) {
       setFormError(
         'กรุณาเลือกเจ้าหน้าที่ตำแหน่งงาน "รายวัน" อย่างน้อย 1 คนสำหรับ Off เวร (หรือปิดหัวข้อ Off เวร)'
@@ -2335,6 +2384,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   value={clinic}
                   onChange={(e) => {
                     setClinic(e.target.value);
+                    setIsOutTimeClosedChecked(false);
                     setHasStaffOffDuty(false);
                     setSelectedOffDutyStaffItems([]);
                     setOffDutyStaffSearch('');
@@ -2394,6 +2444,45 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
               </div>
             )}
 
+            {/* Back-entry Out-Time Closed Service Checkbox */}
+            {isOutTime && !existingDuplicateWorkload && (
+              <label
+                className={`flex items-start gap-3 p-3.5 rounded-xl border-2 cursor-pointer transition-all ${
+                  isOutTimeClosedChecked
+                    ? 'bg-rose-50 border-rose-500 text-rose-950 shadow-xs'
+                    : 'bg-slate-50/80 border-slate-200 hover:border-rose-300 text-slate-800'
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={isOutTimeClosedChecked}
+                  onChange={(e) => {
+                    setIsOutTimeClosedChecked(e.target.checked);
+                    setFormError('');
+                    setOtValidationError('');
+                  }}
+                  className="mt-0.5 w-4 h-4 rounded border-rose-400 text-rose-600 focus:ring-rose-500 cursor-pointer shrink-0"
+                />
+                <div className="space-y-0.5 text-xs">
+                  <div className="font-bold flex flex-wrap items-center gap-1.5">
+                    <span>ปิดให้บริการนอกเวลาราชการ (งดออกตรวจในวันนี้ / บันทึกย้อนหลัง)</span>
+                    {isOutTimeClosedChecked && (
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-600 text-white">
+                        {formatClosedClinicLabel(clinic)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-600">
+                    ติ๊กช่องนี้หากวันที่ <strong>{formatThaiShortDate(date)}</strong> กะ{' '}
+                    <strong>{shift}</strong> แผนก <strong>{clinic}</strong> ปิดให้บริการ — ระบบจะบันทึกเป็น{' '}
+                    <strong className="text-rose-700">&ldquo;{formatClosedClinicLabel(clinic)}&rdquo;</strong>{' '}
+                    และตัดออกจากรายการค้างรายงานนอกเวลาอัตโนมัติ (ไม่ต้องกรอกยอดผู้ป่วยและเจ้าหน้าที่ OT)
+                  </p>
+                </div>
+              </label>
+            )}
+
+            <div className={isOutTime && isOutTimeClosedChecked ? 'hidden' : 'space-y-5'}>
             {isPremiumClinic ? (
               <div className="space-y-4">
                 {/* Premium Header Banner */}
@@ -4399,6 +4488,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 </div>
               )}
             </div>
+            </div>
 
             {/* Row 5: Notes & Reporter */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -4445,7 +4535,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{formError}</span>
                 </div>
-                {!dayStaffingCheck.canSave3Points && (
+                {!(isOutTime && isOutTimeClosedChecked) && !dayStaffingCheck.canSave3Points && (
                   <button
                     type="button"
                     onClick={applyExpectedAllPositions}
@@ -4459,7 +4549,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
 
             {/* Submit Button */}
             <div className="mt-auto pt-2 flex flex-col sm:flex-row sm:items-center justify-end gap-2">
-              {isOutTime && !existingDuplicateWorkload && totalCoveredOtCount === 0 && (
+              {isOutTime && !isOutTimeClosedChecked && !existingDuplicateWorkload && totalCoveredOtCount === 0 && (
                 <span className="text-[11px] font-semibold text-amber-800 flex items-center gap-1">
                   <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
                   <span>กรุณาระบุรายชื่อเจ้าหน้าที่ OT ด้านบนก่อนบันทึก</span>
@@ -4469,7 +4559,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 type="submit"
                 disabled={Boolean(existingDuplicateWorkload) || isSubmitting}
                 className={`inline-flex items-center justify-center gap-2 px-6 py-2.5 text-white font-semibold text-sm rounded-xl shadow-md transition-all cursor-pointer hover:shadow-lg disabled:bg-gray-300 disabled:text-gray-500 disabled:cursor-not-allowed disabled:shadow-none ${
-                  isOutTime && totalCoveredOtCount === 0
+                  isOutTime && isOutTimeClosedChecked
+                    ? 'bg-rose-600 hover:bg-rose-700 active:bg-rose-800'
+                    : isOutTime && totalCoveredOtCount === 0
                     ? 'bg-amber-600 hover:bg-amber-500 active:bg-amber-700'
                     : isPremiumClinic
                     ? 'bg-orange-600 hover:bg-orange-500 active:bg-orange-700'
@@ -4484,6 +4576,8 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                     ? 'กำลังบันทึกและยืนยันข้อมูล...'
                     : existingDuplicateWorkload
                     ? 'มีข้อมูลภาระงานกะนี้แล้ว (บันทึกซ้ำไม่ได้)'
+                    : isOutTime && isOutTimeClosedChecked
+                    ? `บันทึกสถานะ "${formatClosedClinicLabel(clinic)}"`
                     : isOutTime && newOtDraftCount > 0
                     ? `บันทึก OT (${newOtDraftCount} คน) และภาระงานนอกเวลา`
                     : isPremiumClinic
