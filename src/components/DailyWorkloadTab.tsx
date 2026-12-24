@@ -61,6 +61,7 @@ import {
   hasValidLeaveReason,
   normalizeWorkloadUnitName,
   isStaffActiveOnDate,
+  getStaffHomeClinicOnDate,
   CustomHoliday,
   isExternalOpdOtRecord,
   SystemSettings,
@@ -798,54 +799,75 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     setTotalPt(adultPt + v);
   };
 
-  // Filter & sort staff by position rank (1→12) and startDate (includes Daily Wage staff counted in workload)
+  const staffTransfers = settings?.staffTransfers;
+  const getClinicOnSelectedDate = (s: StaffMember): string =>
+    getStaffHomeClinicOnDate(s, date, staffTransfers);
+  const matchesSelectedClinicOnDate = (s: StaffMember): boolean => {
+    const effClinic = getClinicOnSelectedDate(s);
+    return isPremiumClinic
+      ? effClinic === PREMIUM_CLINIC_GROUP || effClinic === LEGACY_PREMIUM_CLINIC_GROUP
+      : effClinic === clinic;
+  };
+
+  // Filter & sort staff active on the selected working date using their effective clinic as of that date
   const clinicStaff = useMemo(
     () =>
       staffList
-        .filter(
-          s =>
-            s.status === 'Active' &&
-            (isPremiumClinic
-              ? s.homeClinic === PREMIUM_CLINIC_GROUP || s.homeClinic === LEGACY_PREMIUM_CLINIC_GROUP
-              : s.homeClinic === clinic)
-        )
+        .filter(s => isStaffActiveOnDate(s, date) && matchesSelectedClinicOnDate(s))
         .sort(compareStaffByPositionAndStartDate),
-    [staffList, clinic, isPremiumClinic]
+    [staffList, date, clinic, isPremiumClinic, staffTransfers]
   );
+  const transferNotesForSelectedDate = useMemo(() => {
+    if (!staffTransfers || staffTransfers.length === 0 || !date) return [];
+    const targetIsPremium = isPremiumClinic;
+    const isTargetClinic = (c: string) =>
+      targetIsPremium
+        ? c === PREMIUM_CLINIC_GROUP || c === LEGACY_PREMIUM_CLINIC_GROUP
+        : c === clinic;
+    const notes: string[] = [];
+    for (const s of staffList) {
+      const effClinic = getStaffHomeClinicOnDate(s, date, staffTransfers);
+      const curClinic = (s.homeClinic || '').trim();
+      const activeOnDate = isStaffActiveOnDate(s, date);
+      if (effClinic !== curClinic) {
+        if (isTargetClinic(effClinic)) {
+          notes.push(`${s.name} (อยู่แผนก${effClinic} ณ วันนี้ • ปัจจุบันย้ายไป ${curClinic})`);
+        } else if (isTargetClinic(curClinic)) {
+          notes.push(`${s.name} (ยังไม่ย้ายมาแผนกนี้ ณ วันนี้ • เดิมอยู่ ${effClinic})`);
+        }
+      } else if (s.status !== 'Active' && activeOnDate && isTargetClinic(effClinic)) {
+        notes.push(`${s.name} (ยังปฏิบัติงานอยู่ ณ วันนี้ • ย้ายออก/สิ้นสุด ${s.endDate ? formatThaiShortDate(s.endDate) : ''})`);
+      }
+    }
+    return notes;
+  }, [staffList, date, clinic, isPremiumClinic, staffTransfers]);
   const dailyWageClinicStaffCount = useMemo(
     () =>
       staffList.filter(
         s =>
-          s.status === 'Active' &&
+          isStaffActiveOnDate(s, date) &&
           isDailyWagePosition(s.position) &&
-          (isPremiumClinic
-            ? s.homeClinic === PREMIUM_CLINIC_GROUP || s.homeClinic === LEGACY_PREMIUM_CLINIC_GROUP
-            : s.homeClinic === clinic)
+          matchesSelectedClinicOnDate(s)
       ).length,
-    [staffList, clinic, isPremiumClinic]
+    [staffList, date, clinic, isPremiumClinic, staffTransfers]
   );
   const activeStaffAll = useMemo(
     () =>
       staffList
-        .filter(s => s.status === 'Active')
+        .filter(s => isStaffActiveOnDate(s, date))
         .sort(compareStaffByPositionAndStartDate),
-    [staffList]
+    [staffList, date]
   );
 
-  // เจ้าหน้าที่ตำแหน่งงาน "รายวัน" ทั้งหมดใน OPD และเฉพาะสังกัดแผนกที่เลือก
+  // เจ้าหน้าที่ตำแหน่งงาน "รายวัน" ทั้งหมดใน OPD และเฉพาะสังกัดแผนกที่เลือก (ตามวันที่ปฏิบัติงาน)
   const allDailyWageStaff = useMemo(
     () => activeStaffAll.filter(s => isDailyWagePosition(s.position)),
     [activeStaffAll]
   );
 
   const clinicDailyWageStaff = useMemo(
-    () =>
-      allDailyWageStaff.filter(s =>
-        isPremiumClinic
-          ? s.homeClinic === PREMIUM_CLINIC_GROUP || s.homeClinic === LEGACY_PREMIUM_CLINIC_GROUP
-          : s.homeClinic === clinic
-      ),
-    [allDailyWageStaff, clinic, isPremiumClinic]
+    () => allDailyWageStaff.filter(s => matchesSelectedClinicOnDate(s)),
+    [allDailyWageStaff, date, clinic, isPremiumClinic, staffTransfers]
   );
 
   // รายชื่อผู้มีเวร OT ในวัน/กะ/ห้องตรวจนี้ (ใช้ช่วยเรียงและแสดงป้ายกำกับในโหมด Off เวรนอกเวลา)
@@ -876,24 +898,12 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       const aOt = otScheduledStaffNamesForShift.has((a.name || '').trim()) ? 0 : 1;
       const bOt = otScheduledStaffNamesForShift.has((b.name || '').trim()) ? 0 : 1;
       if (aOt !== bOt) return aOt - bOt;
-      const aHome = (
-        isPremiumClinic
-          ? a.homeClinic === PREMIUM_CLINIC_GROUP || a.homeClinic === LEGACY_PREMIUM_CLINIC_GROUP
-          : a.homeClinic === clinic
-      )
-        ? 0
-        : 1;
-      const bHome = (
-        isPremiumClinic
-          ? b.homeClinic === PREMIUM_CLINIC_GROUP || b.homeClinic === LEGACY_PREMIUM_CLINIC_GROUP
-          : b.homeClinic === clinic
-      )
-        ? 0
-        : 1;
+      const aHome = matchesSelectedClinicOnDate(a) ? 0 : 1;
+      const bHome = matchesSelectedClinicOnDate(b) ? 0 : 1;
       if (aHome !== bHome) return aHome - bHome;
       return compareStaffByPositionAndStartDate(a, b);
     });
-  }, [allDailyWageStaff, otScheduledStaffNamesForShift, clinic, isPremiumClinic]);
+  }, [allDailyWageStaff, otScheduledStaffNamesForShift, date, clinic, isPremiumClinic, staffTransfers]);
 
   // Live 3-Point Verification across ALL 5 core workload buckets:
   // (1) Working staff entered == (3) Full department roster - (2) Leaves, Training & Outgoing Cross-Cover (0.5 / 1.0) + Incoming Cross-Cover/Substitute
@@ -911,7 +921,8 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       if (s.name) {
         const cleanName = normalizeStaffNameKey(s.name);
         if (!cleanName) return;
-        staffUnitMap.set(cleanName, normalizeUnit(s.homeClinic));
+        const clinicOnDate = getStaffHomeClinicOnDate(s, date, staffTransfers);
+        staffUnitMap.set(cleanName, normalizeUnit(clinicOnDate));
         staffPosMap.set(cleanName, normalizePos(s.position));
       }
     });
@@ -919,7 +930,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     const baselineStaff = staffList.filter(
       s =>
         isActiveOnDate(s) &&
-        normalizeUnit(s.homeClinic) === targetUnit &&
+        normalizeUnit(getStaffHomeClinicOnDate(s, date, staffTransfers)) === targetUnit &&
         normalizePos(s.position) !== 'HN'
     );
     const activeOnDateNameSet = new Set(
@@ -1015,8 +1026,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         selectedLeaveItems.forEach(item => {
           const st = staffList.find(s => s.staffId === item.staffId);
           if (!st) return;
-          if (normalizeUnit(st.homeClinic) !== targetUnit) {
-            nonDeptSelections.push(`${st.name} (สังกัด ${st.homeClinic} ไม่ใช่แผนก ${clinic})`);
+          const stClinicOnDate = getStaffHomeClinicOnDate(st, date, staffTransfers);
+          if (normalizeUnit(stClinicOnDate) !== targetUnit) {
+            nonDeptSelections.push(`${st.name} (สังกัด ${stClinicOnDate} ณ ${formatThaiShortDate(date)} ไม่ใช่แผนก ${clinic})`);
             return;
           }
           const cleanStName = normalizeStaffNameKey(st.name);
@@ -1065,8 +1077,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         selectedTrainingItems.forEach(item => {
           const st = staffList.find(s => s.staffId === item.staffId);
           if (!st) return;
-          if (normalizeUnit(st.homeClinic) !== targetUnit) {
-            nonDeptSelections.push(`${st.name} ไปอบรม/ประชุม (สังกัด ${st.homeClinic} ไม่ใช่แผนก ${clinic})`);
+          const stClinicOnDate = getStaffHomeClinicOnDate(st, date, staffTransfers);
+          if (normalizeUnit(stClinicOnDate) !== targetUnit) {
+            nonDeptSelections.push(`${st.name} ไปอบรม/ประชุม (สังกัด ${stClinicOnDate} ณ ${formatThaiShortDate(date)} ไม่ใช่แผนก ${clinic})`);
             return;
           }
           const cleanTrName = normalizeStaffNameKey(st.name);
@@ -1135,8 +1148,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
             );
             return;
           }
-          if (normalizeUnit(st.homeClinic) !== targetUnit) {
-            nonDeptSelections.push(`${st.name} (Off เวรรายวัน - สังกัด ${st.homeClinic} ไม่ใช่แผนก ${clinic})`);
+          const stClinicOnDate = getStaffHomeClinicOnDate(st, date, staffTransfers);
+          if (normalizeUnit(stClinicOnDate) !== targetUnit) {
+            nonDeptSelections.push(`${st.name} (Off เวรรายวัน - สังกัด ${stClinicOnDate} ณ ${formatThaiShortDate(date)} ไม่ใช่แผนก ${clinic})`);
             return;
           }
           const existingCombined = absents
@@ -1231,8 +1245,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
         if (item.direction === 'outgoing') {
           const st = staffList.find(s => normalizeStaffNameKey(s.name) === normalizeStaffNameKey(item.staffName));
           if (!st) return;
-          if (normalizeUnit(st.homeClinic) !== targetUnit) {
-            nonDeptSelections.push(`${st.name} ไปช่วยห้องอื่น (สังกัด ${st.homeClinic} ไม่ใช่แผนก ${clinic})`);
+          const stClinicOnDate = getStaffHomeClinicOnDate(st, date, staffTransfers);
+          if (normalizeUnit(stClinicOnDate) !== targetUnit) {
+            nonDeptSelections.push(`${st.name} ไปช่วยห้องอื่น (สังกัด ${stClinicOnDate} ณ ${formatThaiShortDate(date)} ไม่ใช่แผนก ${clinic})`);
             return;
           }
           const destUnit = normalizeUnit(item.otherClinic);
@@ -1457,6 +1472,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     inTimeClinics,
     outTimeClinics,
     premiumSubClinics,
+    staffTransfers,
   ]);
 
   useEffect(() => {
@@ -1798,7 +1814,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
           staffName: staff ? staff.name : id,
           ...(empCode ? { employeeCode: empCode } : {}),
           position: staff ? staff.position : 'RN',
-          homeClinic: staff ? staff.homeClinic : 'OPD',
+          homeClinic: staff ? getStaffHomeClinicOnDate(staff, date, staffTransfers) : 'OPD',
           workClinic: clinic,
           hours: effectiveHrs,
           isExternal: false,
@@ -1884,7 +1900,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
             direction: 'outgoing',
             staffName: item.staffName,
             position: st?.position || item.position,
-            homeClinic: st?.homeClinic || clinic,
+            homeClinic: st ? getStaffHomeClinicOnDate(st, date, staffTransfers) : clinic,
             targetClinic: item.otherClinic,
             amount: item.amount,
             periodLabel: item.amount === 0.5 ? (item.periodLabel || 'ครึ่งวันเช้า') : '',
@@ -2849,6 +2865,20 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 </div>
               </div>
 
+              {transferNotesForSelectedDate.length > 0 && (
+                <div className="rounded-lg bg-indigo-50 border border-indigo-200 px-3 py-2 text-[11px] text-indigo-950 flex items-start gap-2">
+                  <ArrowRightLeft className="w-3.5 h-3.5 text-indigo-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-bold">
+                      อ้างอิงสังกัดเจ้าหน้าที่ตามวันที่ปฏิบัติงาน ({formatThaiShortDate(date)}) เพื่อความถูกต้องของ Unit Cost:
+                    </div>
+                    <div className="text-[10px] text-indigo-900">
+                      {transferNotesForSelectedDate.join(' • ')}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {dailyWageClinicStaffCount > 0 && (
                 <div className="rounded-lg bg-sky-50 border border-sky-200 px-3 py-1.5 text-[11px] text-sky-900 font-medium">
                   หมายเหตุ: แผนกนี้มีเจ้าหน้าที่ตำแหน่ง <strong>"จ้างรายวัน"</strong> {dailyWageClinicStaffCount} คน (นับรวมกำลังคนในภาระงานประจำวันตามกลุ่มตำแหน่งหลักแล้ว โดยยังคงตำแหน่งจ้างรายวันไว้สำหรับทะเบียน วันลา OT/Unit Cost และสามารถระบุ <strong>Off เวรรายวัน</strong> ได้ในหัวข้อที่ 4 กรณียอดผู้ป่วยน้อยลง)
@@ -3318,7 +3348,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                           s.name.toLowerCase().includes(q) ||
                           s.position.toLowerCase().includes(q) ||
                           formatPositionLabel(s.position).toLowerCase().includes(q) ||
-                          s.homeClinic.toLowerCase().includes(q)
+                          getClinicOnSelectedDate(s).toLowerCase().includes(q)
                         );
                       })
                       .map(s => {
@@ -3636,7 +3666,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                           s.name.toLowerCase().includes(q) ||
                           s.position.toLowerCase().includes(q) ||
                           formatPositionLabel(s.position).toLowerCase().includes(q) ||
-                          s.homeClinic.toLowerCase().includes(q)
+                          getClinicOnSelectedDate(s).toLowerCase().includes(q)
                         );
                       })
                       .map(s => {
@@ -3676,7 +3706,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                                 <Square className="w-4 h-4 text-gray-300 shrink-0" />
                               )}
                               <span className="truncate">{s.name}</span>
-                              <span className="text-[10px] text-gray-400 shrink-0">({s.homeClinic})</span>
+                              <span className="text-[10px] text-gray-400 shrink-0">({getClinicOnSelectedDate(s)})</span>
                               {isBlockedAlready && (
                                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-cyan-100 text-cyan-800 border border-cyan-200 font-semibold shrink-0">
                                   มีบันทึกอบรมในฐานข้อมูลแล้ว
@@ -3849,7 +3879,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                               setCrossStaffName(nextName);
                               if (crossDirection === 'incoming') {
                                 const st = staffList.find(s => s.name === nextName);
-                                if (st) setCrossOtherClinic(st.homeClinic);
+                                if (st) setCrossOtherClinic(getClinicOnSelectedDate(st));
                               }
                             }}
                             className="w-full rounded-lg border border-gray-300 py-1.5 px-2.5 text-xs bg-white"
@@ -3859,17 +3889,21 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                               ? clinicStaff.length > 0
                                 ? clinicStaff
                                 : activeStaffAll
-                              : activeStaffAll.filter(s => s.homeClinic !== clinic)
+                              : activeStaffAll.filter(s => getClinicOnSelectedDate(s) !== clinic)
                             )
                               .filter(s => {
                                 const q = crossStaffSearch.toLowerCase().trim();
-                                return !q || s.name.toLowerCase().includes(q) || s.homeClinic.toLowerCase().includes(q);
+                                const effC = getClinicOnSelectedDate(s);
+                                return !q || s.name.toLowerCase().includes(q) || effC.toLowerCase().includes(q);
                               })
-                              .map(s => (
-                                <option key={s.staffId} value={s.name}>
-                                  {s.name} ({formatPositionLabel(s.position)} - {s.homeClinic})
-                                </option>
-                              ))}
+                              .map(s => {
+                                const effC = getClinicOnSelectedDate(s);
+                                return (
+                                  <option key={s.staffId} value={s.name}>
+                                    {s.name} ({formatPositionLabel(s.position)} - {effC})
+                                  </option>
+                                );
+                              })}
                           </select>
                         </div>
 
@@ -4064,7 +4098,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                     s.name.toLowerCase().includes(q) ||
                     s.position.toLowerCase().includes(q) ||
                     formatPositionLabel(s.position).toLowerCase().includes(q) ||
-                    s.homeClinic.toLowerCase().includes(q)
+                    getClinicOnSelectedDate(s).toLowerCase().includes(q)
                   );
                 });
 
@@ -4184,7 +4218,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                                 [รายวัน] {formatPositionLabel(s.position)}
                               </span>
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                                {s.homeClinic}
+                                {getClinicOnSelectedDate(s)}
                               </span>
                             </div>
                           </div>
@@ -4220,7 +4254,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                                 <span className="text-[10px] px-1.5 py-0.5 rounded bg-white border border-violet-200 text-violet-800 font-semibold shrink-0">
                                   [รายวัน] {formatPositionLabel(s.position)}
                                 </span>
-                                <span className="text-[10px] text-gray-500">({s.homeClinic})</span>
+                                <span className="text-[10px] text-gray-500">({getClinicOnSelectedDate(s)})</span>
                               </div>
                               <button
                                 type="button"
@@ -4949,7 +4983,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                         <option value="">-- เลือกเจ้าหน้าที่ตำแหน่งรายวันเพื่อเพิ่ม Off เวร --</option>
                         {allDailyWageStaff.map((s) => (
                           <option key={s.staffId} value={s.staffId}>
-                            {s.name} ([รายวัน] {formatPositionLabel(s.position)} • {s.homeClinic})
+                            {s.name} ([รายวัน] {formatPositionLabel(s.position)} • {getClinicOnSelectedDate(s)})
                           </option>
                         ))}
                       </select>

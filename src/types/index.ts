@@ -2059,6 +2059,60 @@ export function isStaffActiveOnDate(
   return true;
 }
 
+/**
+ * Resolves which OPD department/clinic a staff member actually belonged to
+ * on a specific working date (`dateYmd`), taking recorded StaffTransferRecord
+ * history into account so backdated workload entry and Unit Cost reports
+ * always assign staff to their true unit as of that date.
+ */
+export function getStaffHomeClinicOnDate(
+  staff: Pick<StaffMember, 'staffId' | 'name' | 'homeClinic' | 'employeeCode'>,
+  dateYmd: string,
+  transfers?: ReadonlyArray<StaffTransferRecord> | null
+): string {
+  const fallback = (staff.homeClinic || '').trim();
+  const normDate = normalizeWorkloadDateStr(dateYmd) || String(dateYmd || '').trim();
+  if (!normDate || !transfers || transfers.length === 0) return fallback;
+
+  const staffNameKey = normalizeStaffNameKey(staff.name);
+  const staffCode = (staff.employeeCode || '').trim();
+  const staffId = (staff.staffId || '').trim();
+
+  const relevant = transfers
+    .filter((tr) => {
+      if (staffId && tr.staffId && tr.staffId === staffId) return true;
+      if (staffCode && tr.employeeCode && tr.employeeCode === staffCode) return true;
+      if (staffNameKey && tr.staffName && normalizeStaffNameKey(tr.staffName) === staffNameKey) {
+        return true;
+      }
+      return false;
+    })
+    .map((tr) => ({
+      ...tr,
+      effDate: normalizeWorkloadDateStr(tr.effectiveDate) || String(tr.effectiveDate || '').trim(),
+    }))
+    .filter((tr) => Boolean(tr.effDate))
+    .sort((a, b) => a.effDate.localeCompare(b.effDate) || a.createdAt.localeCompare(b.createdAt));
+
+  if (relevant.length === 0) return fallback;
+
+  // Earliest transfer strictly AFTER normDate tells us which clinic they were in right before moving
+  const firstFuture = relevant.find((tr) => tr.effDate > normDate);
+  if (firstFuture && firstFuture.fromClinic) {
+    return firstFuture.fromClinic.trim();
+  }
+
+  // Otherwise all recorded transfers took effect on or before normDate
+  const last = relevant[relevant.length - 1];
+  if (last.transferType === 'INTERNAL_OPD' && last.toClinic) {
+    return last.toClinic.trim();
+  }
+  if (last.transferType === 'EXTERNAL_UNIT' && last.fromClinic) {
+    return last.fromClinic.trim();
+  }
+  return fallback;
+}
+
 export function collectAffectedDatesForLeaveRanges(
   workloads: ReadonlyArray<Pick<DailyWorkload, 'date'>>,
   ranges: ReadonlyArray<{ startDate?: string | null; endDate?: string | null }>
@@ -2124,6 +2178,7 @@ function computeExpectedInTimeStaffingInternal(params: {
   dayOtRecords: ReadonlyArray<OTAttendance>;
   offDutyStaff: ReadonlyArray<OffDutyStaffEntry>;
   premiumSubClinics: readonly string[];
+  staffTransfers?: ReadonlyArray<StaffTransferRecord>;
 }): ExpectedInTimeStaffingResult {
   const {
     normDate,
@@ -2135,6 +2190,7 @@ function computeExpectedInTimeStaffingInternal(params: {
     dayOtRecords,
     offDutyStaff,
     premiumSubClinics,
+    staffTransfers,
   } = params;
 
   const fullCounts = createEmptyBucketCounts();
@@ -2146,7 +2202,8 @@ function computeExpectedInTimeStaffingInternal(params: {
   for (const s of staffList) {
     if (!s.name) continue;
     if (!isStaffActiveOnDate(s, normDate)) continue;
-    if (normalizeWorkloadUnitName(s.homeClinic, premiumSubClinics) !== targetUnit) continue;
+    const clinicOnDate = getStaffHomeClinicOnDate(s, normDate, staffTransfers);
+    if (normalizeWorkloadUnitName(clinicOnDate, premiumSubClinics) !== targetUnit) continue;
     const role = getWorkloadRolePosition(s.position);
     if (role === 'HN') continue;
     const bucket = toTrackedBucketPos(role);
@@ -2274,6 +2331,7 @@ export function computeExpectedInTimeStaffing(params: {
   otRecords: ReadonlyArray<OTAttendance>;
   offDutyStaff?: ReadonlyArray<OffDutyStaffEntry>;
   premiumSubClinics?: readonly string[];
+  staffTransfers?: ReadonlyArray<StaffTransferRecord>;
 }): ExpectedInTimeStaffingResult {
   const premiumSubClinics = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS;
   const normDate = normalizeWorkloadDateStr(params.date) || String(params.date || '').trim();
@@ -2284,7 +2342,8 @@ export function computeExpectedInTimeStaffing(params: {
     if (!s.name) continue;
     const cleanName = normalizeStaffNameKey(s.name);
     if (!cleanName) continue;
-    staffUnitMap.set(cleanName, normalizeWorkloadUnitName(s.homeClinic, premiumSubClinics));
+    const clinicOnDate = getStaffHomeClinicOnDate(s, normDate, params.staffTransfers);
+    staffUnitMap.set(cleanName, normalizeWorkloadUnitName(clinicOnDate, premiumSubClinics));
     staffPosMap.set(cleanName, getWorkloadRolePosition(s.position));
   }
   const uniqueLeaves = deduplicateLeaves([...params.leaves]);
@@ -2302,6 +2361,7 @@ export function computeExpectedInTimeStaffing(params: {
     dayOtRecords,
     offDutyStaff: params.offDutyStaff || [],
     premiumSubClinics,
+    staffTransfers: params.staffTransfers,
   });
 }
 
@@ -2311,6 +2371,7 @@ export function recalculateWorkloadsForRoster(params: {
   leaves: ReadonlyArray<LeaveRecord>;
   otRecords: ReadonlyArray<OTAttendance>;
   premiumSubClinics?: readonly string[];
+  staffTransfers?: ReadonlyArray<StaffTransferRecord>;
   targetDates?: ReadonlySet<string> | ReadonlyArray<string>;
 }): {
   workloads: DailyWorkload[];
@@ -2336,15 +2397,28 @@ export function recalculateWorkloadsForRoster(params: {
     }
   }
 
-  const staffUnitMap = new Map<string, string>();
   const staffPosMap = new Map<string, StaffPosition>();
   for (const s of params.staffList) {
     if (!s.name) continue;
     const cleanName = normalizeStaffNameKey(s.name);
     if (!cleanName) continue;
-    staffUnitMap.set(cleanName, normalizeWorkloadUnitName(s.homeClinic, premiumSubClinics));
     staffPosMap.set(cleanName, getWorkloadRolePosition(s.position));
   }
+  const staffUnitMapByDate = new Map<string, Map<string, string>>();
+  const getStaffUnitMapForDate = (wDate: string): Map<string, string> => {
+    const cached = staffUnitMapByDate.get(wDate);
+    if (cached) return cached;
+    const map = new Map<string, string>();
+    for (const s of params.staffList) {
+      if (!s.name) continue;
+      const cleanName = normalizeStaffNameKey(s.name);
+      if (!cleanName) continue;
+      const clinicOnDate = getStaffHomeClinicOnDate(s, wDate, params.staffTransfers);
+      map.set(cleanName, normalizeWorkloadUnitName(clinicOnDate, premiumSubClinics));
+    }
+    staffUnitMapByDate.set(wDate, map);
+    return map;
+  };
 
   const uniqueLeaves = deduplicateLeaves([...params.leaves]);
   const otByDate = new Map<string, OTAttendance[]>();
@@ -2376,12 +2450,13 @@ export function recalculateWorkloadsForRoster(params: {
       normDate: wDate,
       targetUnit,
       staffList: params.staffList,
-      staffUnitMap,
+      staffUnitMap: getStaffUnitMapForDate(wDate),
       staffPosMap,
       uniqueLeaves,
       dayOtRecords: otByDate.get(wDate) || [],
       offDutyStaff: getWorkloadOffDutyStaff(w),
       premiumSubClinics,
+      staffTransfers: params.staffTransfers,
     });
 
     if (!expected.hasManagedBaseline) return w;

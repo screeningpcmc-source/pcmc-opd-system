@@ -41,6 +41,7 @@ import {
   deduplicateLeaves,
   computeExpectedInTimeStaffing,
   isStaffActiveOnDate,
+  getStaffHomeClinicOnDate,
   normalizeWorkloadUnitName,
   normalizeStaffNameKey,
   isExternalOpdOtRecord,
@@ -1565,7 +1566,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       const baseStaffAll = staffList.filter(
         (s) =>
           isStaffActiveOnDate(s, g.date) &&
-          normalizeClinicUnit(s.homeClinic) === g.unit &&
+          normalizeClinicUnit(getStaffHomeClinicOnDate(s, g.date, settings.staffTransfers)) === g.unit &&
           getWorkloadRolePosition(s.position) !== 'HN'
       );
       const activeOnDateNames = new Set(
@@ -1638,6 +1639,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         otRecords,
         offDutyStaff: g.offDutyStaffList,
         premiumSubClinics,
+        staffTransfers: settings.staffTransfers,
       });
 
       // Collect human-readable Absent & Incoming tags matching expected calculation
@@ -1659,7 +1661,11 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         const start = normalizeWorkloadDateStr(l.startDate);
         const end = normalizeWorkloadDateStr(l.endDate || l.startDate);
         if (!start || g.date < start || g.date > end) return;
-        const unit = normalizeClinicUnit(staffClinicByName.get(name) || l.clinic || '');
+        const matchedLeaveStaff = staffList.find((s) => normalizeStaffNameKey(s.name) === name);
+        const effLeaveClinic = matchedLeaveStaff
+          ? getStaffHomeClinicOnDate(matchedLeaveStaff, g.date, settings.staffTransfers)
+          : staffClinicByName.get(name) || l.clinic || '';
+        const unit = normalizeClinicUnit(effLeaveClinic);
         if (unit !== g.unit) return;
         if (staffList.length > 0 && staffPositionByName.has(name) && !activeOnDateNames.has(name)) return;
         if (!isNursingRole(effPos)) return;
@@ -1713,7 +1719,11 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
         const effPos = staffPositionByName.get(name) || o.position;
         if (!isNursingRole(effPos)) return;
         const parsedWork = parseOtWorkClinic(o.workClinic);
-        const homeUnit = normalizeClinicUnit(o.homeClinic || staffClinicByName.get(name) || '');
+        const matchedOtStaff = staffList.find((s) => normalizeStaffNameKey(s.name) === name);
+        const effOtHome = matchedOtStaff
+          ? getStaffHomeClinicOnDate(matchedOtStaff, g.date, settings.staffTransfers)
+          : staffClinicByName.get(name) || '';
+        const homeUnit = normalizeClinicUnit(o.homeClinic || effOtHome || '');
         const workUnit = normalizeClinicUnit(parsedWork.clinic);
         const effHours = Number(o.hours || parsedWork.hours || 0);
         const amt = parsedWork.amount === 0.5 || (effHours > 0 && effHours <= 4) ? 0.5 : 1;
@@ -1915,6 +1925,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
                 otRecords,
                 offDutyStaff: rec.offDutyStaffList,
                 premiumSubClinics,
+                staffTransfers: settings.staffTransfers,
               });
               if (!exp.hasManagedBaseline) {
                 allMatched = false;
@@ -1987,6 +1998,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     staffClinicByName,
     staffPositionByName,
     premiumSubClinics,
+    settings.staffTransfers,
   ]);
 
   const staffingVerification = staffingVerificationData.items;

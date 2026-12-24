@@ -437,13 +437,13 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
 
     setIsSavingTransfer(true);
     try {
-      await Promise.resolve(onUpdateStaff(updatedMember, transferringStaff.staffId));
       await Promise.resolve(
         onSaveSettings({
           ...settings,
           staffTransfers: [newRecord, ...staffTransfers],
         })
       );
+      await Promise.resolve(onUpdateStaff(updatedMember, transferringStaff.staffId));
       setShowTransferHistory(true);
       setTransferringStaff(null);
       setTransferModalError('');

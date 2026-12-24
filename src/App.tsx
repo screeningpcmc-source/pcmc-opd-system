@@ -957,6 +957,7 @@ export default function App() {
         leaves: candidateDb.leaves,
         otRecords: candidateDb.ot,
         premiumSubClinics: pSubs,
+        staffTransfers: candidateDb.settings.staffTransfers,
         ...(targetDates ? { targetDates } : {}),
       });
       if (res.changedCount === 0) {
@@ -995,6 +996,7 @@ export default function App() {
       leaves: db.leaves,
       otRecords: db.ot,
       premiumSubClinics: pSubs,
+      staffTransfers: db.settings.staffTransfers,
     });
     if (res.changedCount === 0) return { changedCount: 0, signature: '' };
     const signature = res.updatedWorkloads
@@ -1005,7 +1007,7 @@ export default function App() {
       .sort()
       .join(';');
     return { changedCount: res.changedCount, signature };
-  }, [db.workloads, db.staff, db.leaves, db.ot, db.settings.premiumSubClinics]);
+  }, [db.workloads, db.staff, db.leaves, db.ot, db.settings.premiumSubClinics, db.settings.staffTransfers]);
   const staleWorkloadCount = staleWorkloadInfo.changedCount;
   const staleWorkloadSignature = staleWorkloadInfo.signature;
 
