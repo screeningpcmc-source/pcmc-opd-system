@@ -5762,8 +5762,8 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 </p>
               </div>
               <p className="text-xs text-slate-500 text-center leading-relaxed">
-                ตอบ <strong className="text-emerald-700">&ldquo;ใช่&rdquo;</strong> หากเปิดตรวจตามปกติ • ตอบ{' '}
-                <strong className="text-rose-700">&ldquo;ไม่&rdquo;</strong> หากงดออกตรวจ ระบบจะแสดง{' '}
+                เลือก <strong className="text-emerald-700">&ldquo;เปิดให้บริการ&rdquo;</strong> หากเปิดตรวจตามปกติ • เลือก{' '}
+                <strong className="text-rose-700">&ldquo;ปิดให้บริการ&rdquo;</strong> หากงดออกตรวจ ระบบจะแสดง{' '}
                 <strong className="text-rose-700">
                   &ldquo;{formatClosedClinicLabel(pendingOutTimePrompt.clinic)}&rdquo;
                 </strong>{' '}
@@ -5777,7 +5777,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   onClick={advanceOutTimePromptQueue}
                   className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-sm font-bold cursor-pointer transition-colors"
                 >
-                  ใช่
+                  เปิดให้บริการ
                 </button>
                 <button
                   type="button"
@@ -5785,7 +5785,7 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                   onClick={handleConfirmOutTimeClosed}
                   className="py-2.5 px-4 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-bold cursor-pointer transition-colors"
                 >
-                  {isSavingOutTimeClosed ? 'กำลังบันทึก...' : 'ไม่'}
+                  {isSavingOutTimeClosed ? 'กำลังบันทึก...' : 'ปิดให้บริการ'}
                 </button>
               </div>
             </div>
