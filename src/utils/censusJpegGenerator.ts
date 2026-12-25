@@ -287,6 +287,7 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     const staffSrc = grp.poolRows.length > 0 ? grp.poolRows : grp.subRows;
     const isGroupOffDuty =
       grp.subRows.length === 0 && grp.poolRows.length > 0 && grp.poolRows.every(isOffDutyWorkload);
+    const isGroupClosed = isGroupOffDuty && grp.poolRows.some(isOutTimeClosedWorkload);
     const groupOffReason = grp.poolRows.map(getWorkloadOffDutyReason).filter(Boolean).join(', ');
     const groupOffStaff = grp.poolRows.flatMap(getWorkloadOffDutyStaff);
 
@@ -312,7 +313,9 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     const reporters = Array.from(new Set([...grp.poolRows, ...grp.subRows].map((r) => r.reporter).filter(Boolean)));
     const notes = Array.from(new Set(grp.poolRows.map((r) => r.note).filter(Boolean)));
     const rawPoolNote = notes.join(' | ');
-    const grpNote = isGroupOffDuty
+    const grpNote = isGroupClosed
+      ? `${formatClosedClinicLabel(PREMIUM_CLINIC_GROUP)}${rawPoolNote ? ` • ${rawPoolNote}` : ''}`
+      : isGroupOffDuty
       ? `Off เวร${groupOffReason ? `: ${groupOffReason}` : ''}${rawPoolNote ? ` • ${rawPoolNote}` : ''}`
       : groupOffStaff.length > 0
       ? `Off รายวัน: ${formatOffDutyStaffSummaryText(groupOffStaff)}${rawPoolNote ? ` | ${rawPoolNote}` : ''}`
@@ -332,7 +335,11 @@ function buildVisualRows(options: RenderCensusJpegOptions): {
     rows.push({
       noText: String(idxCounter),
       clinicText: PREMIUM_CLINIC_GROUP,
-      badgeText: isGroupOffDuty ? 'Off เวร' : `รวม ${sortedSubs.length} แผนก`,
+      badgeText: isGroupClosed
+        ? 'ปิดให้บริการ'
+        : isGroupOffDuty
+        ? 'Off เวร'
+        : `รวม ${sortedSubs.length} แผนก`,
       shiftText: grp.shift,
       totalPt: totalPt.toLocaleString(),
       adultPt: adultPt.toLocaleString(),

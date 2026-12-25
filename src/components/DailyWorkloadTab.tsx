@@ -1582,26 +1582,35 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       counts.totalPeople += 1;
       counts.totalUnits += amt;
     };
-    const seenKeys = new Set<string>();
+    const seenAmounts = new Map<string, { bucket: StaffPosition; amount: number }>();
+    const recordPerson = (rawName: string, pos: StaffPosition | string, amt: number) => {
+      const key = normalizeStaffNameKey(rawName) || rawName.trim().toLowerCase();
+      const bucket = getWorkloadRolePosition(pos);
+      if (!key) {
+        addPerson(bucket, amt);
+        return;
+      }
+      const prev = seenAmounts.get(key);
+      if (!prev) {
+        seenAmounts.set(key, { bucket, amount: amt });
+      } else if (amt > prev.amount) {
+        seenAmounts.set(key, { bucket, amount: amt });
+      }
+    };
     existingOtForSlot.forEach((o) => {
-      const key = normalizeStaffNameKey(o.staffName) || (o.staffName || '').trim().toLowerCase();
-      if (key) seenKeys.add(key);
       const parsed = parseOtWorkClinic(o.workClinic);
-      addPerson(o.position, parsed.amount === 0.5 ? 0.5 : 1);
+      recordPerson(o.staffName || '', o.position, parsed.amount === 0.5 ? 0.5 : 1);
     });
     selectedOtStaffIds.forEach((id) => {
       const st = staffList.find((s) => s.staffId === id);
       if (!st) return;
-      const key = normalizeStaffNameKey(st.name) || st.name.trim().toLowerCase();
-      if (key && seenKeys.has(key)) return;
-      if (key) seenKeys.add(key);
-      addPerson(st.position, 1);
+      recordPerson(st.name, st.position, 1);
     });
     [...externalOtStaff, ...(readyExtDraft ? [readyExtDraft] : [])].forEach((ext) => {
-      const key = normalizeStaffNameKey(ext.name) || ext.name.trim().toLowerCase();
-      if (key && seenKeys.has(key)) return;
-      if (key) seenKeys.add(key);
-      addPerson(ext.position, 1);
+      recordPerson(ext.name, ext.position, 1);
+    });
+    seenAmounts.forEach(({ bucket, amount }) => {
+      addPerson(bucket, amount);
     });
     return counts;
   }, [existingOtForSlot, selectedOtStaffIds, externalOtStaff, readyExtDraft, staffList]);
@@ -2025,6 +2034,16 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       const poolId = existingPremiumPool?.poolId || `POOL-${date}-${nowMs}`;
       const recordsToSave: DailyWorkload[] = [];
 
+      const manualStaffSum =
+        (Number(hn) || 0) +
+        (Number(rn) || 0) +
+        (Number(pn) || 0) +
+        (Number(na) || 0) +
+        (Number(clerk) || 0) +
+        (Number(serviceWorker) || 0);
+      const useOtFallback = isOutTime && manualStaffSum === 0 && otHeadcountBreakdown.totalUnits > 0;
+      const round1 = (v: number) => Math.round(v * 10) / 10;
+
       if (!existingPremiumPool) {
         recordsToSave.push({
           id: `WL-POOL-${nowMs}`,
@@ -2036,12 +2055,14 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
           childPt: 0,
           admit: 0,
           hn: Number(hn) || 0,
-          rn: Number(rn) || 0,
-          pn: Number(pn) || 0,
-          na: Number(na) || 0,
-          pca: Number(na) || 0,
-          clerk: Number(clerk) || 0,
-          serviceWorker: Number(serviceWorker) || 0,
+          rn: useOtFallback ? round1(otHeadcountBreakdown.rn) : Number(rn) || 0,
+          pn: useOtFallback ? round1(otHeadcountBreakdown.pn) : Number(pn) || 0,
+          na: useOtFallback ? round1(otHeadcountBreakdown.na) : Number(na) || 0,
+          pca: useOtFallback ? round1(otHeadcountBreakdown.na) : Number(na) || 0,
+          clerk: useOtFallback ? round1(otHeadcountBreakdown.clerk) : Number(clerk) || 0,
+          serviceWorker: useOtFallback
+            ? round1(otHeadcountBreakdown.serviceWorker)
+            : Number(serviceWorker) || 0,
           note: note.trim(),
           reporter: reporter.trim(),
           clinicGroup: PREMIUM_CLINIC_GROUP,
@@ -2163,6 +2184,17 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       ? getReferralAdmitCount(normalizedReferral)
       : Number(admit) || 0;
 
+    const stdManualStaffSum =
+      (Number(hn) || 0) +
+      (Number(rn) || 0) +
+      (Number(pn) || 0) +
+      (Number(na) || 0) +
+      (Number(clerk) || 0) +
+      (Number(serviceWorker) || 0);
+    const stdUseOtFallback =
+      isOutTime && stdManualStaffSum === 0 && otHeadcountBreakdown.totalUnits > 0;
+    const round1 = (v: number) => Math.round(v * 10) / 10;
+
     const newEntry: DailyWorkload = {
       id: `WL-${Date.now()}`,
       date,
@@ -2173,12 +2205,14 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
       childPt: calculatedChild,
       admit: finalAdmit,
       hn: Number(hn) || 0,
-      rn: Number(rn) || 0,
-      pn: Number(pn) || 0,
-      na: Number(na) || 0,
-      pca: Number(na) || 0,
-      clerk: Number(clerk) || 0,
-      serviceWorker: Number(serviceWorker) || 0,
+      rn: stdUseOtFallback ? round1(otHeadcountBreakdown.rn) : Number(rn) || 0,
+      pn: stdUseOtFallback ? round1(otHeadcountBreakdown.pn) : Number(pn) || 0,
+      na: stdUseOtFallback ? round1(otHeadcountBreakdown.na) : Number(na) || 0,
+      pca: stdUseOtFallback ? round1(otHeadcountBreakdown.na) : Number(na) || 0,
+      clerk: stdUseOtFallback ? round1(otHeadcountBreakdown.clerk) : Number(clerk) || 0,
+      serviceWorker: stdUseOtFallback
+        ? round1(otHeadcountBreakdown.serviceWorker)
+        : Number(serviceWorker) || 0,
       note: note.trim(),
       reporter: reporter.trim(),
       clinicGroup: '',

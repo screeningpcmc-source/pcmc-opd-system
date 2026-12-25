@@ -2570,3 +2570,145 @@ export function isExternalOpdOtRecord(
   }
   return false;
 }
+
+export interface OutTimeOtHeadcountResult {
+  rn: number;
+  pn: number;
+  na: number;
+  clerk: number;
+  serviceWorker: number;
+  totalUnits: number;
+  totalPeople: number;
+}
+
+export function isAfterHoursWorkloadShift(shift?: string | null): boolean {
+  const norm = normalizeWorkloadShiftStr(shift || '');
+  return (
+    norm === 'นอกเวลาเย็น 16:00-20:00' ||
+    norm === 'นอกเวลาวันหยุด 08:00-12:00'
+  );
+}
+
+/**
+ * Deduplicates OT records by normalized staffName for a single (date, shift, unit) slot
+ * so duplicate rows (e.g., 4h and 4.5h entries for the same person) are only counted once.
+ */
+export function computeOutTimeOtHeadcount(
+  matchingOtRecords: ReadonlyArray<Pick<OTAttendance, 'staffName' | 'position' | 'workClinic'>>
+): OutTimeOtHeadcountResult {
+  const byPerson = new Map<string, { position: StaffPosition; amount: number }>();
+  for (const o of matchingOtRecords) {
+    const rawName = (o.staffName || '').trim();
+    const key = normalizeStaffNameKey(rawName) || rawName.toLowerCase();
+    const parsed = parseOtWorkClinic(o.workClinic);
+    const amt = parsed.amount === 0.5 ? 0.5 : 1;
+    const role = getWorkloadRolePosition(o.position);
+    if (!key) continue;
+    const existing = byPerson.get(key);
+    if (!existing) {
+      byPerson.set(key, { position: role, amount: amt });
+    } else if (amt > existing.amount) {
+      byPerson.set(key, { position: role, amount: amt });
+    }
+  }
+
+  let rn = 0;
+  let pn = 0;
+  let na = 0;
+  let clerk = 0;
+  let serviceWorker = 0;
+  let totalUnits = 0;
+
+  byPerson.forEach(({ position, amount }) => {
+    if (position === 'RN' || position === 'HN') rn += amount;
+    else if (position === 'PN') pn += amount;
+    else if (position === 'NA') na += amount;
+    else if (position === 'Clerk') clerk += amount;
+    else if (position === 'Service Worker') serviceWorker += amount;
+    totalUnits += amount;
+  });
+
+  const round1 = (v: number) => Math.round(v * 10) / 10;
+  return {
+    rn: round1(rn),
+    pn: round1(pn),
+    na: round1(na),
+    clerk: round1(clerk),
+    serviceWorker: round1(serviceWorker),
+    totalUnits: round1(totalUnits),
+    totalPeople: byPerson.size,
+  };
+}
+
+/**
+ * Fills zeroed out-time workload staffing from deduplicated OT attendance records for the same
+ * (date, shift, unit). Off-duty/closed rows, in-time rows, PREMIUM_SUB rows, and rows that already
+ * have any non-zero staffing are left unchanged.
+ */
+export function applyOutTimeOtFallbackToWorkloads(
+  workloads: ReadonlyArray<DailyWorkload>,
+  otRecords?: ReadonlyArray<OTAttendance> | null,
+  premiumSubClinics: readonly string[] = DEFAULT_PREMIUM_SUB_CLINICS
+): DailyWorkload[] {
+  if (!otRecords || otRecords.length === 0 || workloads.length === 0) {
+    return workloads as DailyWorkload[];
+  }
+
+  const otIndex = new Map<string, OTAttendance[]>();
+  for (const o of otRecords) {
+    const oShift = normalizeWorkloadShiftStr(o.shift);
+    if (!isAfterHoursWorkloadShift(oShift)) continue;
+    const oDate = normalizeWorkloadDateStr(o.date) || String(o.date || '').trim();
+    if (!oDate) continue;
+    const rawWorkClinic = parseOtWorkClinic(o.workClinic).clinic || o.workClinic;
+    const unit = normalizeWorkloadUnitName(rawWorkClinic, premiumSubClinics);
+    if (!unit) continue;
+    const key = `${oDate}|${oShift}|${unit}`;
+    const bucket = otIndex.get(key);
+    if (bucket) bucket.push(o);
+    else otIndex.set(key, [o]);
+  }
+
+  if (otIndex.size === 0) return workloads as DailyWorkload[];
+
+  let anyChanged = false;
+  const enriched = workloads.map((w) => {
+    if (isOffDutyWorkload(w)) return w;
+    if (w.recordType === 'PREMIUM_SUB') return w;
+    const wShift = normalizeWorkloadShiftStr(w.shift);
+    if (!isAfterHoursWorkloadShift(wShift)) return w;
+
+    const currentTotal =
+      (Number(w.hn) || 0) +
+      (Number(w.rn) || 0) +
+      (Number(w.pn) || 0) +
+      (Number(w.na !== undefined ? w.na : w.pca) || 0) +
+      (Number(w.clerk) || 0) +
+      (Number(w.serviceWorker) || 0);
+    if (currentTotal > 0) return w;
+
+    const wDate = normalizeWorkloadDateStr(w.date) || String(w.date || '').trim();
+    const targetUnit = normalizeWorkloadUnitName(w.clinic, premiumSubClinics);
+    if (!wDate || !targetUnit) return w;
+
+    const matches = otIndex.get(`${wDate}|${wShift}|${targetUnit}`);
+    if (!matches || matches.length === 0) return w;
+
+    const breakdown = computeOutTimeOtHeadcount(matches);
+    if (breakdown.totalUnits <= 0) return w;
+
+    anyChanged = true;
+    return {
+      ...w,
+      rn: breakdown.rn,
+      pn: breakdown.pn,
+      na: breakdown.na,
+      pca: breakdown.na,
+      clerk: breakdown.clerk,
+      serviceWorker: breakdown.serviceWorker,
+    };
+  });
+
+  return anyChanged ? enriched : (workloads as DailyWorkload[]);
+}
+

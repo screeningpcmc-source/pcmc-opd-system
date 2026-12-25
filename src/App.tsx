@@ -68,6 +68,7 @@ import {
   ExternalOtStaffPreset,
   normalizeExternalOtStaffPresets,
   getDefaultOtHoursForShift,
+  applyOutTimeOtFallbackToWorkloads,
 } from './types';
 import type { AdjustPatientPatch } from './components/AdjustPatientModal';
 import { 
@@ -7262,12 +7263,17 @@ export default function App() {
         ? missingInfoNow.weekdayLabel
         : '';
     const missingNoticeText = '';
+    const enrichedBaseWorkloads = applyOutTimeOtFallbackToWorkloads(
+      baseDb.workloads,
+      baseDb.ot,
+      premSubs
+    );
     const messageToSend =
       resolvedSendFormat === 'IMAGE_ONLY'
         ? ''
         : (params.imageDataUrl && (params.message || '').trim()) ||
           buildDailyCensusLineMessage({
-            workloads: baseDb.workloads,
+            workloads: enrichedBaseWorkloads,
             date: resolvedDate,
             shiftFilter: resolvedShift,
             inTimeClinics: baseDb.settings.inTimeClinics,
@@ -7289,7 +7295,7 @@ export default function App() {
           base64Jpeg = params.imageDataUrl.replace(/^data:image\/\w+;base64,/, '');
         } else {
           const generated = renderDailyCensusReportJpegDataUrl({
-            workloads: baseDb.workloads,
+            workloads: enrichedBaseWorkloads,
             date: resolvedDate,
             shiftFilter: resolvedShift,
             premiumSubClinics: premSubs,
@@ -7648,11 +7654,16 @@ export default function App() {
             ? missingInfoSch.weekdayLabel
             : '';
         const missingNoticeText = '';
+        const enrichedFreshWorkloads = applyOutTimeOtFallbackToWorkloads(
+          freshDb.workloads,
+          freshDb.ot,
+          premSubs
+        );
         const msg =
           schedSendFormat === 'IMAGE_ONLY'
             ? ''
             : buildDailyCensusLineMessage({
-                workloads: freshDb.workloads,
+                workloads: enrichedFreshWorkloads,
                 date: targetDate,
                 shiftFilter: sch.shift,
                 inTimeClinics: freshSt.inTimeClinics,
@@ -7670,7 +7681,7 @@ export default function App() {
         if (wantImage) {
           try {
             const rendered = renderDailyCensusReportJpegDataUrl({
-              workloads: freshDb.workloads,
+              workloads: enrichedFreshWorkloads,
               date: targetDate,
               shiftFilter: sch.shift,
               premiumSubClinics: premSubs,
@@ -8221,6 +8232,7 @@ export default function App() {
             {activeTab === 'census' && (
               <DailyCensusTab
                 workloads={db.workloads}
+                otRecords={db.ot}
                 staffList={db.staff}
                 premiumSubClinics={premiumSubClinics}
                 settings={db.settings}

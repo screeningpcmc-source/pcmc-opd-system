@@ -473,6 +473,7 @@ export function buildDailyCensusLineMessage({
       grp.subRows.length === 0 &&
       grp.poolRows.length > 0 &&
       grp.poolRows.every((r) => isOffDutyWorkload(r));
+    const isGroupClosed = isGroupOffDuty && grp.poolRows.some((r) => isOutTimeClosedWorkload(r));
     const groupOffDutyReason = grp.poolRows.map((r) => getWorkloadOffDutyReason(r)).find(Boolean) || '';
     const groupOffDutyStaff = grp.poolRows.flatMap((r) => getWorkloadOffDutyStaff(r));
     return {
@@ -486,6 +487,7 @@ export function buildDailyCensusLineMessage({
       pn,
       na,
       isGroupOffDuty,
+      isGroupClosed,
       groupOffDutyReason,
       groupOffDutyStaff,
     };
@@ -543,6 +545,9 @@ export function buildDailyCensusLineMessage({
   if (premiumGroups.length > 0) {
     const premiumLines = premiumGroups.map((grp) => {
       const rowShiftSuffix = includeRowShiftTag ? ` (${grp.shift})` : '';
+      if (grp.isGroupClosed) {
+        return `🌟 ${formatClosedClinicLabel(PREMIUM_CLINIC_GROUP)}${rowShiftSuffix}`;
+      }
       if (grp.isGroupOffDuty) {
         return `🌟 ${PREMIUM_CLINIC_GROUP}${rowShiftSuffix}: ⏸️ Off เวร${
           grp.groupOffDutyReason ? ` (${grp.groupOffDutyReason})` : ''

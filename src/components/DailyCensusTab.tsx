@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   DailyWorkload,
+  OTAttendance,
   StaffMember,
   WorkShift,
   SHIFTS,
@@ -33,6 +34,7 @@ import {
   normalizeWorkloadShiftStr,
   isExcludedFromCensusReport,
   compareClinicsByReportOrder,
+  applyOutTimeOtFallbackToWorkloads,
 } from '../types';
 import { formatThaiFullDate, formatThaiShortDate, formatThaiDateTime, THAI_MONTHS, THAI_SHORT_MONTHS, getLocalTodayIso } from '../utils/thaiDate';
 import { isWeekendOrThaiHoliday, getDefaultWorkloadShiftForDateTime } from '../utils/thaiHolidays';
@@ -84,6 +86,7 @@ import { AdjustPatientModal, AdjustPatientPatch } from './AdjustPatientModal';
 
 interface DailyCensusTabProps {
   workloads: DailyWorkload[];
+  otRecords?: OTAttendance[];
   staffList?: StaffMember[];
   isAdmin?: boolean;
   premiumSubClinics?: string[];
@@ -135,6 +138,7 @@ interface PremiumCensusGroup {
 
 export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({ 
   workloads,
+  otRecords = [],
   staffList = [],
   isAdmin = false,
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
@@ -195,17 +199,22 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     [staffList]
   );
 
+  const effectiveWorkloads = useMemo(
+    () => applyOutTimeOtFallbackToWorkloads(workloads, otRecords, premiumSubClinics),
+    [workloads, otRecords, premiumSubClinics]
+  );
+
   // Filter workloads for this date and shift
   const filteredWorkloads = useMemo(() => {
     const targetDateNorm = normalizeWorkloadDateStr(date);
     const shiftNorm = normalizeWorkloadShiftStr(shiftFilter);
-    return workloads.filter(w => {
+    return effectiveWorkloads.filter(w => {
       if (isExcludedFromCensusReport(w.clinic)) return false;
       const matchDate = normalizeWorkloadDateStr(w.date) === targetDateNorm;
       const matchShift = shiftNorm === 'ALL' || normalizeWorkloadShiftStr(w.shift) === shiftNorm;
       return matchDate && matchShift;
     });
-  }, [workloads, date, shiftFilter]);
+  }, [effectiveWorkloads, date, shiftFilter]);
 
   // Separate standard clinics vs Pooled Staffing Premium groups (Master-Detail)
   const { regularWorkloads, premiumGroups } = useMemo(() => {
@@ -350,7 +359,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
 
     const monthRows = isInTimeOnly
       ? []
-      : workloads
+      : effectiveWorkloads
           .filter((w) => {
             if (!isOphthalmologyOutTimeRecord(w)) return false;
             const d = normalizeWorkloadDateStr(w.date);
@@ -393,7 +402,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
       hasAnyNa,
       showExtraNaColumn,
     };
-  }, [workloads, filteredWorkloads, date, shiftFilter, eyeNaMappingMode, eyeMonthShiftScope]);
+  }, [effectiveWorkloads, filteredWorkloads, date, shiftFilter, eyeNaMappingMode, eyeMonthShiftScope]);
 
   const referralRecords = useMemo(
     () => filteredWorkloads.filter((w) => isReferralWorkload(w) && !isOffDutyWorkload(w)),
@@ -566,16 +575,21 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     premiumGroups.forEach((grp, idx) => {
       const isGroupOffDuty =
         grp.subRows.length === 0 && grp.poolRows.length > 0 && grp.poolRows.every(isOffDutyWorkload);
+      const isGroupClosed = isGroupOffDuty && grp.poolRows.some(isOutTimeClosedWorkload);
       const groupOffReason = grp.poolRows.map(getWorkloadOffDutyReason).filter(Boolean).join(', ');
       const groupOffStaff = grp.poolRows.flatMap(getWorkloadOffDutyStaff);
       const groupNoteParts: string[] = [];
-      if (isGroupOffDuty) {
+      if (isGroupClosed) {
+        groupNoteParts.push(formatClosedClinicLabel(PREMIUM_CLINIC_GROUP));
+      } else if (isGroupOffDuty) {
         groupNoteParts.push(`Off เวร: ${groupOffReason || 'งดออกตรวจ'}`);
       } else if (groupOffStaff.length > 0) {
         groupNoteParts.push(`Off เวรรายวัน: ${formatOffDutyStaffSummaryText(groupOffStaff)}`);
       }
       if (grp.note) groupNoteParts.push(grp.note);
-      const groupLabel = isGroupOffDuty
+      const groupLabel = isGroupClosed
+        ? `${PREMIUM_CLINIC_GROUP} (ปิดให้บริการ)`
+        : isGroupOffDuty
         ? `${PREMIUM_CLINIC_GROUP} (Off เวร)`
         : `${PREMIUM_CLINIC_GROUP} (รวม ${grp.subRows.length} แผนก - กำลังคนรวม)`;
 
@@ -691,7 +705,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
   const currentLineMessage = useMemo(
     () =>
       buildDailyCensusLineMessage({
-        workloads,
+        workloads: effectiveWorkloads,
         date,
         shiftFilter,
         inTimeClinics: settings?.inTimeClinics,
@@ -701,7 +715,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         includeClinicBreakdown: true,
       }),
     [
-      workloads,
+      effectiveWorkloads,
       date,
       shiftFilter,
       settings?.inTimeClinics,
@@ -1591,6 +1605,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                         grp.subRows.length === 0 &&
                         grp.poolRows.length > 0 &&
                         grp.poolRows.every(isOffDutyWorkload);
+                      const isGroupClosed = isGroupOffDuty && grp.poolRows.some(isOutTimeClosedWorkload);
                       const groupOffReason = grp.poolRows
                         .map(getWorkloadOffDutyReason)
                         .filter(Boolean)
@@ -1623,7 +1638,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                                 <span>{PREMIUM_CLINIC_GROUP}</span>
                                 {isGroupOffDuty ? (
                                   <span className="text-[9.5px] font-bold px-1.5 py-0.5 rounded bg-violet-200/85 text-violet-950 print:text-[7.5px] print:px-1">
-                                    Off เวร
+                                    {isGroupClosed ? 'ปิดให้บริการ' : 'Off เวร'}
                                   </span>
                                 ) : (
                                   <span className="text-[9.5px] font-semibold px-1.5 py-0.5 rounded bg-orange-200/80 text-orange-900 print:text-[7.5px] print:px-1">
@@ -1685,7 +1700,11 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                             >
                               {isGroupOffDuty ? (
                                 <div className="whitespace-normal break-words">
-                                  <span className="font-bold">Off เวร{groupOffReason ? `: ${groupOffReason}` : ''}</span>
+                                  <span className="font-bold">
+                                    {isGroupClosed
+                                      ? formatClosedClinicLabel(PREMIUM_CLINIC_GROUP)
+                                      : `Off เวร${groupOffReason ? `: ${groupOffReason}` : ''}`}
+                                  </span>
                                   {grp.note ? ` • ${grp.note}` : ''}
                                 </div>
                               ) : (
