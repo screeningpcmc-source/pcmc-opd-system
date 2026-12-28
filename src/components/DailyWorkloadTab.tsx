@@ -86,6 +86,7 @@ import {
   getDefaultWorkloadShiftForDateTime,
   getHolidaysForYear,
   isWeekendOrThaiHoliday,
+  getOpdClosureInfo,
 } from '../utils/thaiHolidays';
 import { ThaiDateInput } from './ThaiDateInput';
 import { 
@@ -639,6 +640,11 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     return holidayMap.get(norm)?.name;
   };
 
+  const selectedDateOpdClosure = useMemo(
+    () => getOpdClosureInfo(date, settings?.opdClosureSettings, customHolidays),
+    [date, settings?.opdClosureSettings, customHolidays]
+  );
+
   const maybePromptOutTimeOpenAfterInTimeSave = (
     savedDate: string,
     savedShift: string,
@@ -667,7 +673,10 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     const nextQueue: OutTimeOpenPromptItem[] = [];
 
     // 1. Same-day out-time shift (e.g., Friday evening 16:00-20:00)
-    if (isOutTimeClinicOpenOnDate(cleanClinic, normSavedDate, settings?.outTimeWeeklySchedule)) {
+    if (
+      !getOpdClosureInfo(normSavedDate, settings?.opdClosureSettings, customHolidays).isClosed &&
+      isOutTimeClinicOpenOnDate(cleanClinic, normSavedDate, settings?.outTimeWeeklySchedule)
+    ) {
       const sameDayShift: WorkShift = isWeekendOrThaiHoliday(normSavedDate, customHolidays)
         ? 'นอกเวลาวันหยุด 08:00-12:00'
         : 'นอกเวลาเย็น 16:00-20:00';
@@ -687,6 +696,9 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
     // 2. Consecutive upcoming weekends / Thai public holidays (ask the workday before)
     for (let offset = 1; offset <= 10; offset += 1) {
       const upcomingDate = addIsoDaysLocal(normSavedDate, offset);
+      if (getOpdClosureInfo(upcomingDate, settings?.opdClosureSettings, customHolidays).isClosed) {
+        continue;
+      }
       if (!isWeekendOrThaiHoliday(upcomingDate, customHolidays)) {
         break;
       }
@@ -2377,6 +2389,21 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 {isOutTime ? `กะนอกเวลา (${availableClinics.length} ห้อง)` : `กะในเวลา (${availableClinics.length} ห้อง)`}
               </span>
             </div>
+
+            {selectedDateOpdClosure.isClosed && (
+              <div className="rounded-xl border border-rose-300 bg-rose-50/90 px-3.5 py-2.5 flex items-start gap-2.5 text-rose-950">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="text-xs leading-relaxed">
+                  <div className="font-bold">
+                    วันที่ {formatThaiShortDate(date)} ระบบตั้งค่าเป็น “ปิดให้บริการทั้ง OPD”
+                  </div>
+                  <div className="text-rose-800 mt-0.5">
+                    เหตุผล: <span className="font-semibold">{selectedDateOpdClosure.reason || 'ปิดให้บริการทั้ง OPD'}</span>
+                    {' '}• ระบบจะไม่แจ้งเตือนว่าค้างรายงาน (ผู้ดูแลระบบสามารถเปิดให้บริการหรือแก้ไขเหตุผลได้ที่เมนู 6 ตั้งค่า &gt; เปิด–ปิดให้บริการทั้ง OPD)
+                  </div>
+                </div>
+              </div>
+            )}
 
             {/* Row 1: Date (พ.ศ.), Shift, Clinic */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

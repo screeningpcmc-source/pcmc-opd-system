@@ -52,7 +52,7 @@ import {
 } from '../types';
 import { ThaiMonthInput } from './ThaiDateInput';
 import { THAI_MONTHS, formatThaiShortDate, getLocalCurrentMonthIso, getLocalTodayIso } from '../utils/thaiDate';
-import { getHolidaysForYear, isWeekendOrThaiHoliday } from '../utils/thaiHolidays';
+import { getHolidaysForYear, isWeekendOrThaiHoliday, getOpdClosureInfo } from '../utils/thaiHolidays';
 import {
   getExpectedInTimeClinicsForCompleteness,
   getCanonicalOutTimeClinicsList,
@@ -214,6 +214,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     for (let day = 1; day <= daysInMonth; day++) {
       const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
       if (iso > todayIso) break;
+      if (getOpdClosureInfo(iso, settings.opdClosureSettings, customHols).isClosed) continue;
       if (!isWeekendOrThaiHoliday(iso, customHols)) {
         elapsedWorkdays.push(iso);
       }
@@ -281,7 +282,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
       completeClinicsCount: expectedClinics.length - incompleteClinicsCount,
       totalMissingSlots,
     };
-  }, [workloads, selectedMonth, inTimeClinics, premiumSubClinics, settings.customHolidays]);
+  }, [workloads, selectedMonth, inTimeClinics, premiumSubClinics, settings.customHolidays, settings.opdClosureSettings]);
 
   const handleCopyInTimeMissingSummary = () => {
     const incompleteRows = inTimeMissingReport.byClinic.filter((c) => c.missingDates.length > 0);
@@ -344,6 +345,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     for (let day = 1; day <= daysInMonth; day++) {
       const iso = `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
       if (iso > todayIso) break;
+      if (getOpdClosureInfo(iso, settings.opdClosureSettings, customHols).isClosed) continue;
       const shift = isWeekendOrThaiHoliday(iso, customHols)
         ? 'นอกเวลาวันหยุด 08:00-12:00'
         : 'นอกเวลาเย็น 16:00-20:00';
@@ -433,6 +435,7 @@ export const ProductivityTab: React.FC<ProductivityTabProps> = ({
     outTimeClinics,
     premiumSubClinics,
     settings.customHolidays,
+    settings.opdClosureSettings,
     settings.outTimeWeeklySchedule,
   ]);
 

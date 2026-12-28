@@ -25,6 +25,7 @@ import {
   normalizeWorkloadDateStr,
   normalizeWorkloadShiftStr,
   CustomHoliday,
+  OpdClosureSettings,
   LineTargetGroup,
   LineReportSchedule,
   LineSendFormat,
@@ -38,7 +39,7 @@ import {
   sortClinicsByReportOrder,
 } from '../types';
 import { formatThaiFullDate, getLocalTodayIso } from './thaiDate';
-import { calculateGovernmentLeaveStats } from './thaiHolidays';
+import { calculateGovernmentLeaveStats, getOpdClosureInfo } from './thaiHolidays';
 
 export const EXCLUDED_MISSING_REPORT_UNITS = ['หัวหน้าหน่วย OPD'] as const;
 
@@ -84,13 +85,28 @@ export function getMissingInTimeClinicsForDate(params: {
   date: string;
   inTimeClinics?: readonly string[];
   premiumSubClinics?: readonly string[];
+  opdClosureSettings?: OpdClosureSettings | null;
+  customHolidays?: CustomHoliday[];
 }): {
   expectedClinics: string[];
   reportedClinics: string[];
   missingClinics: string[];
   offDutyClinics: string[];
+  isOpdClosed?: boolean;
+  opdClosureReason?: string;
 } {
   const normDate = normalizeWorkloadDateStr(params.date) || String(params.date || '').trim();
+  const closure = getOpdClosureInfo(normDate, params.opdClosureSettings, params.customHolidays || []);
+  if (closure.isClosed) {
+    return {
+      expectedClinics: [],
+      reportedClinics: [],
+      missingClinics: [],
+      offDutyClinics: [],
+      isOpdClosed: true,
+      opdClosureReason: closure.reason,
+    };
+  }
   const premSubs = params.premiumSubClinics || DEFAULT_PREMIUM_SUB_CLINICS;
   const expectedClinics = getExpectedInTimeClinicsForCompleteness(
     params.inTimeClinics,
@@ -135,8 +151,11 @@ export function buildInTimeMissingClinicsAlert(params: {
   date: string;
   inTimeClinics?: readonly string[];
   premiumSubClinics?: readonly string[];
+  opdClosureSettings?: OpdClosureSettings | null;
+  customHolidays?: CustomHoliday[];
 }): string {
   const info = getMissingInTimeClinicsForDate(params);
+  if (info.isOpdClosed) return '';
   if (info.missingClinics.length === 0) return '';
   const formattedThaiDate = formatThaiFullDate(params.date);
   const listLines = info.missingClinics.map((c, idx) => `${idx + 1}. ${c}`);
@@ -180,6 +199,8 @@ export function getMissingOutTimeClinicsForDate(params: {
   outTimeClinics?: readonly string[];
   outTimeWeeklySchedule?: Record<string, number[]>;
   premiumSubClinics?: readonly string[];
+  opdClosureSettings?: OpdClosureSettings | null;
+  customHolidays?: CustomHoliday[];
 }): {
   allOutTimeClinics: string[];
   expectedClinics: string[];
@@ -190,6 +211,8 @@ export function getMissingOutTimeClinicsForDate(params: {
   closedByScheduleClinics: string[];
   weekday: IsoWeekday | null;
   weekdayLabel: string;
+  isOpdClosed?: boolean;
+  opdClosureReason?: string;
 } {
   const normDate = normalizeWorkloadDateStr(params.date) || String(params.date || '').trim();
   const shiftNorm = normalizeWorkloadShiftStr(params.shift);
@@ -197,6 +220,22 @@ export function getMissingOutTimeClinicsForDate(params: {
   const allOutTimeClinics = getCanonicalOutTimeClinicsList(params.outTimeClinics, premSubs);
   const weekday = getIsoWeekdayFromDate(normDate);
   const weekdayLabel = getThaiWeekdayNameFromDate(normDate);
+  const closure = getOpdClosureInfo(normDate, params.opdClosureSettings, params.customHolidays || []);
+  if (closure.isClosed) {
+    return {
+      allOutTimeClinics,
+      expectedClinics: [],
+      reportedClinics: [],
+      missingClinics: [],
+      offDutyClinics: [],
+      closedTodayClinics: [],
+      closedByScheduleClinics: [],
+      weekday,
+      weekdayLabel,
+      isOpdClosed: true,
+      opdClosureReason: closure.reason,
+    };
+  }
 
   const expectedClinics: string[] = [];
   const closedByScheduleClinics: string[] = [];
@@ -258,9 +297,14 @@ export function buildOutTimeMissingClinicsAlert(params: {
   outTimeClinics?: readonly string[];
   outTimeWeeklySchedule?: Record<string, number[]>;
   premiumSubClinics?: readonly string[];
+  opdClosureSettings?: OpdClosureSettings | null;
+  customHolidays?: CustomHoliday[];
 }): string {
   const info = getMissingOutTimeClinicsForDate(params);
   const formattedThaiDate = formatThaiFullDate(params.date);
+  if (info.isOpdClosed) {
+    return `🏥 ปิดให้บริการทั้ง OPD (${formattedThaiDate})${info.opdClosureReason ? `\nเหตุผล: ${info.opdClosureReason}` : ''}`;
+  }
   const closedTodayNote =
     info.closedTodayClinics.length > 0
       ? `\n(งดออกตรวจวันนี้ ${info.closedTodayClinics.length} แผนก: ${info.closedTodayClinics
@@ -366,6 +410,8 @@ export interface BuildDailyCensusLineOptions {
   outTimeWeeklySchedule?: Record<string, number[]>;
   premiumSubClinics?: string[];
   includeClinicBreakdown?: boolean;
+  opdClosureSettings?: OpdClosureSettings | null;
+  customHolidays?: CustomHoliday[];
 }
 
 export function addDaysToIsoDate(isoDate: string, deltaDays: number): string {
@@ -405,8 +451,11 @@ export function buildDailyCensusLineMessage({
   outTimeWeeklySchedule,
   premiumSubClinics = [...DEFAULT_PREMIUM_SUB_CLINICS],
   includeClinicBreakdown = true,
+  opdClosureSettings,
+  customHolidays = [],
 }: BuildDailyCensusLineOptions): string {
   const targetDateNorm = normalizeWorkloadDateStr(date);
+  const opdClosure = getOpdClosureInfo(targetDateNorm, opdClosureSettings, customHolidays);
   const shiftFilterNorm = normalizeWorkloadShiftStr(shiftFilter);
   const filtered = workloads.filter((w) => {
     const matchDate = normalizeWorkloadDateStr(w.date) === targetDateNorm;
@@ -624,6 +673,13 @@ export function buildDailyCensusLineMessage({
   }
 
   if (regularWorkloads.length === 0 && premiumGroups.length === 0) {
+    if (opdClosure.isClosed) {
+      return `📊 รายงานสถิติผู้ป่วยนอก OPD PCMC
+🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
+📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})
+──────────────────
+🔒 ปิดให้บริการทั้ง OPD${opdClosure.reason ? `\n📌 เหตุผล: ${opdClosure.reason}` : ''}`;
+    }
     return `📊 รายงานสถิติผู้ป่วยนอก OPD PCMC
 🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
 📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})
@@ -632,12 +688,14 @@ export function buildDailyCensusLineMessage({
   }
 
   let missingSection = '';
-  if (shiftFilterNorm === 'ในเวลา 08:00-16:00') {
+  if (!opdClosure.isClosed && shiftFilterNorm === 'ในเวลา 08:00-16:00') {
     const missingInfo = getMissingInTimeClinicsForDate({
       workloads,
       date,
       inTimeClinics,
       premiumSubClinics,
+      opdClosureSettings,
+      customHolidays,
     });
     if (missingInfo.missingClinics.length > 0) {
       missingSection = `\n──────────────────\n⏳ แผนกที่ยังไม่รายงาน (${missingInfo.missingClinics.length} แผนก):\n${missingInfo.missingClinics
@@ -645,8 +703,9 @@ export function buildDailyCensusLineMessage({
         .join('\n')}`;
     }
   } else if (
-    shiftFilterNorm === 'นอกเวลาเย็น 16:00-20:00' ||
-    shiftFilterNorm === 'นอกเวลาวันหยุด 08:00-12:00'
+    !opdClosure.isClosed &&
+    (shiftFilterNorm === 'นอกเวลาเย็น 16:00-20:00' ||
+      shiftFilterNorm === 'นอกเวลาวันหยุด 08:00-12:00')
   ) {
     const missingOut = getMissingOutTimeClinicsForDate({
       workloads,
@@ -655,6 +714,8 @@ export function buildDailyCensusLineMessage({
       outTimeClinics,
       outTimeWeeklySchedule,
       premiumSubClinics,
+      opdClosureSettings,
+      customHolidays,
     });
     if (missingOut.missingClinics.length > 0) {
       const closedNote =
@@ -667,9 +728,13 @@ export function buildDailyCensusLineMessage({
     }
   }
 
+  const closureBannerLine = opdClosure.isClosed
+    ? `\n🔒 หมายเหตุ: ปิดให้บริการทั้ง OPD${opdClosure.reason ? ` (${opdClosure.reason})` : ''}`
+    : '';
+
   const message = `📊 รายงานภาระงานผู้ป่วยนอก OPD PCMC
 🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
-📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})
+📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})${closureBannerLine}
 ──────────────────
 👥 ผู้ป่วยนอกรวม: ${totals.totalPt.toLocaleString()} ราย (ผู้ใหญ่ ${totals.adultPt.toLocaleString()} | เด็ก ${totals.childPt.toLocaleString()})
 🛌 รับไว้รักษา (Admit): ${totals.admit.toLocaleString()} ราย

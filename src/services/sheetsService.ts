@@ -63,6 +63,7 @@ import {
   normalizeExternalOtStaffPresets,
   normalizeStaffTransfers,
   normalizeOutTimeWeeklySchedule,
+  normalizeOpdClosureSettings,
 } from '../types';
 import {
   DEFAULT_GAS_URL,
@@ -391,6 +392,7 @@ function buildSettingsSheetRows(settings: SystemSettings, staffList?: StaffMembe
     ['OT_Controller_Name', (settings.otControllerName || DEFAULT_OT_CONTROLLER_NAME).trim()],
     ['External_OT_Staff_Presets', JSON.stringify(normalizeExternalOtStaffPresets(settings.externalOtStaffPresets))],
     ['Staff_Transfers', JSON.stringify(normalizeStaffTransfers(settings.staffTransfers))],
+    ['OPD_Closure_Settings', JSON.stringify(normalizeOpdClosureSettings(settings.opdClosureSettings))],
     ['Line_Auto_Enabled', settings.lineAutoEnabled ? 'true' : 'false'],
     ['Line_Auto_Time', normalizeLineTimeString(settings.lineAutoTime, DEFAULT_LINE_AUTO_TIME)],
     ['Line_Auto_Report_Day', settings.lineAutoReportDayMode || 'TODAY'],
@@ -1129,6 +1131,7 @@ export const loadLocalDatabase = (): AppDatabase => {
         customHolidays: Array.isArray(parsed.settings?.customHolidays)
           ? parsed.settings.customHolidays
           : INITIAL_SETTINGS.customHolidays,
+        opdClosureSettings: normalizeOpdClosureSettings(parsed.settings?.opdClosureSettings),
         primaryAdminOwner:
           typeof parsed.settings?.primaryAdminOwner === 'string' && parsed.settings.primaryAdminOwner.trim()
             ? parsed.settings.primaryAdminOwner.trim()
@@ -1333,6 +1336,9 @@ export const normalizeIncomingServerDb = (
     customHolidays: Array.isArray(rawSettings.customHolidays)
       ? rawSettings.customHolidays
       : fallbackDb.settings.customHolidays || [],
+    opdClosureSettings: normalizeOpdClosureSettings(
+      rawSettings.opdClosureSettings ?? fallbackDb.settings.opdClosureSettings
+    ),
     primaryAdminOwner:
       typeof rawSettings.primaryAdminOwner === 'string' && rawSettings.primaryAdminOwner.trim()
         ? rawSettings.primaryAdminOwner.trim()
@@ -2697,6 +2703,13 @@ export const syncAllWithGoogleSheet = async (
           settingsMap['Staff_Transfers'] !== undefined
             ? settingsMap['Staff_Transfers']
             : db.settings.staffTransfers
+        ),
+    opdClosureSettings: settingsDirty
+      ? normalizeOpdClosureSettings(db.settings.opdClosureSettings)
+      : normalizeOpdClosureSettings(
+          settingsMap['OPD_Closure_Settings'] !== undefined
+            ? settingsMap['OPD_Closure_Settings']
+            : db.settings.opdClosureSettings
         ),
     lineAutoEnabled: settingsDirty
       ? Boolean(db.settings.lineAutoEnabled)
@@ -4394,6 +4407,13 @@ function mergeRemoteDataRows(
           settingsMap['Staff_Transfers'] !== undefined
             ? settingsMap['Staff_Transfers']
             : db.settings.staffTransfers
+        ),
+    opdClosureSettings: settingsDirty
+      ? normalizeOpdClosureSettings(db.settings.opdClosureSettings)
+      : normalizeOpdClosureSettings(
+          settingsMap['OPD_Closure_Settings'] !== undefined
+            ? settingsMap['OPD_Closure_Settings']
+            : db.settings.opdClosureSettings
         ),
     lineAutoEnabled: settingsDirty
       ? Boolean(db.settings.lineAutoEnabled)

@@ -13,6 +13,12 @@ import {
   POSITION_LABELS,
   formatPositionLabel,
   CustomHoliday,
+  OpdClosureStatus,
+  OpdClosureEntry,
+  OpdClosureSettings,
+  DEFAULT_OPD_CLOSURE_REASON_PRESETS,
+  normalizeOpdClosureSettings,
+  getThaiWeekdayNameFromDate,
   AdminPinEntry,
   compareStaffByPositionAndStartDate,
   REFERRAL_CLINIC_NAME,
@@ -81,7 +87,11 @@ import {
   estimateMonthlyLineQuotaUsage,
   resolveLineAutoReportDate,
 } from '../utils/lineReport';
-import { getHolidaysForYear } from '../utils/thaiHolidays';
+import {
+  getHolidaysForYear,
+  getEffectiveOpdClosuresForYear,
+  enumerateIsoDatesInclusive,
+} from '../utils/thaiHolidays';
 import {
   AdminRole,
   verifyAdminPinWithOwner,
@@ -470,6 +480,16 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
   const [newHolidayName, setNewHolidayName] = useState<string>('');
   const [showBuiltInHolidays, setShowBuiltInHolidays] = useState<boolean>(false);
   const [holidayPreviewYear, setHolidayPreviewYear] = useState<number>(new Date().getFullYear());
+  const [closurePreviewYear, setClosurePreviewYear] = useState<number>(new Date().getFullYear());
+  const [closureFormStatus, setClosureFormStatus] = useState<OpdClosureStatus>('CLOSED');
+  const [closureStartDate, setClosureStartDate] = useState<string>(todayStr);
+  const [closureEndDate, setClosureEndDate] = useState<string>(todayStr);
+  const [closureReason, setClosureReason] = useState<string>('');
+  const [closureFeedback, setClosureFeedback] = useState<string>('');
+  const [closureError, setClosureError] = useState<string>('');
+  const [editingClosureDate, setEditingClosureDate] = useState<string | null>(null);
+  const [editingClosureReason, setEditingClosureReason] = useState<string>('');
+  const [editingClosureStatus, setEditingClosureStatus] = useState<OpdClosureStatus>('CLOSED');
   const [showSheetLinkConfig, setShowSheetLinkConfig] = useState<boolean>(false);
   const [isTestingSheet, setIsTestingSheet] = useState<boolean>(false);
   const [copiedCodeGs, setCopiedCodeGs] = useState<boolean>(false);
@@ -1718,6 +1738,166 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
       ...settings,
       customHolidays: customHolidays.filter((h) => h.date !== dateVal),
     });
+  };
+
+  // Full OPD Closure Management (New Year, Songkran auto rules + custom open/close overrides with reason)
+  const opdClosureSettings: OpdClosureSettings = useMemo(
+    () => normalizeOpdClosureSettings(settings.opdClosureSettings),
+    [settings.opdClosureSettings]
+  );
+
+  const effectiveOpdClosuresForYear = useMemo(
+    () => getEffectiveOpdClosuresForYear(closurePreviewYear, opdClosureSettings, customHolidays),
+    [closurePreviewYear, opdClosureSettings, customHolidays]
+  );
+
+  const showClosureToast = (msg: string) => {
+    setClosureFeedback(msg);
+    window.setTimeout(() => {
+      setClosureFeedback((prev) => (prev === msg ? '' : prev));
+    }, 3500);
+  };
+
+  const handleToggleAutoFestival = (key: 'autoNewYearClosed' | 'autoSongkranClosed') => {
+    const nextVal = !opdClosureSettings[key];
+    const nextSettings: OpdClosureSettings = {
+      ...opdClosureSettings,
+      [key]: nextVal,
+    };
+    onSaveSettings({
+      ...settings,
+      opdClosureSettings: nextSettings,
+    });
+    const label = key === 'autoNewYearClosed' ? 'เทศกาลปีใหม่' : 'เทศกาลสงกรานต์';
+    showClosureToast(
+      nextVal
+        ? `เปิดใช้การปิดให้บริการอัตโนมัติช่วง${label}แล้ว`
+        : `ปิดการตั้งค่าอัตโนมัติช่วง${label}แล้ว (ยังกำหนดรายวันได้)`
+    );
+  };
+
+  const handleSaveOpdClosureRange = (e: React.FormEvent) => {
+    e.preventDefault();
+    const startVal = closureStartDate.trim();
+    const endVal = (closureEndDate || closureStartDate).trim();
+    const reasonVal = closureReason.trim();
+    if (!startVal) {
+      setClosureError('กรุณาเลือกวันที่เริ่มต้น');
+      return;
+    }
+    if (!reasonVal) {
+      setClosureError('กรุณาระบุเหตุผลการปิดหรือเปิดให้บริการ OPD');
+      return;
+    }
+    const dates = enumerateIsoDatesInclusive(startVal, endVal, 60);
+    if (dates.length === 0) {
+      setClosureError('ช่วงวันที่ไม่ถูกต้อง');
+      return;
+    }
+    setClosureError('');
+    const nowIso = new Date().toISOString();
+    const actorName = (adminOwnerName || '').trim() || 'ผู้ดูแลระบบ';
+    const nextMap = new Map<string, OpdClosureEntry>();
+    opdClosureSettings.entries.forEach((item) => nextMap.set(item.date, item));
+
+    dates.forEach((d) => {
+      const existing = nextMap.get(d);
+      nextMap.set(d, {
+        date: d,
+        status: closureFormStatus,
+        reason: reasonVal,
+        category: existing?.category || 'CUSTOM',
+        updatedAt: nowIso,
+        updatedBy: actorName,
+      });
+    });
+
+    const nextEntries = Array.from(nextMap.values()).sort((a, b) => a.date.localeCompare(b.date));
+    onSaveSettings({
+      ...settings,
+      opdClosureSettings: {
+        ...opdClosureSettings,
+        entries: nextEntries,
+      },
+    });
+    const firstYear = Number(dates[0].slice(0, 4));
+    if (Number.isFinite(firstYear)) setClosurePreviewYear(firstYear);
+    setClosureReason('');
+    showClosureToast(
+      `บันทึกสถานะ "${closureFormStatus === 'CLOSED' ? 'ปิดให้บริการทั้ง OPD' : 'เปิดให้บริการกรณีพิเศษ'}" จำนวน ${dates.length} วันเรียบร้อยแล้ว`
+    );
+  };
+
+  const handleQuickToggleOpdClosureDate = (
+    dateVal: string,
+    targetStatus: OpdClosureStatus,
+    fallbackReason: string,
+    category: OpdClosureEntry['category'] = 'CUSTOM'
+  ) => {
+    const nowIso = new Date().toISOString();
+    const actorName = (adminOwnerName || '').trim() || 'ผู้ดูแลระบบ';
+    const nextMap = new Map<string, OpdClosureEntry>();
+    opdClosureSettings.entries.forEach((item) => nextMap.set(item.date, item));
+    const reasonText =
+      targetStatus === 'OPEN'
+        ? fallbackReason || 'เปิดให้บริการกรณีพิเศษ'
+        : fallbackReason || 'ปิดให้บริการทั้ง OPD';
+    nextMap.set(dateVal, {
+      date: dateVal,
+      status: targetStatus,
+      reason: reasonText,
+      category,
+      updatedAt: nowIso,
+      updatedBy: actorName,
+    });
+    onSaveSettings({
+      ...settings,
+      opdClosureSettings: {
+        ...opdClosureSettings,
+        entries: Array.from(nextMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+      },
+    });
+    showClosureToast(
+      `อัปเดตวันที่ ${formatThaiShortDate(dateVal)} เป็น "${targetStatus === 'CLOSED' ? 'ปิดทั้ง OPD' : 'เปิดให้บริการ'}" แล้ว`
+    );
+  };
+
+  const handleStartEditOpdClosure = (row: {
+    date: string;
+    isClosed: boolean;
+    reason: string;
+  }) => {
+    setEditingClosureDate(row.date);
+    setEditingClosureStatus(row.isClosed ? 'CLOSED' : 'OPEN');
+    setEditingClosureReason(row.reason);
+    setClosureError('');
+  };
+
+  const handleConfirmEditOpdClosure = (dateVal: string, category: OpdClosureEntry['category']) => {
+    const trimmed = editingClosureReason.trim();
+    if (!trimmed) {
+      setClosureError('กรุณาระบุเหตุผลการปิดหรือเปิดให้บริการ');
+      return;
+    }
+    setClosureError('');
+    handleQuickToggleOpdClosureDate(dateVal, editingClosureStatus, trimmed, category);
+    setEditingClosureDate(null);
+    setEditingClosureReason('');
+  };
+
+  const handleResetOpdClosureOverride = (dateVal: string) => {
+    const nextEntries = opdClosureSettings.entries.filter((item) => item.date !== dateVal);
+    onSaveSettings({
+      ...settings,
+      opdClosureSettings: {
+        ...opdClosureSettings,
+        entries: nextEntries,
+      },
+    });
+    if (editingClosureDate === dateVal) {
+      setEditingClosureDate(null);
+    }
+    showClosureToast(`ลบรายการกำหนดเองวันที่ ${formatThaiShortDate(dateVal)} และคืนค่าปฏิทินอัตโนมัติแล้ว`);
   };
 
   // Handle Save Settings
@@ -3927,6 +4107,383 @@ export const AdminPanelTab: React.FC<AdminPanelTabProps> = ({
               </div>
             </div>
           )}
+        </div>
+
+        {/* Full OPD Closure Management (Festival auto-rules + Special open/close overrides) */}
+        <div className="pt-4 border-t border-gray-200 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-violet-100 text-violet-700 flex items-center justify-center">
+                <CalendarOff className="w-4 h-4" />
+              </div>
+              <div>
+                <h4 className="text-sm font-bold text-gray-900">
+                  เปิด–ปิดให้บริการทั้ง OPD (เทศกาลปีใหม่ / สงกรานต์ และวันพิเศษ)
+                </h4>
+                <p className="text-[11px] text-gray-500">
+                  อ้างอิงวันหยุดตามปฏิทินไทยประจำปีอัตโนมัติ พร้อมเปิด/ปิดเฉพาะวันและบันทึกเหตุผลไว้ตรวจสอบย้อนหลังได้ (ซิงค์อัตโนมัติทุกเมนูและไม่แจ้งเตือนค้างรายงาน)
+                </p>
+              </div>
+            </div>
+            {closureFeedback && (
+              <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-3 py-1 rounded-full">
+                <Check className="w-3.5 h-3.5" />
+                {closureFeedback}
+              </span>
+            )}
+          </div>
+
+          {/* Auto Festival Switches */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => handleToggleAutoFestival('autoNewYearClosed')}
+              className={`text-left p-3.5 rounded-xl border transition-all flex items-start justify-between gap-3 cursor-pointer ${
+                opdClosureSettings.autoNewYearClosed
+                  ? 'bg-violet-50/80 border-violet-300 shadow-2xs'
+                  : 'bg-gray-50 border-gray-200 hover:border-gray-300'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
+                  <span>ปิดให้บริการอัตโนมัติช่วงเทศกาลปีใหม่</span>
+                </div>
+                <p className="text-[11px] text-gray-600 mt-0.5 leading-relaxed">
+                  ปิดทั้ง OPD ตั้งแต่วันที่ 31 ธ.ค. ถึง 2 ม.ค. (และรวม 3 ม.ค. อัตโนมัติหากตรงเสาร์–อาทิตย์หรือวันหยุดชดเชยตามปฏิทิน)
+                </p>
+              </div>
+              <span
+                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                  opdClosureSettings.autoNewYearClosed
+                    ? 'bg-violet-600 text-white'
+                    : 'bg-gray-200 text-gray-600'
+                }`}
+              >
+                {opdClosureSettings.autoNewYearClosed ? 'เปิดใช้งาน' : 'ปิดใช้งาน'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => handleToggleAutoFestival('autoSongkranClosed')}
+              className={`text-left p-3.5 rounded-xl border transition-all flex items-start justify-between gap-3 cursor-pointer ${
+                opdClosureSettings.autoSongkranClosed
+                  ? 'bg-sky-50/80 border-sky-300 shadow-2xs'
+                  : 'bg-gray-50 border-gray-200 hover:border-gray-300'
+              }`}
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-gray-900 flex items-center gap-1.5">
+                  <span>ปิดให้บริการอัตโนมัติช่วงเทศกาลสงกรานต์</span>
+                </div>
+                <p className="text-[11px] text-gray-600 mt-0.5 leading-relaxed">
+                  ปิดทั้ง OPD ช่วงวันที่ 13–15 เม.ย. พร้อมรวมวันหยุดชดเชยและเสาร์–อาทิตย์ต่อเนื่องตามปฏิทินประจำปี
+                </p>
+              </div>
+              <span
+                className={`shrink-0 px-2.5 py-1 rounded-full text-[11px] font-bold ${
+                  opdClosureSettings.autoSongkranClosed
+                    ? 'bg-sky-600 text-white'
+                    : 'bg-gray-200 text-gray-600'
+                }`}
+              >
+                {opdClosureSettings.autoSongkranClosed ? 'เปิดใช้งาน' : 'ปิดใช้งาน'}
+              </span>
+            </button>
+          </div>
+
+          {/* Add Special Date Range Closure / Override Form */}
+          <form
+            onSubmit={handleSaveOpdClosureRange}
+            className="bg-violet-50/40 border border-violet-200/80 rounded-xl p-4 space-y-3"
+          >
+            <div className="text-xs font-bold text-violet-950">
+              กำหนดวันปิดหรือเปิดให้บริการ OPD เพิ่มเติม / แก้ไขเฉพาะวัน
+            </div>
+
+            {closureError && (
+              <div className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2 font-medium flex items-center gap-1.5">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{closureError}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                  สถานะการให้บริการ
+                </label>
+                <div className="grid grid-cols-2 gap-1 bg-white p-1 rounded-lg border border-violet-200">
+                  <button
+                    type="button"
+                    onClick={() => setClosureFormStatus('CLOSED')}
+                    className={`py-1 px-2 text-[11px] font-bold rounded-md transition-colors cursor-pointer ${
+                      closureFormStatus === 'CLOSED'
+                        ? 'bg-rose-600 text-white shadow-2xs'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    ปิดทั้ง OPD
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setClosureFormStatus('OPEN')}
+                    className={`py-1 px-2 text-[11px] font-bold rounded-md transition-colors cursor-pointer ${
+                      closureFormStatus === 'OPEN'
+                        ? 'bg-emerald-600 text-white shadow-2xs'
+                        : 'text-gray-600 hover:bg-gray-100'
+                    }`}
+                  >
+                    เปิดให้บริการ
+                  </button>
+                </div>
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                  ตั้งแต่วันที่ (พ.ศ.) <span className="text-red-500">*</span>
+                </label>
+                <ThaiDateInput
+                  value={closureStartDate}
+                  onChange={(val) => {
+                    setClosureStartDate(val);
+                    if (!closureEndDate || closureEndDate < val) {
+                      setClosureEndDate(val);
+                    }
+                  }}
+                  selectClassName="w-full text-xs rounded-lg border border-violet-300 py-1.5 pl-2.5 pr-8 bg-white font-medium text-gray-900 outline-none focus:ring-2 focus:ring-violet-200"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <label className="block text-[11px] font-semibold text-gray-700 mb-1">
+                  ถึงวันที่ (พ.ศ.)
+                </label>
+                <ThaiDateInput
+                  value={closureEndDate}
+                  onChange={setClosureEndDate}
+                  selectClassName="w-full text-xs rounded-lg border border-violet-300 py-1.5 pl-2.5 pr-8 bg-white font-medium text-gray-900 outline-none focus:ring-2 focus:ring-violet-200"
+                />
+              </div>
+              <div className="sm:col-span-3">
+                <button
+                  type="submit"
+                  className={`w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-white text-xs font-bold rounded-lg transition-colors cursor-pointer ${
+                    closureFormStatus === 'CLOSED'
+                      ? 'bg-rose-600 hover:bg-rose-500'
+                      : 'bg-emerald-600 hover:bg-emerald-500'
+                  }`}
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>{closureFormStatus === 'CLOSED' ? 'บันทึกวันปิด OPD' : 'บันทึกเปิดให้บริการ'}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-[11px] font-semibold text-gray-700">
+                เหตุผลการ{closureFormStatus === 'CLOSED' ? 'ปิดให้บริการ' : 'เปิดให้บริการกรณีพิเศษ'}{' '}
+                <span className="text-red-500">*</span>
+              </label>
+              <input
+                type="text"
+                value={closureReason}
+                onChange={(e) => {
+                  setClosureReason(e.target.value);
+                  if (closureError) setClosureError('');
+                }}
+                placeholder="เช่น ปิดให้บริการช่วงเทศกาลปีใหม่, ปิดปรับปรุงระบบไฟฟ้าอาคาร OPD, เปิดตรวจกรณีพิเศษ"
+                className="w-full text-xs rounded-lg border border-violet-300 bg-white px-3 py-2 outline-none focus:ring-2 focus:ring-violet-200"
+              />
+              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                {DEFAULT_OPD_CLOSURE_REASON_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => {
+                      setClosureReason(preset);
+                      if (closureError) setClosureError('');
+                    }}
+                    className="text-[11px] px-2 py-0.5 rounded-full bg-white border border-violet-200 text-violet-800 hover:bg-violet-100 transition-colors cursor-pointer"
+                  >
+                    + {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </form>
+
+          {/* Effective Annual Schedule & Custom Overrides Table */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-bold text-gray-900">
+                รายการวันปิด–เปิดทั้ง OPD ประจำปี (ยึดตามปฏิทินไทย + รายการที่บันทึกเพิ่มเติม)
+              </div>
+              <select
+                value={closurePreviewYear}
+                onChange={(e) => setClosurePreviewYear(Number(e.target.value))}
+                className="text-xs rounded-lg border border-violet-200 bg-white px-2.5 py-1 font-semibold text-violet-900"
+              >
+                {[2025, 2026, 2027, 2028, 2029, 2030].map((y) => (
+                  <option key={y} value={y}>
+                    ปี พ.ศ. {y + 543} ({y})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {effectiveOpdClosuresForYear.length === 0 ? (
+              <div className="text-xs text-gray-500 bg-gray-50 border border-dashed border-gray-300 rounded-xl p-4 text-center">
+                ยังไม่มีวันปิดให้บริการทั้ง OPD ในปี พ.ศ. {closurePreviewYear + 543}
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-gray-200 rounded-xl">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 text-slate-700 border-b border-gray-200">
+                    <tr>
+                      <th className="py-2 px-3 font-bold">วันที่ (พ.ศ.)</th>
+                      <th className="py-2 px-3 font-bold">ประเภท</th>
+                      <th className="py-2 px-3 font-bold">สถานะ</th>
+                      <th className="py-2 px-3 font-bold">เหตุผล / รายละเอียด</th>
+                      <th className="py-2 px-3 font-bold text-right">จัดการ</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 bg-white">
+                    {effectiveOpdClosuresForYear.map((row) => {
+                      const isEditing = editingClosureDate === row.date;
+                      const wdLabel = getThaiWeekdayNameFromDate(row.date);
+                      const catBadge =
+                        row.category === 'NEW_YEAR'
+                          ? { text: 'เทศกาลปีใหม่', cls: 'bg-violet-100 text-violet-800' }
+                          : row.category === 'SONGKRAN'
+                          ? { text: 'เทศกาลสงกรานต์', cls: 'bg-sky-100 text-sky-800' }
+                          : { text: 'วันพิเศษ', cls: 'bg-amber-100 text-amber-800' };
+                      return (
+                        <tr
+                          key={row.date}
+                          className={row.isClosed ? 'bg-rose-50/30' : 'bg-emerald-50/30'}
+                        >
+                          <td className="py-2 px-3 whitespace-nowrap font-semibold text-gray-900">
+                            <div>{formatThaiShortDate(row.date)}</div>
+                            <div className="text-[10.5px] font-normal text-gray-500">{wdLabel}</div>
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold ${catBadge.cls}`}>
+                              {catBadge.text}
+                            </span>
+                            {row.isAutoFestival && !row.hasOverride && (
+                              <span className="ml-1 text-[10px] text-gray-400">อัตโนมัติ</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            {isEditing ? (
+                              <select
+                                value={editingClosureStatus}
+                                onChange={(e) =>
+                                  setEditingClosureStatus(e.target.value as OpdClosureStatus)
+                                }
+                                className="text-[11px] rounded border border-gray-300 bg-white px-2 py-1 font-semibold"
+                              >
+                                <option value="CLOSED">ปิดทั้ง OPD</option>
+                                <option value="OPEN">เปิดให้บริการ</option>
+                              </select>
+                            ) : row.isClosed ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-rose-100 text-rose-800">
+                                ปิดทั้ง OPD
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold bg-emerald-100 text-emerald-800">
+                                เปิดกรณีพิเศษ
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 min-w-[220px]">
+                            {isEditing ? (
+                              <input
+                                type="text"
+                                value={editingClosureReason}
+                                onChange={(e) => setEditingClosureReason(e.target.value)}
+                                className="w-full text-xs rounded border border-violet-300 px-2 py-1 bg-white outline-none focus:ring-2 focus:ring-violet-200"
+                                placeholder="ระบุเหตุผล..."
+                              />
+                            ) : (
+                              <div>
+                                <div className="text-gray-800 font-medium">{row.reason}</div>
+                                {row.hasOverride && (row.updatedBy || row.updatedAt) && (
+                                  <div className="text-[10px] text-gray-500 mt-0.5">
+                                    บันทึกโดย: {row.updatedBy || 'ผู้ดูแลระบบ'}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap text-right">
+                            {isEditing ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleConfirmEditOpdClosure(row.date, row.category)}
+                                  className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold cursor-pointer"
+                                >
+                                  บันทึก
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingClosureDate(null)}
+                                  className="px-2 py-1 rounded bg-gray-100 hover:bg-gray-200 text-gray-700 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  ยกเลิก
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleQuickToggleOpdClosureDate(
+                                      row.date,
+                                      row.isClosed ? 'OPEN' : 'CLOSED',
+                                      row.isClosed
+                                        ? `เปิดให้บริการกรณีพิเศษ (${row.reason})`
+                                        : row.reason || 'ปิดให้บริการทั้ง OPD',
+                                      row.category
+                                    )
+                                  }
+                                  className={`px-2 py-1 rounded text-[11px] font-bold transition-colors cursor-pointer ${
+                                    row.isClosed
+                                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200 hover:bg-emerald-100'
+                                      : 'bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100'
+                                  }`}
+                                >
+                                  {row.isClosed ? 'เปิดให้บริการ' : 'ปิดทั้ง OPD'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleStartEditOpdClosure(row)}
+                                  className="p-1 text-gray-500 hover:text-blue-600 rounded hover:bg-blue-50 cursor-pointer"
+                                  title="แก้ไขสถานะหรือเหตุผล"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                {row.hasOverride && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleResetOpdClosureOverride(row.date)}
+                                    className="p-1 text-gray-400 hover:text-red-600 rounded hover:bg-red-50 cursor-pointer"
+                                    title={row.isAutoFestival ? 'คืนค่าตามปฏิทินอัตโนมัติ' : 'ลบรายการนี้'}
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

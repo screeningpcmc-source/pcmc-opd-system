@@ -37,7 +37,11 @@ import {
   applyOutTimeOtFallbackToWorkloads,
 } from '../types';
 import { formatThaiFullDate, formatThaiShortDate, formatThaiDateTime, THAI_MONTHS, THAI_SHORT_MONTHS, getLocalTodayIso } from '../utils/thaiDate';
-import { isWeekendOrThaiHoliday, getDefaultWorkloadShiftForDateTime } from '../utils/thaiHolidays';
+import {
+  isWeekendOrThaiHoliday,
+  getDefaultWorkloadShiftForDateTime,
+  getOpdClosureInfo,
+} from '../utils/thaiHolidays';
 import {
   buildDailyCensusLineMessage,
   getMissingInTimeClinicsForDate,
@@ -194,6 +198,10 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
   const reportSheetRef = useRef<HTMLDivElement | null>(null);
   const eyeReportRef = useRef<HTMLDivElement | null>(null);
   const formattedThaiDate = useMemo(() => formatThaiFullDate(date), [date]);
+  const opdClosureInfo = useMemo(
+    () => getOpdClosureInfo(date, settings?.opdClosureSettings, settings?.customHolidays || []),
+    [date, settings?.opdClosureSettings, settings?.customHolidays]
+  );
   const allDailyWageStaff = useMemo(
     () => staffList.filter((s) => s.status === 'Active' && isDailyWagePosition(s.position)),
     [staffList]
@@ -478,7 +486,9 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         normShiftExp === 'นอกเวลาเย็น 16:00-20:00' ||
         normShiftExp === 'นอกเวลาวันหยุด 08:00-12:00';
       const includeMissingBanner =
-        !q && (shiftFilter === 'ALL' || normShiftExp === 'ในเวลา 08:00-16:00' || isOutShiftExp);
+        !q &&
+        !opdClosureInfo.isClosed &&
+        (shiftFilter === 'ALL' || normShiftExp === 'ในเวลา 08:00-16:00' || isOutShiftExp);
       const missingInfo = includeMissingBanner
         ? isOutShiftExp
           ? getMissingOutTimeClinicsForDate({
@@ -488,12 +498,16 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
               outTimeClinics: settings?.outTimeClinics,
               outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
               premiumSubClinics,
+              opdClosureSettings: settings?.opdClosureSettings,
+              customHolidays: settings?.customHolidays,
             })
           : getMissingInTimeClinicsForDate({
               workloads,
               date,
               inTimeClinics: settings?.inTimeClinics,
               premiumSubClinics,
+              opdClosureSettings: settings?.opdClosureSettings,
+              customHolidays: settings?.customHolidays,
             })
         : null;
       const missingOutWd =
@@ -507,6 +521,9 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         shiftFilter,
         premiumSubClinics,
         preserveOrder: true,
+        ...(opdClosureInfo.isClosed
+          ? { opdClosureReason: opdClosureInfo.reason || 'ปิดให้บริการทั้ง OPD' }
+          : {}),
         ...(q ? { filterNote: `ตัวกรองค้นหา: "${q}"` } : {}),
         ...(missingInfo && missingInfo.missingClinics.length > 0
           ? {
@@ -675,6 +692,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
       outTimeClinics: settings?.outTimeClinics,
       outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
       premiumSubClinics,
+      opdClosureSettings: settings?.opdClosureSettings,
+      customHolidays: settings?.customHolidays,
     });
   }, [
     isViewingOutTimeShift,
@@ -683,6 +702,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
     normActiveShift,
     settings?.outTimeClinics,
     settings?.outTimeWeeklySchedule,
+    settings?.opdClosureSettings,
+    settings?.customHolidays,
     premiumSubClinics,
   ]);
 
@@ -695,6 +716,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
       outTimeClinics: settings?.outTimeClinics,
       outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
       premiumSubClinics,
+      opdClosureSettings: settings?.opdClosureSettings,
+      customHolidays: settings?.customHolidays,
     });
     navigator.clipboard.writeText(msg).then(() => {
       setCopiedOutMissing(true);
@@ -713,6 +736,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
         premiumSubClinics,
         includeClinicBreakdown: true,
+        opdClosureSettings: settings?.opdClosureSettings,
+        customHolidays: settings?.customHolidays,
       }),
     [
       effectiveWorkloads,
@@ -721,6 +746,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
       settings?.inTimeClinics,
       settings?.outTimeClinics,
       settings?.outTimeWeeklySchedule,
+      settings?.opdClosureSettings,
+      settings?.customHolidays,
       premiumSubClinics,
     ]
   );
@@ -745,7 +772,8 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
             await Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 300))]);
           }
           const includeMissingBanner =
-            shiftFilter === 'ALL' || normActiveShift === 'ในเวลา 08:00-16:00' || isViewingOutTimeShift;
+            !opdClosureInfo.isClosed &&
+            (shiftFilter === 'ALL' || normActiveShift === 'ในเวลา 08:00-16:00' || isViewingOutTimeShift);
           const missingInfo = includeMissingBanner
             ? isViewingOutTimeShift
               ? getMissingOutTimeClinicsForDate({
@@ -755,12 +783,16 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                   outTimeClinics: settings?.outTimeClinics,
                   outTimeWeeklySchedule: settings?.outTimeWeeklySchedule,
                   premiumSubClinics,
+                  opdClosureSettings: settings?.opdClosureSettings,
+                  customHolidays: settings?.customHolidays,
                 })
               : getMissingInTimeClinicsForDate({
                   workloads,
                   date,
                   inTimeClinics: settings?.inTimeClinics,
                   premiumSubClinics,
+                  opdClosureSettings: settings?.opdClosureSettings,
+                  customHolidays: settings?.customHolidays,
                 })
             : null;
           const missingOutWd =
@@ -772,6 +804,9 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
             date,
             shiftFilter,
             premiumSubClinics,
+            ...(opdClosureInfo.isClosed
+              ? { opdClosureReason: opdClosureInfo.reason || 'ปิดให้บริการทั้ง OPD' }
+              : {}),
             ...(missingInfo && missingInfo.missingClinics.length > 0
               ? {
                   missingInTimeClinics: missingInfo.missingClinics,
@@ -1166,8 +1201,31 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
         </div>
       </div>
 
+      {/* Full OPD Closure Notice Banner (Festival / Special Day) */}
+      {opdClosureInfo.isClosed && (
+        <div className="rounded-2xl border border-rose-300 bg-rose-50/90 p-4 shadow-2xs text-rose-950 flex items-start gap-3">
+          <PauseCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-bold">
+              <span>ปิดให้บริการทั้ง OPD — {formattedThaiDate}</span>
+              <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-200/80 text-rose-900">
+                {opdClosureInfo.source === 'NEW_YEAR'
+                  ? 'เทศกาลปีใหม่'
+                  : opdClosureInfo.source === 'SONGKRAN'
+                  ? 'เทศกาลสงกรานต์'
+                  : 'วันปิดพิเศษ'}
+              </span>
+            </div>
+            <div className="text-xs text-rose-800 mt-1">
+              เหตุผล: <span className="font-semibold">{opdClosureInfo.reason || 'ปิดให้บริการทั้ง OPD'}</span>
+              {' '}• ไม่นำมาคิดเป็นยอดค้างรายงานในระบบ
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Out-of-Hours Completeness Banner (Weekly Operating Schedule Aware, Hidden on Print) */}
-      {isViewingOutTimeShift && outTimeMissingInfo && (
+      {isViewingOutTimeShift && outTimeMissingInfo && !opdClosureInfo.isClosed && (
         <div
           className={`no-print rounded-2xl border p-4 shadow-2xs transition-colors ${
             outTimeMissingInfo.expectedClinics.length === 0
@@ -1342,8 +1400,15 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
               <tbody className="divide-y divide-gray-200">
                 {filteredWorkloads.length === 0 ? (
                   <tr>
-                    <td colSpan={showManageColumn ? 16 : 15} className="py-8 text-center text-gray-400">
-                      ไม่มีรายการบันทึกภาระงานในวันที่และกะที่เลือก
+                    <td
+                      colSpan={showManageColumn ? 16 : 15}
+                      className={`py-8 text-center ${
+                        opdClosureInfo.isClosed ? 'text-rose-800 bg-rose-50/60 font-semibold' : 'text-gray-400'
+                      }`}
+                    >
+                      {opdClosureInfo.isClosed
+                        ? `ปิดให้บริการทั้ง OPD — ${opdClosureInfo.reason || 'ปิดให้บริการตามประกาศ'}`
+                        : 'ไม่มีรายการบันทึกภาระงานในวันที่และกะที่เลือก'}
                     </td>
                   </tr>
                 ) : (

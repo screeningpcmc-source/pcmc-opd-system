@@ -39,6 +39,8 @@ export interface RenderCensusJpegOptions {
   preserveOrder?: boolean;
   /** Optional subtitle notice (e.g. search filter active in Menu 3) */
   filterNote?: string;
+  /** Optional full-OPD closure reason (e.g. New Year, Songkran, or custom special closure) */
+  opdClosureReason?: string;
 }
 
 interface TableRowVisual {
@@ -514,7 +516,7 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
   const missingBannerH =
     missingJoinedLines.length > 0 ? 44 + missingJoinedLines.length * 24 + 16 : 0;
 
-  const headerH = options.filterNote ? 132 : 114;
+  const headerH = options.filterNote || options.opdClosureReason ? 132 : 114;
   const kpiStripH = 98;
   const colHeaderH = 56;
   const bodyTotalH =
@@ -562,7 +564,11 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
     88
   );
 
-  if (options.filterNote) {
+  if (options.opdClosureReason) {
+    ctx.fillStyle = '#9f1239';
+    ctx.font = `bold 15px ${FONT_FAMILY}`;
+    ctx.fillText(`ปิดให้บริการทั้ง OPD • เหตุผล: ${options.opdClosureReason}`, width / 2, 112);
+  } else if (options.filterNote) {
     ctx.fillStyle = '#0369a1';
     ctx.font = `600 14.5px ${FONT_FAMILY}`;
     ctx.fillText(options.filterNote, width / 2, 112);
@@ -695,15 +701,21 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
 
   // 4. Table Rows
   if (measuredRows.length === 0) {
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = options.opdClosureReason ? '#fff1f2' : '#ffffff';
     ctx.fillRect(padX, curY, tableWidth, 64);
-    ctx.strokeStyle = '#94a3b8';
+    ctx.strokeStyle = options.opdClosureReason ? '#fda4af' : '#94a3b8';
     ctx.lineWidth = 1;
     ctx.strokeRect(padX, curY, tableWidth, 64);
-    ctx.fillStyle = '#64748b';
+    ctx.fillStyle = options.opdClosureReason ? '#9f1239' : '#64748b';
     ctx.textAlign = 'center';
     ctx.font = `600 18px ${FONT_FAMILY}`;
-    ctx.fillText('ยังไม่มีข้อมูลบันทึกภาระงานในวันที่และกะเวลาที่เลือก', width / 2, curY + 32);
+    ctx.fillText(
+      options.opdClosureReason
+        ? `ปิดให้บริการทั้ง OPD — ${options.opdClosureReason}`
+        : 'ยังไม่มีข้อมูลบันทึกภาระงานในวันที่และกะเวลาที่เลือก',
+      width / 2,
+      curY + 32
+    );
     curY += 64;
   } else {
     measuredRows.forEach((mr, rIdx) => {

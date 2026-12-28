@@ -1,4 +1,10 @@
-import { CustomHoliday } from '../types';
+import {
+  CustomHoliday,
+  OpdClosureCategory,
+  OpdClosureEntry,
+  OpdClosureSettings,
+  normalizeOpdClosureSettings,
+} from '../types';
 
 interface FixedHolidayDef {
   monthDay: string; // MM-DD
@@ -306,4 +312,285 @@ export function getDefaultWorkloadShiftForDateTime(
   }
   return 'ในเวลา 08:00-16:00';
 }
+
+export interface AutoFestivalClosureItem {
+  date: string; // YYYY-MM-DD
+  category: 'NEW_YEAR' | 'SONGKRAN';
+  reason: string;
+  holidayName: string;
+}
+
+export interface ResolvedOpdClosureInfo {
+  date: string;
+  isClosed: boolean;
+  source: 'NONE' | 'NEW_YEAR' | 'SONGKRAN' | 'CUSTOM' | 'OVERRIDE_OPEN';
+  reason: string;
+  holidayName?: string;
+  isAutoFestival: boolean;
+  entry?: OpdClosureEntry;
+}
+
+export interface EffectiveOpdClosurePreviewRow {
+  date: string;
+  isClosed: boolean;
+  source: ResolvedOpdClosureInfo['source'];
+  category: OpdClosureCategory;
+  reason: string;
+  isAutoFestival: boolean;
+  hasOverride: boolean;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+/**
+ * Dynamically computes annual New Year (31 ธ.ค. – 2 ม.ค. หรือ 3 ม.ค. เมื่อตรงวันหยุดสุดสัปดาห์/ชดเชย)
+ * and Songkran (วันสงกรานต์ 13–15 เม.ย. พร้อมวันหยุดชดเชย/เสาร์-อาทิตย์ที่ติดกันตามปฏิทินไทยประจำปี)
+ * full-OPD closure dates for the given CE year.
+ */
+export function getAutoFestivalClosuresForYear(
+  year: number,
+  customHolidays: CustomHoliday[] = [],
+  closureSettings?: Partial<OpdClosureSettings> | null
+): Map<string, AutoFestivalClosureItem> {
+  const map = new Map<string, AutoFestivalClosureItem>();
+  if (!Number.isFinite(year) || year < 2000 || year > 2150) return map;
+
+  const autoNewYear = closureSettings?.autoNewYearClosed !== false;
+  const autoSongkran = closureSettings?.autoSongkranClosed !== false;
+  const holidayMap = getHolidaysForYear(year, customHolidays);
+
+  const isWeekendOrHol = (d: Date): boolean => {
+    const dow = d.getDay();
+    if (dow === 0 || dow === 6) return true;
+    const hMap = d.getFullYear() === year ? holidayMap : getHolidaysForYear(d.getFullYear(), customHolidays);
+    return hMap.has(toIsoDate(d));
+  };
+
+  if (autoNewYear) {
+    // Jan 1 & Jan 2 are always closed for New Year festival
+    const jan1Iso = `${year}-01-01`;
+    const jan2Iso = `${year}-01-02`;
+    map.set(jan1Iso, {
+      date: jan1Iso,
+      category: 'NEW_YEAR',
+      reason: 'ปิดให้บริการช่วงเทศกาลปีใหม่',
+      holidayName: holidayMap.get(jan1Iso)?.name || 'วันขึ้นปีใหม่',
+    });
+    map.set(jan2Iso, {
+      date: jan2Iso,
+      category: 'NEW_YEAR',
+      reason: 'ปิดให้บริการช่วงเทศกาลปีใหม่',
+      holidayName: holidayMap.get(jan2Iso)?.name || 'วันหยุดต่อเนื่องเทศกาลปีใหม่',
+    });
+
+    // Jan 3 is closed when it falls on Sat/Sun or an official substitute/holiday in the annual calendar
+    const jan3Date = new Date(year, 0, 3);
+    const jan3Iso = toIsoDate(jan3Date);
+    if (isWeekendOrHol(jan3Date)) {
+      map.set(jan3Iso, {
+        date: jan3Iso,
+        category: 'NEW_YEAR',
+        reason: 'ปิดให้บริการช่วงเทศกาลปีใหม่',
+        holidayName: holidayMap.get(jan3Iso)?.name || 'วันหยุดต่อเนื่องเทศกาลปีใหม่ (เสาร์-อาทิตย์)',
+      });
+    }
+
+    // Dec 31 is always closed for New Year's Eve
+    const dec31Iso = `${year}-12-31`;
+    map.set(dec31Iso, {
+      date: dec31Iso,
+      category: 'NEW_YEAR',
+      reason: 'ปิดให้บริการช่วงเทศกาลปีใหม่',
+      holidayName: holidayMap.get(dec31Iso)?.name || 'วันสิ้นปี',
+    });
+  }
+
+  if (autoSongkran) {
+    const songkranDates: string[] = [];
+    // Core Thai Songkran dates 13–15 April
+    ['04-13', '04-14', '04-15'].forEach((md) => songkranDates.push(`${year}-${md}`));
+    // Also pick up any official substitute / extra Songkran holidays in April
+    holidayMap.forEach((info, iso) => {
+      if (iso.startsWith(`${year}-04-`) && info.name.includes('สงกรานต์')) {
+        if (!songkranDates.includes(iso)) songkranDates.push(iso);
+      }
+    });
+    songkranDates.sort();
+
+    for (const iso of songkranDates) {
+      map.set(iso, {
+        date: iso,
+        category: 'SONGKRAN',
+        reason: 'ปิดให้บริการช่วงเทศกาลสงกรานต์',
+        holidayName: holidayMap.get(iso)?.name || 'วันสงกรานต์',
+      });
+    }
+
+    // Expand backward & forward through immediately adjacent weekends / Thai holidays (up to 3 days)
+    const firstDate = parseIsoLocal(songkranDates[0]);
+    if (firstDate) {
+      let cur = addDays(firstDate, -1);
+      for (let i = 0; i < 3; i += 1) {
+        if (cur.getMonth() !== 3 || !isWeekendOrHol(cur)) break;
+        const iso = toIsoDate(cur);
+        map.set(iso, {
+          date: iso,
+          category: 'SONGKRAN',
+          reason: 'ปิดให้บริการช่วงเทศกาลสงกรานต์',
+          holidayName: holidayMap.get(iso)?.name || 'วันหยุดต่อเนื่องเทศกาลสงกรานต์',
+        });
+        cur = addDays(cur, -1);
+      }
+    }
+    const lastDate = parseIsoLocal(songkranDates[songkranDates.length - 1]);
+    if (lastDate) {
+      let cur = addDays(lastDate, 1);
+      for (let i = 0; i < 3; i += 1) {
+        if (cur.getMonth() !== 3 || !isWeekendOrHol(cur)) break;
+        const iso = toIsoDate(cur);
+        map.set(iso, {
+          date: iso,
+          category: 'SONGKRAN',
+          reason: 'ปิดให้บริการช่วงเทศกาลสงกรานต์',
+          holidayName: holidayMap.get(iso)?.name || 'วันหยุดต่อเนื่องเทศกาลสงกรานต์',
+        });
+        cur = addDays(cur, 1);
+      }
+    }
+  }
+
+  return map;
+}
+
+/**
+ * Resolves whether the entire OPD is closed on the given ISO date (YYYY-MM-DD),
+ * respecting explicit admin open/close overrides first, then annual festival defaults.
+ */
+export function getOpdClosureInfo(
+  isoDate: string,
+  closureSettings?: OpdClosureSettings | null,
+  customHolidays: CustomHoliday[] = []
+): ResolvedOpdClosureInfo {
+  const clean = (isoDate || '').trim();
+  const parsed = parseIsoLocal(clean);
+  if (!parsed) {
+    return { date: clean, isClosed: false, source: 'NONE', reason: '', isAutoFestival: false };
+  }
+  const normDate = toIsoDate(parsed);
+  const cfg = normalizeOpdClosureSettings(closureSettings);
+  const autoMap = getAutoFestivalClosuresForYear(parsed.getFullYear(), customHolidays, cfg);
+  const autoItem = autoMap.get(normDate);
+  const explicit = cfg.entries.find((e) => e.date === normDate);
+
+  if (explicit) {
+    if (explicit.status === 'OPEN') {
+      return {
+        date: normDate,
+        isClosed: false,
+        source: 'OVERRIDE_OPEN',
+        reason: explicit.reason || 'เปิดให้บริการกรณีพิเศษ',
+        holidayName: autoItem?.holidayName,
+        isAutoFestival: Boolean(autoItem),
+        entry: explicit,
+      };
+    }
+    const source: ResolvedOpdClosureInfo['source'] =
+      explicit.category === 'NEW_YEAR' || explicit.category === 'SONGKRAN'
+        ? explicit.category
+        : autoItem?.category || 'CUSTOM';
+    return {
+      date: normDate,
+      isClosed: true,
+      source,
+      reason: explicit.reason || autoItem?.reason || 'ปิดให้บริการทั้ง OPD',
+      holidayName: autoItem?.holidayName,
+      isAutoFestival: Boolean(autoItem),
+      entry: explicit,
+    };
+  }
+
+  if (autoItem) {
+    return {
+      date: normDate,
+      isClosed: true,
+      source: autoItem.category,
+      reason: autoItem.reason,
+      holidayName: autoItem.holidayName,
+      isAutoFestival: true,
+    };
+  }
+
+  return {
+    date: normDate,
+    isClosed: false,
+    source: 'NONE',
+    reason: '',
+    isAutoFestival: false,
+  };
+}
+
+/**
+ * Builds the sorted list of all annual festival dates and explicit overrides for a given year.
+ */
+export function getEffectiveOpdClosuresForYear(
+  year: number,
+  closureSettings?: OpdClosureSettings | null,
+  customHolidays: CustomHoliday[] = []
+): EffectiveOpdClosurePreviewRow[] {
+  const cfg = normalizeOpdClosureSettings(closureSettings);
+  const autoMap = getAutoFestivalClosuresForYear(year, customHolidays, cfg);
+  const explicitMap = new Map<string, OpdClosureEntry>();
+  cfg.entries.forEach((e) => {
+    if (e.date.startsWith(`${year}-`)) explicitMap.set(e.date, e);
+  });
+
+  const allDates = Array.from(new Set([...autoMap.keys(), ...explicitMap.keys()])).sort();
+  return allDates.map((d) => {
+    const autoItem = autoMap.get(d);
+    const exp = explicitMap.get(d);
+    if (exp) {
+      const isClosed = exp.status === 'CLOSED';
+      const category: OpdClosureCategory =
+        exp.category === 'NEW_YEAR' || exp.category === 'SONGKRAN'
+          ? exp.category
+          : autoItem?.category || 'CUSTOM';
+      return {
+        date: d,
+        isClosed,
+        source: isClosed ? category : 'OVERRIDE_OPEN',
+        category,
+        reason: exp.reason || autoItem?.reason || (isClosed ? 'ปิดให้บริการทั้ง OPD' : 'เปิดให้บริการกรณีพิเศษ'),
+        isAutoFestival: Boolean(autoItem),
+        hasOverride: true,
+        updatedAt: exp.updatedAt,
+        updatedBy: exp.updatedBy,
+      };
+    }
+    return {
+      date: d,
+      isClosed: true,
+      source: autoItem!.category,
+      category: autoItem!.category,
+      reason: autoItem!.reason,
+      isAutoFestival: true,
+      hasOverride: false,
+    };
+  });
+}
+
+export function enumerateIsoDatesInclusive(startIso: string, endIso: string, maxDays = 90): string[] {
+  const start = parseIsoLocal(startIso);
+  const end = parseIsoLocal(endIso || startIso);
+  if (!start || !end) return [];
+  const from = start <= end ? start : end;
+  const to = start <= end ? end : start;
+  const dates: string[] = [];
+  let cursor = from;
+  for (let i = 0; i < maxDays && cursor <= to; i += 1) {
+    dates.push(toIsoDate(cursor));
+    cursor = addDays(cursor, 1);
+  }
+  return dates;
+}
+
 

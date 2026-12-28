@@ -203,7 +203,7 @@ import {
   resolveLineAutoReportDate,
 } from './utils/lineReport';
 import { renderDailyCensusReportJpegDataUrl } from './utils/censusJpegGenerator';
-import { doesDateMatchLineDayRule } from './utils/thaiHolidays';
+import { doesDateMatchLineDayRule, getOpdClosureInfo } from './utils/thaiHolidays';
 import { formatThaiLeaveRange, formatThaiShortDate, getLocalTodayIso } from './utils/thaiDate';
 import { 
   initAuth, 
@@ -7241,12 +7241,19 @@ export default function App() {
     const isOutTimeReport =
       normResolvedShift === 'นอกเวลาเย็น 16:00-20:00' ||
       normResolvedShift === 'นอกเวลาวันหยุด 08:00-12:00';
+    const closureNow = getOpdClosureInfo(
+      resolvedDate,
+      baseDb.settings.opdClosureSettings,
+      baseDb.settings.customHolidays || []
+    );
     const missingInfoNow = isInTimeReport
       ? getMissingInTimeClinicsForDate({
           workloads: baseDb.workloads,
           date: resolvedDate,
           inTimeClinics: baseDb.settings.inTimeClinics,
           premiumSubClinics: premSubs,
+          opdClosureSettings: baseDb.settings.opdClosureSettings,
+          customHolidays: baseDb.settings.customHolidays,
         })
       : isOutTimeReport
       ? getMissingOutTimeClinicsForDate({
@@ -7256,6 +7263,8 @@ export default function App() {
           outTimeClinics: baseDb.settings.outTimeClinics,
           outTimeWeeklySchedule: baseDb.settings.outTimeWeeklySchedule,
           premiumSubClinics: premSubs,
+          opdClosureSettings: baseDb.settings.opdClosureSettings,
+          customHolidays: baseDb.settings.customHolidays,
         })
       : null;
     const missingOutWeekdayNow =
@@ -7281,6 +7290,8 @@ export default function App() {
             outTimeWeeklySchedule: baseDb.settings.outTimeWeeklySchedule,
             premiumSubClinics: premSubs,
             includeClinicBreakdown: true,
+            opdClosureSettings: baseDb.settings.opdClosureSettings,
+            customHolidays: baseDb.settings.customHolidays,
           });
     const wantImage = resolvedSendFormat !== 'TEXT_ONLY';
     const gasUrl = (baseDb.settings.gasUrl || '').trim();
@@ -7299,6 +7310,9 @@ export default function App() {
             date: resolvedDate,
             shiftFilter: resolvedShift,
             premiumSubClinics: premSubs,
+            ...(closureNow.isClosed
+              ? { opdClosureReason: closureNow.reason || 'ปิดให้บริการทั้ง OPD' }
+              : {}),
             ...(missingInfoNow && missingInfoNow.missingClinics.length > 0
               ? {
                   missingInTimeClinics: missingInfoNow.missingClinics,
@@ -7632,12 +7646,19 @@ export default function App() {
         if (targetIds.length === 0) {
           continue;
         }
+        const closureSch = getOpdClosureInfo(
+          targetDate,
+          freshSt.opdClosureSettings,
+          freshSt.customHolidays || []
+        );
         const missingInfoSch = isInTimeSch
           ? getMissingInTimeClinicsForDate({
               workloads: freshDb.workloads,
               date: targetDate,
               inTimeClinics: freshSt.inTimeClinics,
               premiumSubClinics: premSubs,
+              opdClosureSettings: freshSt.opdClosureSettings,
+              customHolidays: freshSt.customHolidays,
             })
           : isOutTimeSch
           ? getMissingOutTimeClinicsForDate({
@@ -7647,6 +7668,8 @@ export default function App() {
               outTimeClinics: freshSt.outTimeClinics,
               outTimeWeeklySchedule: freshSt.outTimeWeeklySchedule,
               premiumSubClinics: premSubs,
+              opdClosureSettings: freshSt.opdClosureSettings,
+              customHolidays: freshSt.customHolidays,
             })
           : null;
         const missingOutWeekdaySch =
@@ -7671,6 +7694,8 @@ export default function App() {
                 outTimeWeeklySchedule: freshSt.outTimeWeeklySchedule,
                 premiumSubClinics: premSubs,
                 includeClinicBreakdown: true,
+                opdClosureSettings: freshSt.opdClosureSettings,
+                customHolidays: freshSt.customHolidays,
               });
 
         const gasUrl = (freshSt.gasUrl || '').trim();
@@ -7685,6 +7710,9 @@ export default function App() {
               date: targetDate,
               shiftFilter: sch.shift,
               premiumSubClinics: premSubs,
+              ...(closureSch.isClosed
+                ? { opdClosureReason: closureSch.reason || 'ปิดให้บริการทั้ง OPD' }
+                : {}),
               ...(missingInfoSch && missingInfoSch.missingClinics.length > 0
                 ? {
                     missingInTimeClinics: missingInfoSch.missingClinics,

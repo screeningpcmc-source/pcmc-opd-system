@@ -702,6 +702,81 @@ export interface CustomHoliday {
   name: string;
 }
 
+export type OpdClosureStatus = 'CLOSED' | 'OPEN';
+export type OpdClosureCategory = 'NEW_YEAR' | 'SONGKRAN' | 'CUSTOM';
+
+export interface OpdClosureEntry {
+  date: string; // YYYY-MM-DD
+  status: OpdClosureStatus;
+  reason: string;
+  category?: OpdClosureCategory;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface OpdClosureSettings {
+  autoNewYearClosed: boolean; // default true: 31 ธ.ค. – 2 ม.ค. หรือ 3 ม.ค. ตามปฏิทินประจำปี
+  autoSongkranClosed: boolean; // default true: เทศกาลสงกรานต์ตามปฏิทินไทยประจำปี
+  entries: OpdClosureEntry[];
+}
+
+export const DEFAULT_OPD_CLOSURE_REASON_PRESETS = [
+  'ปิดให้บริการช่วงเทศกาลปีใหม่',
+  'ปิดให้บริการช่วงเทศกาลสงกรานต์',
+  'วันหยุดพิเศษตามประกาศโรงพยาบาล',
+  'ปิดปรับปรุงสถานที่ / ระบบไฟฟ้า',
+  'กิจกรรม/ประชุมวิชาการทั้งหน่วยงาน OPD',
+  'เหตุสุดวิสัย / ภัยพิบัติ',
+] as const;
+
+export function normalizeOpdClosureSettings(raw: unknown): OpdClosureSettings {
+  let obj: unknown = raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { autoNewYearClosed: true, autoSongkranClosed: true, entries: [] };
+    }
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return { autoNewYearClosed: true, autoSongkranClosed: true, entries: [] };
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return { autoNewYearClosed: true, autoSongkranClosed: true, entries: [] };
+  }
+  const rec = obj as Record<string, unknown>;
+  const autoNewYearClosed =
+    typeof rec.autoNewYearClosed === 'boolean' ? rec.autoNewYearClosed : true;
+  const autoSongkranClosed =
+    typeof rec.autoSongkranClosed === 'boolean' ? rec.autoSongkranClosed : true;
+
+  const byDate = new Map<string, OpdClosureEntry>();
+  if (Array.isArray(rec.entries)) {
+    for (const item of rec.entries) {
+      if (!item || typeof item !== 'object') continue;
+      const e = item as Record<string, unknown>;
+      const dateStr = String(e.date || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) continue;
+      const status: OpdClosureStatus = e.status === 'OPEN' ? 'OPEN' : 'CLOSED';
+      const reason = String(e.reason || '').replace(/\s+/g, ' ').trim();
+      const catRaw = String(e.category || '').trim().toUpperCase();
+      const category: OpdClosureCategory =
+        catRaw === 'NEW_YEAR' || catRaw === 'SONGKRAN' ? catRaw : 'CUSTOM';
+      byDate.set(dateStr, {
+        date: dateStr,
+        status,
+        reason,
+        category,
+        ...(e.updatedAt ? { updatedAt: String(e.updatedAt) } : {}),
+        ...(e.updatedBy ? { updatedBy: String(e.updatedBy).trim() } : {}),
+      });
+    }
+  }
+  const entries = Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  return { autoNewYearClosed, autoSongkranClosed, entries };
+}
+
 export interface SystemSettings {
   nhppd: number; // default 0.4 (all clinics except หน่วยคัดกรอง)
   screeningNhppd?: number; // default 0.1 (เฉพาะหน่วยคัดกรอง)
@@ -758,6 +833,8 @@ export interface SystemSettings {
   externalOtStaffPresets?: ExternalOtStaffPreset[];
   // Staff Transfer History (Internal OPD clinic move & External IPD/ER move for Unit Cost / FY)
   staffTransfers?: StaffTransferRecord[];
+  // Full OPD Closure Settings (New Year, Songkran auto rules + custom open/close overrides with reason)
+  opdClosureSettings?: OpdClosureSettings;
 }
 
 export type IsoWeekday = 1 | 2 | 3 | 4 | 5 | 6 | 7; // 1 = จันทร์ ... 7 = อาทิตย์
