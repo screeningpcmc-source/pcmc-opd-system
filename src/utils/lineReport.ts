@@ -303,7 +303,7 @@ export function buildOutTimeMissingClinicsAlert(params: {
   const info = getMissingOutTimeClinicsForDate(params);
   const formattedThaiDate = formatThaiFullDate(params.date);
   if (info.isOpdClosed) {
-    return `🏥 ปิดให้บริการทั้ง OPD (${formattedThaiDate})${info.opdClosureReason ? `\nเหตุผล: ${info.opdClosureReason}` : ''}`;
+    return `🏥 ปิดให้บริการทั้ง OPD ในและนอกเวลาราชการ (${formattedThaiDate})${info.opdClosureReason ? `\nเหตุผล: ${info.opdClosureReason}` : ''}`;
   }
   const closedTodayNote =
     info.closedTodayClinics.length > 0
@@ -678,7 +678,7 @@ export function buildDailyCensusLineMessage({
 🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
 📅 ประจำวันที่: ${formattedThaiDate} (${shiftLabel})
 ──────────────────
-🔒 ปิดให้บริการทั้ง OPD${opdClosure.reason ? `\n📌 เหตุผล: ${opdClosure.reason}` : ''}`;
+🔒 ปิดให้บริการทั้ง OPD (ทั้งในและนอกเวลาราชการ)${opdClosure.reason ? `\n📌 เหตุผล: ${opdClosure.reason}` : ''}`;
     }
     return `📊 รายงานสถิติผู้ป่วยนอก OPD PCMC
 🏥 รพ.ศูนย์การแพทย์ปัญญานันทภิกขุ ชลประทาน
@@ -729,7 +729,7 @@ export function buildDailyCensusLineMessage({
   }
 
   const closureBannerLine = opdClosure.isClosed
-    ? `\n🔒 หมายเหตุ: ปิดให้บริการทั้ง OPD${opdClosure.reason ? ` (${opdClosure.reason})` : ''}`
+    ? `\n🔒 หมายเหตุ: ปิดให้บริการทั้ง OPD (ทั้งในและนอกเวลาราชการ)${opdClosure.reason ? ` — ${opdClosure.reason}` : ''}`
     : '';
 
   const message = `📊 รายงานภาระงานผู้ป่วยนอก OPD PCMC

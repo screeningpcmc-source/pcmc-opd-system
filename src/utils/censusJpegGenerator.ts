@@ -567,7 +567,7 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
   if (options.opdClosureReason) {
     ctx.fillStyle = '#9f1239';
     ctx.font = `bold 15px ${FONT_FAMILY}`;
-    ctx.fillText(`ปิดให้บริการทั้ง OPD • เหตุผล: ${options.opdClosureReason}`, width / 2, 112);
+    ctx.fillText(`ปิดให้บริการทั้ง OPD (ในและนอกเวลาราชการ) • เหตุผล: ${options.opdClosureReason}`, width / 2, 112);
   } else if (options.filterNote) {
     ctx.fillStyle = '#0369a1';
     ctx.font = `600 14.5px ${FONT_FAMILY}`;
@@ -711,7 +711,7 @@ export function renderDailyCensusReportJpegDataUrl(options: RenderCensusJpegOpti
     ctx.font = `600 18px ${FONT_FAMILY}`;
     ctx.fillText(
       options.opdClosureReason
-        ? `ปิดให้บริการทั้ง OPD — ${options.opdClosureReason}`
+        ? `ปิดให้บริการทั้ง OPD (ในและนอกเวลาราชการ) — ${options.opdClosureReason}`
         : 'ยังไม่มีข้อมูลบันทึกภาระงานในวันที่และกะเวลาที่เลือก',
       width / 2,
       curY + 32

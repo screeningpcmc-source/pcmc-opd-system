@@ -1207,7 +1207,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
           <PauseCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-sm font-bold">
-              <span>ปิดให้บริการทั้ง OPD — {formattedThaiDate}</span>
+              <span>ปิดให้บริการทั้ง OPD (ทั้งในและนอกเวลาราชการ) — {formattedThaiDate}</span>
               <span className="text-[11px] font-bold px-2 py-0.5 rounded-full bg-rose-200/80 text-rose-900">
                 {opdClosureInfo.source === 'NEW_YEAR'
                   ? 'เทศกาลปีใหม่'
@@ -1218,7 +1218,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
             </div>
             <div className="text-xs text-rose-800 mt-1">
               เหตุผล: <span className="font-semibold">{opdClosureInfo.reason || 'ปิดให้บริการทั้ง OPD'}</span>
-              {' '}• ไม่นำมาคิดเป็นยอดค้างรายงานในระบบ
+              {' '}• ไม่นำมาคิดเป็นยอดค้างรายงานทั้งในและนอกเวลาราชการ
             </div>
           </div>
         </div>
@@ -1407,7 +1407,7 @@ export const DailyCensusTab: React.FC<DailyCensusTabProps> = ({
                       }`}
                     >
                       {opdClosureInfo.isClosed
-                        ? `ปิดให้บริการทั้ง OPD — ${opdClosureInfo.reason || 'ปิดให้บริการตามประกาศ'}`
+                        ? `ปิดให้บริการทั้ง OPD (ทั้งในและนอกเวลาราชการ) — ${opdClosureInfo.reason || 'ปิดให้บริการตามประกาศ'}`
                         : 'ไม่มีรายการบันทึกภาระงานในวันที่และกะที่เลือก'}
                     </td>
                   </tr>

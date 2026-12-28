@@ -2395,11 +2395,11 @@ export const DailyWorkloadTab: React.FC<DailyWorkloadTabProps> = ({
                 <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                 <div className="text-xs leading-relaxed">
                   <div className="font-bold">
-                    วันที่ {formatThaiShortDate(date)} ระบบตั้งค่าเป็น “ปิดให้บริการทั้ง OPD”
+                    วันที่ {formatThaiShortDate(date)} ระบบตั้งค่าเป็น “ปิดให้บริการทั้ง OPD (ทั้งในและนอกเวลาราชการ)”
                   </div>
                   <div className="text-rose-800 mt-0.5">
                     เหตุผล: <span className="font-semibold">{selectedDateOpdClosure.reason || 'ปิดให้บริการทั้ง OPD'}</span>
-                    {' '}• ระบบจะไม่แจ้งเตือนว่าค้างรายงาน (ผู้ดูแลระบบสามารถเปิดให้บริการหรือแก้ไขเหตุผลได้ที่เมนู 6 ตั้งค่า &gt; เปิด–ปิดให้บริการทั้ง OPD)
+                    {' '}• ระบบจะไม่แจ้งเตือนว่าค้างรายงานทั้งกะในเวลาและนอกเวลา (ผู้ดูแลระบบสามารถเปิดให้บริการหรือแก้ไขเหตุผลได้ที่เมนู 6 ตั้งค่า &gt; เปิด–ปิดให้บริการทั้ง OPD)
                   </div>
                 </div>
               </div>
