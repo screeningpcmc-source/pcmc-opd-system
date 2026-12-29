@@ -105,8 +105,20 @@ export interface SupabaseMigrationReport {
 const SETTINGS_ROW_KEY = 'app_settings';
 const MIGRATION_CHUNK_SIZE = 100;
 const FETCH_PAGE_SIZE = 1000;
+const DEFAULT_AUDIT_LOGS_FETCH_LIMIT = 200;
 
 const clientCache = new Map<string, SupabaseClient>();
+const inFlightFetchAllMap = new Map<
+  string,
+  Promise<{ ok: boolean; db?: AppDatabase; error?: string }>
+>();
+
+export interface SupabaseRealtimeChangeEvent {
+  table: SupabaseTableName;
+  eventType: 'INSERT' | 'UPDATE' | 'DELETE' | string;
+  newRow: Record<string, any> | null;
+  oldRow: Record<string, any> | null;
+}
 
 export function getSupabaseClient(config: SupabaseConfig): SupabaseClient | null {
   const url = String(config.url || '').trim().replace(/\/+$/, '');
@@ -548,16 +560,20 @@ export async function testSupabaseConnection(
 async function fetchAllTableRows(
   client: SupabaseClient,
   table: SupabaseTableName,
-  orderBy?: { column: string; ascending: boolean }
+  orderBy?: { column: string; ascending: boolean },
+  maxRows?: number
 ): Promise<{ rows: any[]; error?: string }> {
   const allRows: any[] = [];
   let offset = 0;
 
   while (true) {
+    const remaining = maxRows !== undefined ? maxRows - allRows.length : FETCH_PAGE_SIZE;
+    if (remaining <= 0) break;
+    const pageLimit = Math.min(FETCH_PAGE_SIZE, remaining);
     let query = client
       .from(table)
       .select('*')
-      .range(offset, offset + FETCH_PAGE_SIZE - 1);
+      .range(offset, offset + pageLimit - 1);
     if (orderBy) {
       query = query.order(orderBy.column, { ascending: orderBy.ascending });
     }
@@ -567,8 +583,8 @@ async function fetchAllTableRows(
     }
     const page = Array.isArray(data) ? data : [];
     allRows.push(...page);
-    if (page.length < FETCH_PAGE_SIZE) break;
-    offset += FETCH_PAGE_SIZE;
+    if (page.length < pageLimit) break;
+    offset += pageLimit;
   }
 
   return { rows: allRows };
@@ -583,66 +599,84 @@ export async function fetchAllFromSupabase(
     return { ok: false, error: 'ยังไม่ได้ตั้งค่า Supabase URL / Anon Key' };
   }
 
-  const [staffRes, workloadsRes, leavesRes, otRes, settingsRes, auditRes] = await Promise.all([
-    fetchAllTableRows(client, 'staff_master'),
-    fetchAllTableRows(client, 'daily_workloads', { column: 'date', ascending: false }),
-    fetchAllTableRows(client, 'leave_records', { column: 'start_date', ascending: false }),
-    fetchAllTableRows(client, 'ot_attendance', { column: 'date', ascending: false }),
-    fetchAllTableRows(client, 'system_settings'),
-    fetchAllTableRows(client, 'audit_logs', { column: 'timestamp', ascending: false }),
-  ]);
-
-  const firstErr =
-    staffRes.error ||
-    workloadsRes.error ||
-    leavesRes.error ||
-    otRes.error ||
-    settingsRes.error ||
-    auditRes.error;
-  if (firstErr) {
-    return { ok: false, error: firstErr };
+  const dedupeKey = `${String(config.url || '').trim().replace(/\/+$/, '')}::${String(config.anonKey || '').trim()}`;
+  const existingInFlight = inFlightFetchAllMap.get(dedupeKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
-  const settingsRow = settingsRes.rows.find((r) => r?.key === SETTINGS_ROW_KEY);
-  const remoteSettingsObj =
-    settingsRow?.value && typeof settingsRow.value === 'object' ? settingsRow.value : {};
+  const promise = (async (): Promise<{ ok: boolean; db?: AppDatabase; error?: string }> => {
+    const [staffRes, workloadsRes, leavesRes, otRes, settingsRes, auditRes] = await Promise.all([
+      fetchAllTableRows(client, 'staff_master'),
+      fetchAllTableRows(client, 'daily_workloads', { column: 'date', ascending: false }),
+      fetchAllTableRows(client, 'leave_records', { column: 'start_date', ascending: false }),
+      fetchAllTableRows(client, 'ot_attendance', { column: 'date', ascending: false }),
+      fetchAllTableRows(client, 'system_settings'),
+      fetchAllTableRows(
+        client,
+        'audit_logs',
+        { column: 'timestamp', ascending: false },
+        DEFAULT_AUDIT_LOGS_FETCH_LIMIT
+      ),
+    ]);
 
-  const mergedSettings: SystemSettings = {
-    ...fallbackSettings,
-    ...remoteSettingsObj,
-    storageProvider: fallbackSettings.storageProvider || remoteSettingsObj.storageProvider || 'supabase',
-    supabaseUrl: fallbackSettings.supabaseUrl || config.url,
-    supabaseAnonKey: fallbackSettings.supabaseAnonKey || config.anonKey,
-  };
+    const firstErr =
+      staffRes.error ||
+      workloadsRes.error ||
+      leavesRes.error ||
+      otRes.error ||
+      settingsRes.error ||
+      auditRes.error;
+    if (firstErr) {
+      return { ok: false, error: firstErr };
+    }
 
-  const premSubs =
-    mergedSettings.premiumSubClinics && mergedSettings.premiumSubClinics.length > 0
-      ? mergedSettings.premiumSubClinics
-      : [...DEFAULT_PREMIUM_SUB_CLINICS];
+    const settingsRow = settingsRes.rows.find((r) => r?.key === SETTINGS_ROW_KEY);
+    const remoteSettingsObj =
+      settingsRow?.value && typeof settingsRow.value === 'object' ? settingsRow.value : {};
 
-  const staff = staffRes.rows.map(supabaseRowToStaff).filter((s) => s.staffId && s.name);
-  const workloads = deduplicateWorkloads(
-    workloadsRes.rows.map((r) => supabaseRowToWorkload(r, premSubs)),
-    premSubs
-  );
-  const leaves = deduplicateLeaves(leavesRes.rows.map(supabaseRowToLeave));
-  const ot = otRes.rows.map(supabaseRowToOt).filter((o) => o.id && o.staffName);
-  const auditLogs = auditRes.rows
-    .map(supabaseRowToAudit)
-    .filter((a) => a.id)
-    .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+    const mergedSettings: SystemSettings = {
+      ...fallbackSettings,
+      ...remoteSettingsObj,
+      storageProvider: fallbackSettings.storageProvider || remoteSettingsObj.storageProvider || 'supabase',
+      supabaseUrl: fallbackSettings.supabaseUrl || config.url,
+      supabaseAnonKey: fallbackSettings.supabaseAnonKey || config.anonKey,
+    };
 
-  return {
-    ok: true,
-    db: {
-      staff,
-      workloads,
-      leaves,
-      ot,
-      settings: mergedSettings,
-      auditLogs,
-    },
-  };
+    const premSubs =
+      mergedSettings.premiumSubClinics && mergedSettings.premiumSubClinics.length > 0
+        ? mergedSettings.premiumSubClinics
+        : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+    const staff = staffRes.rows.map(supabaseRowToStaff).filter((s) => s.staffId && s.name);
+    const workloads = deduplicateWorkloads(
+      workloadsRes.rows.map((r) => supabaseRowToWorkload(r, premSubs)),
+      premSubs
+    );
+    const leaves = deduplicateLeaves(leavesRes.rows.map(supabaseRowToLeave));
+    const ot = otRes.rows.map(supabaseRowToOt).filter((o) => o.id && o.staffName);
+    const auditLogs = auditRes.rows
+      .map(supabaseRowToAudit)
+      .filter((a) => a.id)
+      .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')));
+
+    return {
+      ok: true,
+      db: {
+        staff,
+        workloads,
+        leaves,
+        ot,
+        settings: mergedSettings,
+        auditLogs,
+      },
+    };
+  })().finally(() => {
+    inFlightFetchAllMap.delete(dedupeKey);
+  });
+
+  inFlightFetchAllMap.set(dedupeKey, promise);
+  return promise;
 }
 
 // ============================================================================
@@ -1274,46 +1308,189 @@ export async function migrateAppDatabaseToSupabase(
 // Realtime Subscription
 // ============================================================================
 
+export function applySupabaseRealtimePayloadToDb(
+  currentDb: AppDatabase,
+  event: SupabaseRealtimeChangeEvent
+): { changed: boolean; needsRefetch: boolean; nextDb: AppDatabase } {
+  const evt = String(event.eventType || '').toUpperCase();
+  const newRow = event.newRow && typeof event.newRow === 'object' ? event.newRow : null;
+  const oldRow = event.oldRow && typeof event.oldRow === 'object' ? event.oldRow : null;
+  const premSubs =
+    currentDb.settings.premiumSubClinics && currentDb.settings.premiumSubClinics.length > 0
+      ? currentDb.settings.premiumSubClinics
+      : [...DEFAULT_PREMIUM_SUB_CLINICS];
+
+  if (event.table === 'staff_master') {
+    if (evt === 'DELETE') {
+      const targetId = String(oldRow?.staff_id || '').trim();
+      if (!targetId) return { changed: false, needsRefetch: true, nextDb: currentDb };
+      const nextStaff = currentDb.staff.filter((s) => s.staffId !== targetId);
+      if (nextStaff.length === currentDb.staff.length) {
+        return { changed: false, needsRefetch: false, nextDb: currentDb };
+      }
+      return { changed: true, needsRefetch: false, nextDb: { ...currentDb, staff: nextStaff } };
+    }
+    if (!newRow) return { changed: false, needsRefetch: true, nextDb: currentDb };
+    const mapped = supabaseRowToStaff(newRow);
+    if (!mapped.staffId || !mapped.name) return { changed: false, needsRefetch: false, nextDb: currentDb };
+    const idx = currentDb.staff.findIndex((s) => s.staffId === mapped.staffId);
+    const nextStaff =
+      idx >= 0
+        ? currentDb.staff.map((s, i) => (i === idx ? mapped : s))
+        : [...currentDb.staff, mapped];
+    return { changed: true, needsRefetch: false, nextDb: { ...currentDb, staff: nextStaff } };
+  }
+
+  if (event.table === 'daily_workloads') {
+    if (evt === 'DELETE') {
+      const targetId = String(oldRow?.id || '').trim();
+      if (!targetId) return { changed: false, needsRefetch: true, nextDb: currentDb };
+      const nextW = currentDb.workloads.filter((w) => w.id !== targetId);
+      if (nextW.length === currentDb.workloads.length) {
+        return { changed: false, needsRefetch: false, nextDb: currentDb };
+      }
+      return { changed: true, needsRefetch: false, nextDb: { ...currentDb, workloads: nextW } };
+    }
+    if (!newRow) return { changed: false, needsRefetch: true, nextDb: currentDb };
+    const mapped = supabaseRowToWorkload(newRow, premSubs);
+    if (!mapped.id || !mapped.date || !mapped.clinic) {
+      return { changed: false, needsRefetch: false, nextDb: currentDb };
+    }
+    const filtered = currentDb.workloads.filter((w) => w.id !== mapped.id);
+    const nextW = deduplicateWorkloads([mapped, ...filtered], premSubs);
+    return { changed: true, needsRefetch: false, nextDb: { ...currentDb, workloads: nextW } };
+  }
+
+  if (event.table === 'leave_records') {
+    if (evt === 'DELETE') {
+      const targetId = String(oldRow?.id || '').trim();
+      if (!targetId) return { changed: false, needsRefetch: true, nextDb: currentDb };
+      const nextL = currentDb.leaves.filter((l) => l.id !== targetId);
+      if (nextL.length === currentDb.leaves.length) {
+        return { changed: false, needsRefetch: false, nextDb: currentDb };
+      }
+      return { changed: true, needsRefetch: false, nextDb: { ...currentDb, leaves: nextL } };
+    }
+    if (!newRow) return { changed: false, needsRefetch: true, nextDb: currentDb };
+    const mapped = supabaseRowToLeave(newRow);
+    if (!mapped.id || !mapped.staffName) return { changed: false, needsRefetch: false, nextDb: currentDb };
+    const filtered = currentDb.leaves.filter((l) => l.id !== mapped.id);
+    const nextL = deduplicateLeaves([mapped, ...filtered]);
+    return { changed: true, needsRefetch: false, nextDb: { ...currentDb, leaves: nextL } };
+  }
+
+  if (event.table === 'ot_attendance') {
+    if (evt === 'DELETE') {
+      const targetId = String(oldRow?.id || '').trim();
+      if (!targetId) return { changed: false, needsRefetch: true, nextDb: currentDb };
+      const nextOt = currentDb.ot.filter((o) => o.id !== targetId);
+      if (nextOt.length === currentDb.ot.length) {
+        return { changed: false, needsRefetch: false, nextDb: currentDb };
+      }
+      return { changed: true, needsRefetch: false, nextDb: { ...currentDb, ot: nextOt } };
+    }
+    if (!newRow) return { changed: false, needsRefetch: true, nextDb: currentDb };
+    const mapped = supabaseRowToOt(newRow);
+    if (!mapped.id || !mapped.staffName) return { changed: false, needsRefetch: false, nextDb: currentDb };
+    const idx = currentDb.ot.findIndex((o) => o.id === mapped.id);
+    const nextOt =
+      idx >= 0 ? currentDb.ot.map((o, i) => (i === idx ? mapped : o)) : [mapped, ...currentDb.ot];
+    return { changed: true, needsRefetch: false, nextDb: { ...currentDb, ot: nextOt } };
+  }
+
+  if (event.table === 'audit_logs') {
+    if (evt === 'DELETE') {
+      const targetId = String(oldRow?.id || '').trim();
+      if (!targetId) return { changed: false, needsRefetch: false, nextDb: currentDb };
+      const nextAud = currentDb.auditLogs.filter((a) => a.id !== targetId);
+      return {
+        changed: nextAud.length !== currentDb.auditLogs.length,
+        needsRefetch: false,
+        nextDb: { ...currentDb, auditLogs: nextAud },
+      };
+    }
+    if (!newRow) return { changed: false, needsRefetch: false, nextDb: currentDb };
+    const mapped = supabaseRowToAudit(newRow);
+    if (!mapped.id) return { changed: false, needsRefetch: false, nextDb: currentDb };
+    const filtered = currentDb.auditLogs.filter((a) => a.id !== mapped.id);
+    const nextAud = [mapped, ...filtered]
+      .sort((a, b) => String(b.timestamp || '').localeCompare(String(a.timestamp || '')))
+      .slice(0, DEFAULT_AUDIT_LOGS_FETCH_LIMIT);
+    return { changed: true, needsRefetch: false, nextDb: { ...currentDb, auditLogs: nextAud } };
+  }
+
+  if (event.table === 'system_settings') {
+    if (evt === 'DELETE') return { changed: false, needsRefetch: false, nextDb: currentDb };
+    const rowKey = String(newRow?.key || '').trim();
+    if (rowKey && rowKey !== SETTINGS_ROW_KEY) {
+      return { changed: false, needsRefetch: false, nextDb: currentDb };
+    }
+    const remoteVal =
+      newRow?.value && typeof newRow.value === 'object' ? (newRow.value as Partial<SystemSettings>) : null;
+    if (!remoteVal) return { changed: false, needsRefetch: true, nextDb: currentDb };
+    const mergedSettings: SystemSettings = {
+      ...currentDb.settings,
+      ...remoteVal,
+      storageProvider: currentDb.settings.storageProvider || remoteVal.storageProvider || 'supabase',
+      supabaseUrl: currentDb.settings.supabaseUrl || remoteVal.supabaseUrl,
+      supabaseAnonKey: currentDb.settings.supabaseAnonKey,
+      supabaseLastSyncedAt: currentDb.settings.supabaseLastSyncedAt,
+    };
+    return { changed: true, needsRefetch: false, nextDb: { ...currentDb, settings: mergedSettings } };
+  }
+
+  return { changed: false, needsRefetch: false, nextDb: currentDb };
+}
+
 export function subscribeSupabaseRealtime(
   config: SupabaseConfig,
-  onTableChange: (table: SupabaseTableName) => void
+  onTableChange: (event: SupabaseRealtimeChangeEvent) => void
 ): () => void {
   const client = getSupabaseClient(config);
   if (!client) return () => undefined;
 
   let channel: RealtimeChannel | null = null;
+  const forward = (table: SupabaseTableName) => (payload: any) => {
+    onTableChange({
+      table,
+      eventType: String(payload?.eventType || ''),
+      newRow: payload?.new && typeof payload.new === 'object' && Object.keys(payload.new).length > 0 ? payload.new : null,
+      oldRow: payload?.old && typeof payload.old === 'object' && Object.keys(payload.old).length > 0 ? payload.old : null,
+    });
+  };
+
   try {
     channel = client
       .channel('pcmc-opd-realtime-sync')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'daily_workloads' },
-        () => onTableChange('daily_workloads')
+        forward('daily_workloads')
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'leave_records' },
-        () => onTableChange('leave_records')
+        forward('leave_records')
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'ot_attendance' },
-        () => onTableChange('ot_attendance')
+        forward('ot_attendance')
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'staff_master' },
-        () => onTableChange('staff_master')
+        forward('staff_master')
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'system_settings' },
-        () => onTableChange('system_settings')
+        forward('system_settings')
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'audit_logs' },
-        () => onTableChange('audit_logs')
+        forward('audit_logs')
       )
       .subscribe();
   } catch {

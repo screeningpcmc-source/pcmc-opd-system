@@ -1616,12 +1616,17 @@ async function createAppServer(): Promise<void> {
     baseUrl: string,
     apiKey: string,
     table: string,
-    orderCol: string
+    orderCol: string,
+    maxRows?: number
   ): Promise<any[] | null> {
     const pageSize = 1000;
     const allRows: any[] = [];
-    for (let from = 0; from < 50_000; from += pageSize) {
-      const to = from + pageSize - 1;
+    const hardCap = maxRows && maxRows > 0 ? maxRows : 50_000;
+    for (let from = 0; from < hardCap; from += pageSize) {
+      const remaining = hardCap - allRows.length;
+      if (remaining <= 0) break;
+      const chunkLen = Math.min(pageSize, remaining);
+      const to = from + chunkLen - 1;
       const endpoint = `${baseUrl}/rest/v1/${table}?select=*&order=${encodeURIComponent(orderCol)}`;
       const resp = await fetch(endpoint, {
         headers: {
@@ -1635,7 +1640,7 @@ async function createAppServer(): Promise<void> {
       const chunk = (await resp.json()) as any[];
       if (!Array.isArray(chunk) || chunk.length === 0) break;
       allRows.push(...chunk);
-      if (chunk.length < pageSize) break;
+      if (chunk.length < chunkLen) break;
     }
     return allRows;
   }
@@ -1685,7 +1690,7 @@ async function createAppServer(): Promise<void> {
           fetchSupabaseTablePagedServer(creds.url, creds.key, 'leave_records', 'start_date.desc'),
           fetchSupabaseTablePagedServer(creds.url, creds.key, 'ot_attendance', 'date.desc'),
           fetchSupabaseTablePagedServer(creds.url, creds.key, 'system_settings', 'key.asc'),
-          fetchSupabaseTablePagedServer(creds.url, creds.key, 'audit_logs', 'timestamp.desc'),
+          fetchSupabaseTablePagedServer(creds.url, creds.key, 'audit_logs', 'timestamp.desc', 200),
         ]);
 
       if (!staffRows || !workloadRows || !leaveRows || !otRows) {
@@ -1895,30 +1900,44 @@ async function createAppServer(): Promise<void> {
     });
   }
 
+  const SERVER_SUPABASE_CACHE_TTL_MS = 5 * 60_000;
   let serverSupabaseLiveCache: { ts: number; db: AuthoritativeServerDb } | null = null;
+  let serverSupabaseFetchInFlight: Promise<AuthoritativeServerDb> | null = null;
 
-  async function getAuthoritativeOrLiveSupabaseDb(): Promise<AuthoritativeServerDb> {
+  async function getAuthoritativeOrLiveSupabaseDb(forceRefresh = false): Promise<AuthoritativeServerDb> {
     const cur = getAuthoritativeServerDb();
     if (!isServerSupabaseActive(cur.settings)) {
       return cur;
     }
-    if (serverSupabaseLiveCache && Date.now() - serverSupabaseLiveCache.ts < 2000) {
+    if (
+      !forceRefresh &&
+      serverSupabaseLiveCache &&
+      Date.now() - serverSupabaseLiveCache.ts < SERVER_SUPABASE_CACHE_TTL_MS
+    ) {
       return serverSupabaseLiveCache.db;
     }
-    const live = await fetchLiveDbFromSupabaseForServer(cur);
-    const hydrated: AuthoritativeServerDb = {
-      ...cur,
-      version: Math.max(cur.version || 0, 1),
-      updatedAt: cur.updatedAt || new Date().toISOString(),
-      staff: Array.isArray(live.staff) ? live.staff : cur.staff,
-      workloads: Array.isArray(live.workloads) ? live.workloads : cur.workloads,
-      leaves: Array.isArray(live.leaves) ? live.leaves : cur.leaves,
-      ot: Array.isArray(live.ot) ? live.ot : cur.ot,
-      auditLogs: Array.isArray(live.auditLogs) ? live.auditLogs : cur.auditLogs,
-      settings: live.settings && typeof live.settings === 'object' ? live.settings : cur.settings,
-    };
-    serverSupabaseLiveCache = { ts: Date.now(), db: hydrated };
-    return hydrated;
+    if (serverSupabaseFetchInFlight) {
+      return serverSupabaseFetchInFlight;
+    }
+    serverSupabaseFetchInFlight = (async (): Promise<AuthoritativeServerDb> => {
+      const live = await fetchLiveDbFromSupabaseForServer(cur);
+      const hydrated: AuthoritativeServerDb = {
+        ...cur,
+        version: Math.max(cur.version || 0, 1),
+        updatedAt: cur.updatedAt || new Date().toISOString(),
+        staff: Array.isArray(live.staff) ? live.staff : cur.staff,
+        workloads: Array.isArray(live.workloads) ? live.workloads : cur.workloads,
+        leaves: Array.isArray(live.leaves) ? live.leaves : cur.leaves,
+        ot: Array.isArray(live.ot) ? live.ot : cur.ot,
+        auditLogs: Array.isArray(live.auditLogs) ? live.auditLogs : cur.auditLogs,
+        settings: live.settings && typeof live.settings === 'object' ? live.settings : cur.settings,
+      };
+      serverSupabaseLiveCache = { ts: Date.now(), db: hydrated };
+      return hydrated;
+    })().finally(() => {
+      serverSupabaseFetchInFlight = null;
+    });
+    return serverSupabaseFetchInFlight;
   }
 
   // Real-Time WebSocket Server on /ws (same port 3000 as HTTP)
@@ -2623,7 +2642,8 @@ async function createAppServer(): Promise<void> {
       next.tombstones = pruneServerTombstones(next.tombstones);
       next.pendingSheetAck = prunePendingSheetAck(ack);
       writeServerDb(next);
-      serverSupabaseLiveCache = null;
+      // Keep cache warm with the mutated state instead of forcing a full-DB Supabase re-download
+      serverSupabaseLiveCache = { ts: Date.now(), db: next };
       broadcastServerDbState(next, clientId, action);
       res.json({ ok: true, ...mutationMeta, ...buildPublicDbResponse(next) });
     } catch (err) {
@@ -2829,7 +2849,8 @@ async function createAppServer(): Promise<void> {
 
       syncServerLineStateFromSettings(next.settings);
       writeServerDb(next);
-      serverSupabaseLiveCache = null;
+      // Keep cache warm with the newly synced state instead of forcing a full-DB Supabase re-download
+      serverSupabaseLiveCache = { ts: Date.now(), db: next };
       broadcastServerDbState(next, clientId, mergeFromRemote ? 'sheets_sync' : 'seed_sync');
       res.json({ ok: true, ...buildPublicDbResponse(next) });
     } catch (err) {
@@ -3908,7 +3929,7 @@ async function createAppServer(): Promise<void> {
           let addClosingWit = false;
           const localSeedDb = loadServerDb() || {};
           const sdb = isServerSupabaseActive(localSeedDb?.settings)
-            ? await fetchLiveDbFromSupabaseForServer(localSeedDb)
+            ? await getAuthoritativeOrLiveSupabaseDb()
             : localSeedDb;
           const settingsObj = sdb?.settings || {};
           const ownerCallName =
@@ -5885,9 +5906,6 @@ async function createAppServer(): Promise<void> {
     const pin = (serverLineState.gasAdminPin || process.env.ADMIN_PIN || '').trim();
     if (!pin && !supabaseActiveForCron) return;
 
-    const sdb = supabaseActiveForCron ? await fetchLiveDbFromSupabaseForServer(localSeed) : localSeed;
-    const wRows: any[] = Array.isArray(sdb?.workloads) ? sdb.workloads : [];
-
     const activeSchedules =
       serverLineState.schedules && serverLineState.schedules.length > 0
         ? serverLineState.schedules.filter((s) => s.enabled)
@@ -5903,17 +5921,6 @@ async function createAppServer(): Promise<void> {
             },
           ];
 
-    const targetIds = Array.from(
-      new Set(
-        [
-          ...serverLineState.targetGroups.filter((g) => g.enabled).map((g) => g.id),
-          serverLineState.targetId || getDefaultGroupId(),
-        ]
-          .map((id) => String(id || '').trim())
-          .filter(Boolean)
-      )
-    );
-
     const toMins = (hm: string): number => {
       const [h, m] = hm.split(':').map(Number);
       return (h || 0) * 60 + (m || 0);
@@ -5924,13 +5931,12 @@ async function createAppServer(): Promise<void> {
       return;
     }
 
-    for (const sch of activeSchedules) {
-      if (!matchesDayRuleServer(bkk.ymd, sch.dayRule || 'ALL_DAYS')) continue;
+    // Filter down to schedules that are actually due right now BEFORE querying Supabase
+    const readySchedules = activeSchedules.filter((sch) => {
+      if (!matchesDayRuleServer(bkk.ymd, sch.dayRule || 'ALL_DAYS')) return false;
       const schTime = normalizeTimeServer(sch.time, DEFAULT_LINE_AUTO_TIME);
       const diff = nowMins - toMins(schTime);
-      // Full catch-up window aligned with client/GAS
-      if (diff < 1 || diff > 75) continue;
-
+      if (diff < 1 || diff > 75) return false;
       const canonKey = canonicalLineScheduleKeyServer(sch.id, schTime, sch.shift);
       const dayKey = `${canonKey}|${bkk.ymd}`;
       const rawKey = `${sch.id}|${bkk.ymd}`;
@@ -5939,21 +5945,35 @@ async function createAppServer(): Promise<void> {
         serverLineState.lastTriggeredBangkokKeys[dayKey] ||
         serverLineState.lastTriggeredBangkokKeys[rawKey]
       ) {
-        continue;
+        return false;
       }
-
-      // Skip if a browser client currently holds an active claim for rendering/uploading .jpeg
       const activeClaim = lineInFlightClaims.get(dayKey);
-      if (activeClaim && activeClaim.expiresAt > Date.now()) continue;
-
+      if (activeClaim && activeClaim.expiresAt > Date.now()) return false;
       const schedSendFormat: ServerLineSendFormat =
         sch.sendAsImage === false ? 'TEXT_ONLY' : serverLineState.sendFormat;
-      // Respect IMAGE_ONLY: server has no headless Chromium, so never send a plain-text fallback
-      if (schedSendFormat === 'IMAGE_ONLY') continue;
+      if (schedSendFormat === 'IMAGE_ONLY') return false;
+      if (schedSendFormat === 'BOTH' && diff < 10) return false;
+      const schTargetIds = resolveTargetsForScheduleServer(
+        serverLineState.targetGroups,
+        serverLineState.targetId,
+        sch
+      );
+      return schTargetIds.length > 0;
+    });
 
-      // Give open browser clients a 10-minute priority window to render & upload .jpeg before server fallback sends text
-      if (schedSendFormat === 'BOTH' && diff < 10) continue;
+    if (readySchedules.length === 0) return;
 
+    // Only fetch live Supabase data when a schedule is genuinely due to send (reuses 5-min cache)
+    const sdb = supabaseActiveForCron ? await getAuthoritativeOrLiveSupabaseDb() : localSeed;
+    const wRows: any[] = Array.isArray(sdb?.workloads) ? sdb.workloads : [];
+
+    for (const sch of readySchedules) {
+      const schTime = normalizeTimeServer(sch.time, DEFAULT_LINE_AUTO_TIME);
+      const canonKey = canonicalLineScheduleKeyServer(sch.id, schTime, sch.shift);
+      const dayKey = `${canonKey}|${bkk.ymd}`;
+      const rawKey = `${sch.id}|${bkk.ymd}`;
+      const schedSendFormat: ServerLineSendFormat =
+        sch.sendAsImage === false ? 'TEXT_ONLY' : serverLineState.sendFormat;
       const schTargetIds = resolveTargetsForScheduleServer(
         serverLineState.targetGroups,
         serverLineState.targetId,

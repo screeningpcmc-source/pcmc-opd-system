@@ -173,6 +173,7 @@ import {
   SupabaseConfig,
   SupabaseConnectionStatus,
   appendSupabaseAuditLogs,
+  applySupabaseRealtimePayloadToDb,
   clearAllSupabaseTables,
   deleteSupabaseLeave,
   deleteSupabaseOt,
@@ -1054,6 +1055,9 @@ export default function App() {
         return { ok: false, error: 'ระบบยังไม่ได้เปิดใช้งาน Supabase เป็นฐานข้อมูลหลัก' };
       }
       const cfg = resolveSupabaseConfig(currentDb.settings);
+      if (options?.silent && isSyncInFlightRef.current) {
+        return { ok: true };
+      }
       const startSeq = mutationSeqRef.current;
       isSyncInFlightRef.current = true;
       setIsSyncingSheet(true);
@@ -1728,11 +1732,26 @@ export default function App() {
     performBackgroundSync,
   ]);
 
-  // Supabase Realtime multi-device listener (debounced refresh when any clinic/device updates PostgreSQL)
+  // Supabase Realtime multi-device listener (applies row payloads directly in memory — zero REST egress!)
   useEffect(() => {
     if (!isSupabasePrimaryActive(db.settings)) return;
     const cfg = resolveSupabaseConfig(db.settings);
-    const unsubscribe = subscribeSupabaseRealtime(cfg, () => {
+    const unsubscribe = subscribeSupabaseRealtime(cfg, (event) => {
+      if (adminWriteInFlightRef.current) return;
+      const patch = applySupabaseRealtimePayloadToDb(dbRef.current, event);
+      if (patch.changed) {
+        const hasOpenModal =
+          typeof document !== 'undefined' &&
+          Boolean(document.querySelector('[data-modal-dialog="true"]'));
+        dbRef.current = patch.nextDb;
+        if (!hasOpenModal) {
+          setDb(patch.nextDb);
+        }
+        lastSyncEpochRef.current = Date.now();
+        return;
+      }
+      if (!patch.needsRefetch) return;
+      if (Date.now() - lastSyncEpochRef.current < 60_000) return;
       if (supabaseRealtimeTimerRef.current !== null) {
         window.clearTimeout(supabaseRealtimeTimerRef.current);
       }
@@ -1745,7 +1764,7 @@ export default function App() {
         if (!isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
           void performBackgroundSync('focus');
         }
-      }, 650);
+      }, 1500);
     });
     return () => {
       if (supabaseRealtimeTimerRef.current !== null) {
@@ -1761,16 +1780,23 @@ export default function App() {
     performBackgroundSync,
   ]);
 
-  // Event-driven focus/visibility catch-up + periodic 30s real-time fallback + WebSocket push
+  // Event-driven focus/visibility catch-up + gentle safety-net sync (prevents Supabase egress spikes)
   useEffect(() => {
-    const runCatchUp = (triggerSheet: boolean) => {
+    const SUPABASE_FOCUS_COOLDOWN_MS = 5 * 60_000;
+    const SUPABASE_SAFETY_POLL_MS = 15 * 60_000;
+    const SHEETS_FOCUS_COOLDOWN_MS = 10_000;
+    const SHEETS_POLL_COOLDOWN_MS = 45_000;
+
+    const runCatchUp = (triggerRemote: boolean) => {
       if (typeof document !== 'undefined' && document.hidden) return;
       // Do not disturb the user while an edit modal/dialog is actively open
       const hasOpenModal =
         typeof document !== 'undefined' &&
         Boolean(document.querySelector('[data-modal-dialog="true"]'));
       if (hasOpenModal) return;
-      if (isServerBackendAvailable()) {
+      const sbActive = isSupabasePrimaryActive(dbRef.current.settings);
+      // Skip redundant /api/db fetches when Supabase Realtime is active (avoids server-side double egress)
+      if (!sbActive && isServerBackendAvailable()) {
         void fetchServerDatabaseSnapshot().then((snap) => {
           const modalStillOpen =
             typeof document !== 'undefined' &&
@@ -1781,8 +1807,9 @@ export default function App() {
           }
         });
       }
-      if (triggerSheet && !isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
-        if (Date.now() - lastSyncEpochRef.current > 10_000) {
+      if (triggerRemote && !isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
+        const cooldown = sbActive ? SUPABASE_FOCUS_COOLDOWN_MS : SHEETS_FOCUS_COOLDOWN_MS;
+        if (Date.now() - lastSyncEpochRef.current > cooldown) {
           void performBackgroundSync('focus');
         }
       }
@@ -1794,9 +1821,19 @@ export default function App() {
     const periodicId = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       const sbActive = isSupabasePrimaryActive(dbRef.current.settings);
+      if (sbActive) {
+        // Realtime WebSocket keeps data live with zero REST egress; run only a 15-min safety-net check
+        const shouldSafetySync =
+          Date.now() - lastSyncEpochRef.current > SUPABASE_SAFETY_POLL_MS &&
+          dbRef.current.settings.autoSync !== false;
+        if (shouldSafetySync && !isSyncInFlightRef.current && !adminWriteInFlightRef.current) {
+          runCatchUp(true);
+        }
+        return;
+      }
       const shouldPollSheet =
-        Date.now() - lastSyncEpochRef.current > 45_000 &&
-        (sbActive || Boolean((dbRef.current.settings.gasUrl || '').trim())) &&
+        Date.now() - lastSyncEpochRef.current > SHEETS_POLL_COOLDOWN_MS &&
+        Boolean((dbRef.current.settings.gasUrl || '').trim()) &&
         dbRef.current.settings.autoSync !== false;
       runCatchUp(shouldPollSheet);
     }, 30_000);
@@ -1808,13 +1845,15 @@ export default function App() {
     };
   }, [performBackgroundSync, applyAuthoritativeServerSnapshot]);
 
-  // Refresh latest data cleanly when general users switch tabs (serialized, 10s cooldown)
+  // Refresh latest data cleanly when general users switch tabs (5-min cooldown for Supabase, 10s for Sheets)
   useEffect(() => {
     if (!hasMountedTabRef.current) {
       hasMountedTabRef.current = true;
       return;
     }
-    if (Date.now() - lastSyncEpochRef.current > 10_000) {
+    const sbActive = isSupabasePrimaryActive(dbRef.current.settings);
+    const cooldown = sbActive ? 5 * 60_000 : 10_000;
+    if (Date.now() - lastSyncEpochRef.current > cooldown) {
       void performBackgroundSync('tab');
     }
   }, [activeTab, performBackgroundSync]);
@@ -7129,6 +7168,10 @@ export default function App() {
     let latestDb = seedDb;
     try {
       if (isSupabasePrimaryActive(seedDb.settings)) {
+        // Reuse recent Realtime-synced client snapshot if updated within the last 60 seconds
+        if (lastSyncEpochRef.current > 0 && Date.now() - lastSyncEpochRef.current < 60_000) {
+          return seedDb;
+        }
         const sbCfg = resolveSupabaseConfig(seedDb.settings);
         const sbRes = await fetchAllFromSupabase(sbCfg, seedDb.settings);
         if (sbRes.ok && sbRes.db) {
@@ -7141,6 +7184,7 @@ export default function App() {
               supabaseAnonKey: sbCfg.anonKey,
             },
           };
+          lastSyncEpochRef.current = Date.now();
         }
       } else if (gasUrl) {
         const useAdmin = isAdminUnlockedRef.current && Boolean(unlockedAdminPinRef.current);
