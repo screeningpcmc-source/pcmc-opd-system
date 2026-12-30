@@ -1612,6 +1612,8 @@ async function createAppServer(): Promise<void> {
     return hasEnvSupabase && settingsObj?.storageProvider !== 'sheets';
   }
 
+  let serverSupabaseQuotaBlockedUntil = 0;
+
   async function fetchSupabaseTablePagedServer(
     baseUrl: string,
     apiKey: string,
@@ -1619,6 +1621,9 @@ async function createAppServer(): Promise<void> {
     orderCol: string,
     maxRows?: number
   ): Promise<any[] | null> {
+    if (Date.now() < serverSupabaseQuotaBlockedUntil) {
+      return null;
+    }
     const pageSize = 1000;
     const allRows: any[] = [];
     const hardCap = maxRows && maxRows > 0 ? maxRows : 50_000;
@@ -1636,7 +1641,12 @@ async function createAppServer(): Promise<void> {
           'Range-Unit': 'items',
         },
       });
-      if (!resp.ok) return null;
+      if (!resp.ok) {
+        if (resp.status === 402) {
+          serverSupabaseQuotaBlockedUntil = Date.now() + 10 * 60_000;
+        }
+        return null;
+      }
       const chunk = (await resp.json()) as any[];
       if (!Array.isArray(chunk) || chunk.length === 0) break;
       allRows.push(...chunk);
@@ -1908,6 +1918,9 @@ async function createAppServer(): Promise<void> {
     const cur = getAuthoritativeServerDb();
     if (!isServerSupabaseActive(cur.settings)) {
       return cur;
+    }
+    if (!forceRefresh && Date.now() < serverSupabaseQuotaBlockedUntil) {
+      return serverSupabaseLiveCache?.db || cur;
     }
     if (
       !forceRefresh &&

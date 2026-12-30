@@ -190,6 +190,7 @@ import {
   saveLocalSupabaseConfig,
   saveSupabaseSettings,
   setExplicitSheetsOverrideFlag,
+  setSupabaseQuotaRestrictedHandler,
   subscribeSupabaseRealtime,
   testSupabaseConnection,
   upsertSupabaseLeaveById,
@@ -269,6 +270,22 @@ export default function App() {
     },
   }));
   const [isSupabaseMigrationOpen, setIsSupabaseMigrationOpen] = useState<boolean>(false);
+  const [supabaseQuotaRestricted, setSupabaseQuotaRestricted] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSupabaseQuotaRestrictedHandler((msg) => {
+      setSupabaseQuotaRestricted(msg);
+      setSupabaseConnectionStatus((prev) => ({
+        ...prev,
+        checked: true,
+        ok: false,
+        configured: true,
+        quotaRestricted: true,
+        error: msg,
+      }));
+    });
+    return () => setSupabaseQuotaRestrictedHandler(null);
+  }, []);
 
   const dbRef = useRef(db);
   dbRef.current = db;
@@ -1096,6 +1113,7 @@ export default function App() {
         lastSyncEpochRef.current = Date.now();
         lastSupabaseSyncKeyRef.current = `${cfg.url}|${cfg.anonKey}`;
         setLastSyncedAt(syncedTimeLabel);
+        setSupabaseQuotaRestricted(null);
         setSupabaseConnectionStatus({
           checked: true,
           ok: true,
@@ -2966,8 +2984,29 @@ export default function App() {
     const nextDb = { ...baseDb, settings: nextSettings };
     dbRef.current = nextDb;
     setDb(nextDb);
+    setSupabaseQuotaRestricted(null);
+    // Preserve the latest loaded browser dataset directly on the app server so no recent records are lost during failover
+    if (isServerBackendAvailable()) {
+      try {
+        const srvRes = await pushServerSync({
+          clientId: tabInstanceIdRef.current,
+          baseVersion: serverVersionRef.current,
+          forceOverwrite: true,
+          syncSource: 'supabase',
+          db: nextDb,
+        });
+        if (srvRes && srvRes.ok && srvRes.version > serverVersionRef.current) {
+          serverVersionRef.current = srvRes.version;
+        }
+      } catch {
+        // continue with local/Sheets propagation
+      }
+    }
     await propagateStoragePointersToLegacySheetAndServer(nextSettings);
-    showToast('สลับกลับไปใช้ Google Sheets เป็นฐานข้อมูลหลักแล้ว', 'info');
+    showToast(
+      'สลับไปใช้ระบบเว็บแอป + Google Sheets ชั่วคราวแล้ว (เก็บข้อมูลล่าสุดบนหน้าจอนี้ไว้ครบถ้วน สามารถบันทึก/แก้ไข/ลบต่อได้ทันที)',
+      'success'
+    );
   };
 
   // Pull live source snapshot from Google Sheets (or fall back to loaded DB) for the Migration Wizard
@@ -8156,6 +8195,62 @@ export default function App() {
 
       {/* Main Workspace Container */}
       <main className="max-w-[1380px] mx-auto px-3 sm:px-5 md:px-6 pt-3.5 pb-28 sm:pt-5 flex-1 w-full print:max-w-none print:px-0 print:py-0">
+        {/* Supabase Egress Quota Restricted Recovery Banner */}
+        {supabaseQuotaRestricted && isSupabasePrimaryActive(db.settings) && (
+          <div className="no-print mb-4 rounded-2xl border border-rose-300 bg-rose-50/95 px-4 py-3.5 shadow-sm text-rose-950">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <div className="text-xs sm:text-sm leading-relaxed">
+                  <div className="font-bold text-rose-900">
+                    Supabase ถูกจำกัดการใช้งานชั่วคราว (เกินโควต้า Egress: exceed_egress_quota)
+                  </div>
+                  <p className="text-rose-800 mt-0.5">
+                    ขณะนี้ไม่สามารถเพิ่ม แก้ไข หรือลบบน Supabase ได้จนกว่าจะอัปเกรดแพ็กเกจหรือปลด Spend Cap บนหน้า Supabase (หรือรอตัดรอบบิลวันที่ 12 ม.ค. 2027) — คุณสามารถสลับไปใช้ระบบสำรอง (เว็บแอป + Google Sheets) เพื่อทำงานต่อได้ทันทีโดยเก็บข้อมูลล่าสุดบนหน้าจอนี้ไว้ครบถ้วน
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSupabaseQuotaRestricted(null)}
+                className="self-end sm:self-start min-w-[28px] min-h-[28px] flex items-center justify-center rounded-full text-rose-700 hover:bg-rose-200/60 cursor-pointer shrink-0"
+                title="ปิดแถบแจ้งเตือนชั่วคราว"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {isAdmin ? (
+                <button
+                  type="button"
+                  onClick={() => void handleSwitchStorageProvider('sheets')}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer transition-colors"
+                >
+                  สลับไปใช้เว็บแอป + Google Sheets ชั่วคราว (ใช้งานต่อได้ทันที)
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('admin')}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-xs cursor-pointer transition-colors"
+                >
+                  ไปปลดล็อกสิทธิ์ Admin เพื่อสลับระบบสำรอง
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSupabaseQuotaRestricted(null);
+                  void handleSyncSpreadsheet();
+                }}
+                className="px-3.5 py-2 rounded-xl bg-white hover:bg-rose-100 text-rose-800 border border-rose-300 text-xs font-semibold cursor-pointer transition-colors"
+              >
+                ลองเชื่อมต่อ Supabase อีกครั้ง
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Mobile & Tablet (Portrait + Landscape): iOS / iPadOS 27 Section Title + Top Command Strip */}
         <div className="no-print ui-mobile-tablet mb-4 space-y-2.5">
           <div className="px-1">

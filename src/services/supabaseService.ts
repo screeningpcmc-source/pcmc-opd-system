@@ -67,6 +67,7 @@ export interface SupabaseConnectionStatus {
   configured: boolean;
   missingTables: SupabaseTableName[];
   rowCounts: Record<SupabaseTableName, number>;
+  quotaRestricted?: boolean;
   error?: string;
 }
 
@@ -74,6 +75,7 @@ export interface SupabaseWriteResult<T = unknown> {
   ok: boolean;
   data?: T;
   duplicateConflict?: boolean;
+  quotaRestricted?: boolean;
   error?: string;
 }
 
@@ -187,11 +189,43 @@ function isUniqueViolationError(err: any): boolean {
   return code === '23505' || msg.includes('duplicate key value violates unique constraint');
 }
 
+let quotaRestrictedHandler: ((message: string) => void) | null = null;
+
+export function setSupabaseQuotaRestrictedHandler(
+  handler: ((message: string) => void) | null
+): void {
+  quotaRestrictedHandler = handler;
+}
+
+export function isSupabaseQuotaRestrictedError(err: any): boolean {
+  if (!err) return false;
+  const status = Number(err?.status || err?.code || 0);
+  const msg = String(err?.message || err?.details || err?.hint || err || '').toLowerCase();
+  return (
+    status === 402 ||
+    msg.includes('exceed_egress_quota') ||
+    msg.includes('service for this project is restricted') ||
+    msg.includes('remove spend caps') ||
+    msg.includes('exceeded egress quota') ||
+    msg.includes('egress quota')
+  );
+}
+
 export function formatSupabaseError(err: any, fallback = 'เกิดข้อผิดพลาดในการเชื่อมต่อ Supabase'): string {
   if (!err) return fallback;
   const code = String(err?.code || '').trim();
   const msg = String(err?.message || err || '').trim();
   const lower = msg.toLowerCase();
+  if (isSupabaseQuotaRestrictedError(err)) {
+    const thaiMsg =
+      'โปรเจกต์ Supabase ถูกจำกัดการใช้งานชั่วคราวเนื่องจากปริมาณ Egress เกินโควต้า (exceed_egress_quota) — กรุณาสลับไปใช้ระบบเว็บแอป + Google Sheets ชั่วคราว หรืออัปเกรดแพ็กเกจ/ปลด Spend Cap บนหน้า Supabase';
+    try {
+      quotaRestrictedHandler?.(thaiMsg);
+    } catch {
+      // ignore listener errors
+    }
+    return thaiMsg;
+  }
   if (isMissingTableError(err)) {
     return 'ยังไม่ได้สร้างตารางใน Supabase — กรุณารันคำสั่ง SQL สร้างตาราง (6 ตาราง) ใน Supabase SQL Editor ก่อน';
   }
@@ -510,12 +544,18 @@ export async function testSupabaseConnection(
 
   const missingTables: SupabaseTableName[] = [];
   let firstError = '';
+  let quotaRestricted = false;
 
   for (const table of SUPABASE_REQUIRED_TABLES) {
     const { count, error } = await client
       .from(table)
       .select(SUPABASE_TABLE_COLUMNS[table], { count: 'exact', head: true });
     if (error) {
+      if (isSupabaseQuotaRestrictedError(error)) {
+        quotaRestricted = true;
+        firstError = formatSupabaseError(error);
+        break;
+      }
       if (isMissingTableError(error)) {
         missingTables.push(table);
       } else if (!firstError) {
@@ -533,6 +573,7 @@ export async function testSupabaseConnection(
       configured: true,
       missingTables,
       rowCounts,
+      ...(quotaRestricted ? { quotaRestricted: true } : {}),
       error: firstError,
     };
   }
