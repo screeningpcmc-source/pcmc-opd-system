@@ -2815,6 +2815,17 @@ export const syncAllWithGoogleSheet = async (
       });
       if (
         !settingsDirty &&
+        remoteProv === 'sheets'
+      ) {
+        setExplicitSheetsOverrideFlag(true);
+        return {
+          storageProvider: 'sheets' as const,
+          ...(resolvedCfg.url ? { supabaseUrl: resolvedCfg.url } : {}),
+          ...(resolvedCfg.anonKey ? { supabaseAnonKey: resolvedCfg.anonKey } : {}),
+        };
+      }
+      if (
+        !settingsDirty &&
         !isExplicitSheetsOverrideActive() &&
         remoteProv === 'supabase' &&
         isValidSupabaseCredentials(resolvedCfg)
@@ -4517,6 +4528,17 @@ function mergeRemoteDataRows(
         ...(remoteSbUrl ? { supabaseUrl: remoteSbUrl } : {}),
         ...(remoteSbKey ? { supabaseAnonKey: remoteSbKey } : {}),
       });
+      if (
+        !settingsDirty &&
+        remoteProv === 'sheets'
+      ) {
+        setExplicitSheetsOverrideFlag(true);
+        return {
+          storageProvider: 'sheets' as const,
+          ...(resolvedCfg.url ? { supabaseUrl: resolvedCfg.url } : {}),
+          ...(resolvedCfg.anonKey ? { supabaseAnonKey: resolvedCfg.anonKey } : {}),
+        };
+      }
       if (
         !settingsDirty &&
         !isExplicitSheetsOverrideActive() &&
@@ -6294,6 +6316,41 @@ export const pushTargetedSettingsKeysViaAppsScript = async (params: {
  * into the legacy Google Sheet Settings tab so other PCs & Chrome-installed web apps automatically switch over.
  * Never mutates React state with stale Google Sheet rows.
  */
+/**
+ * Lightweight (<1 KB) check of Google Sheet Settings!A:B to discover if Admin switched
+ * Storage_Provider ('sheets' | 'supabase') from another computer or deployment.
+ */
+export const readStoragePointerFromSheet = async (
+  spreadsheetId: string
+): Promise<{ ok: boolean; storageProvider?: 'sheets' | 'supabase'; supabaseUrl?: string; supabaseAnonKey?: string }> => {
+  const rawSheet = String(spreadsheetId || '').trim();
+  const cleanId = rawSheet.match(/\/d\/([a-zA-Z0-9_-]+)/)?.[1] || rawSheet;
+  if (!cleanId) return { ok: false };
+  try {
+    const res = await fetchGvizSheetRowsWithMeta(cleanId, 'Settings');
+    if (!res.ok || !Array.isArray(res.rows)) {
+      return { ok: false };
+    }
+    const map: Record<string, string> = {};
+    for (const r of res.rows) {
+      if (Array.isArray(r) && r[0]) {
+        map[String(r[0]).trim()] = String(r[1] || '').trim();
+      }
+    }
+    const rawProv = String(map['Storage_Provider'] || '').trim().toLowerCase();
+    const storageProvider: 'sheets' | 'supabase' | undefined =
+      rawProv === 'sheets' ? 'sheets' : rawProv === 'supabase' ? 'supabase' : undefined;
+    return {
+      ok: true,
+      storageProvider,
+      supabaseUrl: map['Supabase_URL'] || undefined,
+      supabaseAnonKey: map['Supabase_Anon_Key'] || undefined,
+    };
+  } catch {
+    return { ok: false };
+  }
+};
+
 export const pushStoragePointersViaAppsScript = async (params: {
   gasUrl: string;
   adminPin: string;

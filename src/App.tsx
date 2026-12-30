@@ -138,6 +138,7 @@ import {
   syncAdminViaAppsScript,
   pushStoragePointersViaAppsScript,
   pushStoragePointersViaOAuth,
+  readStoragePointerFromSheet,
   appendAuditViaAppsScript,
   testGoogleSheetConnection,
   exportAllToGoogleSheetViaAppsScript,
@@ -432,6 +433,15 @@ export default function App() {
         ot: pendingO.length > 0 ? [...pendingO, ...hydrated.ot] : hydrated.ot,
       };
 
+      const prevSbActive = isSupabasePrimaryActive(dbRef.current.settings);
+      const nextIsSheets = mergedDb.settings.storageProvider === 'sheets';
+      if (prevSbActive && nextIsSheets) {
+        setExplicitSheetsOverrideFlag(true);
+        setSupabaseQuotaRestricted(null);
+        lastSupabaseSyncKeyRef.current = '';
+        lastSyncedKeyRef.current = '';
+      }
+
       suppressNextBroadcastRef.current = true;
       dbRef.current = mergedDb;
       setDb(mergedDb);
@@ -443,6 +453,9 @@ export default function App() {
           second: '2-digit',
         })
       );
+      if (prevSbActive && nextIsSheets) {
+        showToast('แอดมินสลับฐานข้อมูลหลักเป็น Google Sheets แล้ว — ระบบสลับให้โดยอัตโนมัติ', 'info');
+      }
       return true;
     },
     []
@@ -1094,6 +1107,28 @@ export default function App() {
           return { ok: false, error: res.error };
         }
         if (!options?.ignoreSeqGuard && mutationSeqRef.current !== startSeq) {
+          return { ok: true };
+        }
+
+        const remoteSaysSheets = res.db.settings.storageProvider === 'sheets';
+        if (remoteSaysSheets) {
+          setExplicitSheetsOverrideFlag(true);
+          setSupabaseQuotaRestricted(null);
+          lastSupabaseSyncKeyRef.current = '';
+          lastSyncedKeyRef.current = '';
+          const switchedDb: AppDatabase = {
+            ...res.db,
+            settings: {
+              ...res.db.settings,
+              storageProvider: 'sheets',
+              supabaseUrl: cfg.url,
+              supabaseAnonKey: cfg.anonKey,
+            },
+          };
+          dbRef.current = switchedDb;
+          setDb(switchedDb);
+          lastSyncEpochRef.current = Date.now();
+          showToast('แอดมินสลับฐานข้อมูลหลักเป็น Google Sheets แล้ว — ระบบสลับให้โดยอัตโนมัติ', 'info');
           return { ok: true };
         }
 
@@ -1798,6 +1833,99 @@ export default function App() {
     performBackgroundSync,
   ]);
 
+  // Lightweight (<1 KB, 0 bytes Supabase egress) check so every device follows Admin when switching Supabase <-> Google Sheets
+  const lastPointerCheckEpochRef = useRef<number>(0);
+  const pointerCheckInFlightRef = useRef<boolean>(false);
+  const checkRemoteStorageProviderSwitch = useCallback(async (force = false): Promise<boolean> => {
+    if (pointerCheckInFlightRef.current) return false;
+    if (!force && Date.now() - lastPointerCheckEpochRef.current < 30_000) return false;
+    if (adminWriteInFlightRef.current) return false;
+
+    const curDb = dbRef.current;
+    if (!isSupabasePrimaryActive(curDb.settings)) return false;
+
+    pointerCheckInFlightRef.current = true;
+    lastPointerCheckEpochRef.current = Date.now();
+    try {
+      let remoteProvider: 'sheets' | 'supabase' | undefined;
+      let serverGasUrl = '';
+      let serverSheetId = '';
+
+      // 1. Check Node server lightweight pointer endpoint (0 bytes Supabase egress)
+      if (isServerBackendAvailable()) {
+        try {
+          const resp = await fetch('/api/storage-provider', { cache: 'no-store' });
+          if (resp.ok) {
+            const data = await resp.json();
+            if (data?.ok) {
+              if (data.storageProvider === 'sheets' || data.storageProvider === 'supabase') {
+                remoteProvider = data.storageProvider;
+              }
+              serverGasUrl = String(data.gasUrl || '').trim();
+              serverSheetId = String(data.spreadsheetId || '').trim();
+            }
+          }
+        } catch {
+          // fall through to Google Sheet pointer check
+        }
+      }
+
+      // 2. If server didn't report 'sheets', check the linked Google Sheet Settings!A:B pointer
+      //    (works across separate deployments, Chrome-installed PWAs, and different browsers!)
+      const sheetIdToCheck = (
+        curDb.settings.spreadsheetId ||
+        serverSheetId ||
+        (!curDb.settings.isUnlinked ? DEFAULT_SPREADSHEET_ID : '') ||
+        ''
+      ).trim();
+      if (remoteProvider !== 'sheets' && sheetIdToCheck) {
+        const sheetPtr = await readStoragePointerFromSheet(sheetIdToCheck);
+        if (sheetPtr.ok && sheetPtr.storageProvider === 'sheets') {
+          remoteProvider = 'sheets';
+        }
+      }
+
+      if (remoteProvider !== 'sheets') return false;
+
+      // Admin switched the system to Google Sheets -> follow immediately on this device!
+      setExplicitSheetsOverrideFlag(true);
+      setSupabaseQuotaRestricted(null);
+      lastSupabaseSyncKeyRef.current = '';
+      lastSyncedKeyRef.current = '';
+      const switchedSettings: SystemSettings = {
+        ...dbRef.current.settings,
+        storageProvider: 'sheets',
+        ...(serverGasUrl && !dbRef.current.settings.gasUrl ? { gasUrl: serverGasUrl } : {}),
+        ...(serverSheetId && !dbRef.current.settings.spreadsheetId ? { spreadsheetId: serverSheetId } : {}),
+      };
+      const switchedDb: AppDatabase = { ...dbRef.current, settings: switchedSettings };
+      suppressNextBroadcastRef.current = true;
+      dbRef.current = switchedDb;
+      setDb(switchedDb);
+      showToast('แอดมินสลับฐานข้อมูลหลักเป็น Google Sheets แล้ว — ระบบสลับให้โดยอัตโนมัติ', 'info');
+
+      // Pull fresh state from Node server / Google Sheets immediately
+      if (isServerBackendAvailable()) {
+        void fetchServerDatabaseSnapshot().then((snap) => {
+          if (snap && snap.ok && snap.version > 0) {
+            applyAuthoritativeServerSnapshot(snap, 'init');
+          }
+        });
+      }
+      return true;
+    } finally {
+      pointerCheckInFlightRef.current = false;
+    }
+  }, [applyAuthoritativeServerSnapshot]);
+
+  // Run pointer check shortly after boot (even while Supabase is restricted!)
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void checkRemoteStorageProviderSwitch(true);
+    }, 1200);
+    return () => window.clearTimeout(t);
+  }, [checkRemoteStorageProviderSwitch]);
+
   // Event-driven focus/visibility catch-up + gentle safety-net sync (prevents Supabase egress spikes)
   useEffect(() => {
     const SUPABASE_FOCUS_COOLDOWN_MS = 5 * 60_000;
@@ -1813,8 +1941,10 @@ export default function App() {
         Boolean(document.querySelector('[data-modal-dialog="true"]'));
       if (hasOpenModal) return;
       const sbActive = isSupabasePrimaryActive(dbRef.current.settings);
-      // Skip redundant /api/db fetches when Supabase Realtime is active (avoids server-side double egress)
-      if (!sbActive && isServerBackendAvailable()) {
+      if (sbActive) {
+        // Always run tiny <1 KB pointer check so other devices instantly switch when Admin flips to Google Sheets
+        void checkRemoteStorageProviderSwitch(false);
+      } else if (isServerBackendAvailable()) {
         void fetchServerDatabaseSnapshot().then((snap) => {
           const modalStillOpen =
             typeof document !== 'undefined' &&
@@ -1840,6 +1970,8 @@ export default function App() {
       if (typeof document !== 'undefined' && document.hidden) return;
       const sbActive = isSupabasePrimaryActive(dbRef.current.settings);
       if (sbActive) {
+        // Tiny pointer check every 60s (0 bytes Supabase egress!)
+        void checkRemoteStorageProviderSwitch(false);
         // Realtime WebSocket keeps data live with zero REST egress; run only a 15-min safety-net check
         const shouldSafetySync =
           Date.now() - lastSyncEpochRef.current > SUPABASE_SAFETY_POLL_MS &&
@@ -1861,7 +1993,7 @@ export default function App() {
       window.removeEventListener('focus', handleWakeSync);
       document.removeEventListener('visibilitychange', handleWakeSync);
     };
-  }, [performBackgroundSync, applyAuthoritativeServerSnapshot]);
+  }, [performBackgroundSync, applyAuthoritativeServerSnapshot, checkRemoteStorageProviderSwitch]);
 
   // Refresh latest data cleanly when general users switch tabs (5-min cooldown for Supabase, 10s for Sheets)
   useEffect(() => {
@@ -2985,6 +3117,13 @@ export default function App() {
     dbRef.current = nextDb;
     setDb(nextDb);
     setSupabaseQuotaRestricted(null);
+    lastSupabaseSyncKeyRef.current = '';
+    lastSyncedKeyRef.current = '';
+    // Best-effort: also mark storageProvider='sheets' in Supabase if still reachable so online clients switch via Realtime
+    const sbCfgForSwitch = resolveSupabaseConfig(baseDb.settings);
+    if (sbCfgForSwitch.url && sbCfgForSwitch.anonKey) {
+      void saveSupabaseSettings(sbCfgForSwitch, nextSettings).catch(() => undefined);
+    }
     // Preserve the latest loaded browser dataset directly on the app server so no recent records are lost during failover
     if (isServerBackendAvailable()) {
       try {
@@ -3002,11 +3141,18 @@ export default function App() {
         // continue with local/Sheets propagation
       }
     }
-    await propagateStoragePointersToLegacySheetAndServer(nextSettings);
-    showToast(
-      'สลับไปใช้ระบบเว็บแอป + Google Sheets ชั่วคราวแล้ว (เก็บข้อมูลล่าสุดบนหน้าจอนี้ไว้ครบถ้วน สามารถบันทึก/แก้ไข/ลบต่อได้ทันที)',
-      'success'
-    );
+    const ptrRes = await propagateStoragePointersToLegacySheetAndServer(nextSettings);
+    if (ptrRes.sheetSynced) {
+      showToast(
+        'สลับเป็น Google Sheets และแจ้งตัวชี้ไปยังเครื่องอื่นเรียบร้อยแล้ว (เครื่องอื่นจะสลับตามอัตโนมัติ)',
+        'success'
+      );
+    } else {
+      showToast(
+        `สลับเป็น Google Sheets ในเครื่องนี้และเซิร์ฟเวอร์แล้ว แต่เขียนตัวชี้ลงชีทไม่สำเร็จ (${ptrRes.sheetError || 'ตรวจสอบ Web App URL / PIN'}) — เครื่องที่เชื่อมคนละเซิร์ฟเวอร์อาจต้องรีเฟรชหรือสลับด้วยตนเอง`,
+        'info'
+      );
+    }
   };
 
   // Pull live source snapshot from Google Sheets (or fall back to loaded DB) for the Migration Wizard

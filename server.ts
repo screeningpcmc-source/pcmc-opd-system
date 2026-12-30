@@ -1723,10 +1723,11 @@ async function createAppServer(): Promise<void> {
           ''
       ).trim();
 
+      const remoteProv = String(remoteSettings.storageProvider || '').trim().toLowerCase();
       const mergedSettings = {
         ...(baseSeed.settings || {}),
         ...remoteSettings,
-        storageProvider: 'supabase',
+        storageProvider: remoteProv === 'sheets' ? 'sheets' : 'supabase',
         supabaseUrl: creds.url,
         ...(publicAnonKey ? { supabaseAnonKey: publicAnonKey } : {}),
       };
@@ -2020,6 +2021,25 @@ async function createAppServer(): Promise<void> {
     });
   }, 25_000);
   wss.on('close', () => clearInterval(wsHeartbeatTimer));
+
+  // Lightweight pointer endpoint (0 bytes Supabase egress): lets all connected devices detect Admin provider switches immediately
+  app.get('/api/storage-provider', (_req: Request, res: Response) => {
+    try {
+      const cur = getAuthoritativeServerDb();
+      const prov = cur.settings?.storageProvider === 'sheets' ? 'sheets' : cur.settings?.storageProvider === 'supabase' ? 'supabase' : '';
+      res.json({
+        ok: true,
+        storageProvider: prov,
+        version: cur.version,
+        updatedAt: cur.updatedAt,
+        supabaseUrl: cur.settings?.supabaseUrl || '',
+        spreadsheetId: cur.settings?.spreadsheetId || '',
+        gasUrl: cur.settings?.gasUrl || '',
+      });
+    } catch (err) {
+      res.status(500).json({ ok: false, error: String(err instanceof Error ? err.message : err) });
+    }
+  });
 
   // GET authoritative DB snapshot (used on initial mount & WebSocket reconnect catch-up)
   app.get('/api/db', async (_req: Request, res: Response) => {
@@ -2561,7 +2581,11 @@ async function createAppServer(): Promise<void> {
         }
         case 'saveSettings': {
           if (payload.settings && typeof payload.settings === 'object') {
+            const prevProv = next.settings?.storageProvider;
             next.settings = { ...next.settings, ...payload.settings };
+            if (prevProv !== next.settings?.storageProvider) {
+              serverSupabaseQuotaBlockedUntil = 0;
+            }
             syncServerLineStateFromSettings(next.settings);
           }
           shouldRecalcAll = true;
